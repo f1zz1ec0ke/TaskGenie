@@ -38,7 +38,6 @@ from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.tools.work import _safe_path
 from taskgenie.tui import TUI
 
-
 # ---------------------------------------------------------------------------
 # A1: tool_call_ids are sealed before early return
 # ---------------------------------------------------------------------------

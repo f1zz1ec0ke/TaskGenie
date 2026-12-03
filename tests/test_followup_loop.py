@@ -12,6 +12,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from typing import ClassVar
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -22,9 +23,8 @@ from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
 from taskgenie.config import CONFIG
 from taskgenie.prompts import CEO_ROLE_PROMPT
-from taskgenie.session import Session, PROJECTS_ROOT_ENV
+from taskgenie.session import PROJECTS_ROOT_ENV, Session
 from taskgenie.tui import TUI
-
 from tests.test_loop import ScriptedLLM, tc
 
 
@@ -68,8 +68,8 @@ class TwoTurnLLM(ScriptedLLM):
 
 
 class _NoopMCP:
-    registered_tools: list[str] = []
-    connect_errors: dict[str, str] = {}
+    registered_tools: ClassVar[list[str]] = []
+    connect_errors: ClassVar[dict[str, str]] = {}
 
     async def close(self) -> None:
         return None

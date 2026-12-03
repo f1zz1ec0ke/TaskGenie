@@ -1032,7 +1032,7 @@ async def _run_subprocess(
         stdout, stderr = await asyncio.wait_for(
             proc.communicate(), timeout=CONFIG.exec_timeout_seconds
         )
-    except asyncio.TimeoutError:
+    except TimeoutError:
         _kill_proc_tree(proc, on_posix)
         await proc.wait()
         return (
@@ -1047,10 +1047,7 @@ async def _run_subprocess(
         raise
 
     def _decode(b: bytes) -> str:
-        try:
-            return b.decode("utf-8", errors="replace")
-        except Exception:
-            return repr(b)
+        return b.decode("utf-8", errors="replace")
 
     out = _decode(stdout)
     err = _decode(stderr)

@@ -50,7 +50,7 @@ def _render_markdown(text: str) -> str:
 
         md = MarkdownIt("commonmark", {"breaks": True, "html": False})
         return md.render(text)
-    except Exception:
+    except Exception:  # noqa: BLE001 -- fall back to <pre>; never lose the report
         # Fall back to escaped <pre> so we never lose the report.
         return f"<pre>{_htmllib.escape(text)}</pre>"
 
@@ -113,7 +113,7 @@ def _safe_jsonable(obj: Any) -> Any:
     # Last resort: stringify so json.dumps doesn't blow up.
     try:
         return str(obj)
-    except Exception:
+    except Exception:  # noqa: BLE001 -- an arbitrary __str__ can raise anything
         return repr(obj)
 
 

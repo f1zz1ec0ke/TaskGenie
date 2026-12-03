@@ -17,8 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from taskgenie.agent import Agent
 from taskgenie.config import CONFIG
-from taskgenie.prompts import worker_prompt, manager_prompt
-from taskgenie.session import Session, PROJECTS_ROOT_ENV
+from taskgenie.prompts import manager_prompt, worker_prompt
+from taskgenie.session import PROJECTS_ROOT_ENV, Session
 from taskgenie.tools.registry import REGISTRY
 
 

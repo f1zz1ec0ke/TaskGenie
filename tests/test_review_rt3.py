@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any, ClassVar
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -102,8 +103,8 @@ async def test_hardlink_write_through_refused(tmp_path: Path) -> None:
     class _FakeAgent:
         workspace_dir = str(base)
         scratch_dir = str(base)
-        messages: list = []
-        read_workspace_paths: set = set()
+        messages: ClassVar[list] = []
+        read_workspace_paths: ClassVar[set] = set()
 
     # mode='overwrite' is the dangerous path (mode='create' would EEXIST).
     result = await _write_workspace(
@@ -134,8 +135,8 @@ async def test_hardlink_read_disclosure_refused(tmp_path: Path) -> None:
     class _FakeAgent:
         workspace_dir = str(base)
         scratch_dir = str(base)
-        messages: list = []
-        read_workspace_paths: set = set()
+        messages: ClassVar[list] = []
+        read_workspace_paths: ClassVar[set] = set()
 
     result = await _read_workspace(_FakeAgent(), {"path": "info.md"})
     assert "ERROR" in result and "hardlink" in result.lower(), result
@@ -578,10 +579,10 @@ async def test_failed_read_does_not_trigger_lost_update_warning(tmp_path: Path) 
         workspace_dir = str(ws)
         scratch_dir = str(ws)
         # Note: persistent set stays empty because the read failed.
-        read_workspace_paths: set = set()
+        read_workspace_paths: ClassVar[set] = set()
         # But the messages contain a read_workspace tool_call that
         # PRE-fix would have triggered a false warning via the union.
-        messages: list = [
+        messages: ClassVar[list] = [
             {
                 "role": "assistant",
                 "tool_calls": [
@@ -654,7 +655,7 @@ async def test_list_workspace_filters_tempfiles_and_surfaces_symlinks(
 
 def test_is_context_length_error_handles_anthropic_body() -> None:
     class _Anthropic(Exception):
-        body = {
+        body: ClassVar[dict[str, Any]] = {
             "error": {
                 "type": "invalid_request_error",
                 "message": "prompt is too long: 200000 tokens, max is 200000",
@@ -665,7 +666,7 @@ def test_is_context_length_error_handles_anthropic_body() -> None:
 
     # A different invalid_request_error (e.g. bad model) must NOT match.
     class _NotCtx(Exception):
-        body = {
+        body: ClassVar[dict[str, Any]] = {
             "error": {
                 "type": "invalid_request_error",
                 "message": "model 'foo' not found",
@@ -776,9 +777,9 @@ async def test_lost_update_warning_survives_path_form_drift(tmp_path: Path) -> N
     class _FakeAgent:
         workspace_dir = str(ws)
         scratch_dir = str(ws)
-        messages: list = []
+        messages: ClassVar[list] = []
         # Read under one form, write under another -- must still warn.
-        read_workspace_paths: set = {"game.py"}
+        read_workspace_paths: ClassVar[set] = {"game.py"}
 
     result = await _write_workspace(
         _FakeAgent(),

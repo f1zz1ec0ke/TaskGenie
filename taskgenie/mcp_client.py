@@ -33,7 +33,7 @@ class MCPClient:
         self._closed = False
 
     @classmethod
-    async def from_config(cls, config_path: str | Path) -> "MCPClient":
+    async def from_config(cls, config_path: str | Path) -> MCPClient:
         client = cls()
         path = Path(config_path)
         if not path.exists():
@@ -63,7 +63,7 @@ class MCPClient:
             try:
                 await self._connect_server(name, spec)
                 logger.info(f"Connected to MCP server: {name}")
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 -- one bad server must not stop the others or the run
                 logger.error(f"MCP server {name} failed: {e}")
                 self._connect_errors[name] = f"{type(e).__name__}: {e}"
 
@@ -133,13 +133,13 @@ class MCPClient:
                 session.call_tool(name=original_name, arguments=args),
                 timeout=CONFIG.mcp_call_timeout_seconds,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             # A hung MCP server would otherwise block this worker forever.
             return (
                 f"[MCP_ERROR] {server_name}.{original_name} timed out "
                 f"after {CONFIG.mcp_call_timeout_seconds}s"
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 -- reported to the agent as [MCP_ERROR]
             return f"[MCP_ERROR] {server_name}.{original_name}: {type(e).__name__}: {e}"
         parts: list[str] = []
         for item in result.content:
@@ -163,7 +163,7 @@ class MCPClient:
         self._sessions.clear()
         try:
             await self._stack.aclose()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 -- best-effort shutdown; reported on stderr
             # Best-effort shutdown -- child processes may already be dying.
             # But log so a genuinely hung shutdown is visible. Stderr instead
             # of the Rich console so it doesn't get swallowed by an alt-screen

@@ -18,7 +18,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from rich.console import Console
-
 from rich.table import Table
 from rich.tree import Tree
 
@@ -29,8 +28,8 @@ from taskgenie.tui import (
     SCREEN_MAIN,
     SCREEN_STORY,
     THINKING_THRESHOLD_SECONDS,
-    AgentView,
     TUI,
+    AgentView,
     _ColumnOverflowTree,
 )
 
@@ -421,6 +420,7 @@ def test_fired_agents_hidden_in_tree() -> None:
     # With show_fired=True, fired worker is visible in the tree
     tui.show_fired = True
     import io
+
     from rich.console import Console as _C
 
     buf = _C(file=io.StringIO(), force_terminal=False, width=200)

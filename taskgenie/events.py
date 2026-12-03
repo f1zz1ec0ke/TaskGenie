@@ -45,7 +45,7 @@ DEFAULT_QUEUE_MAXSIZE: int = 10_000
 class _BoundedSubscription:
     """Internal wrapper pairing a bounded queue with a drop counter."""
 
-    __slots__ = ("queue", "dropped")
+    __slots__ = ("dropped", "queue")
 
     def __init__(self, maxsize: int) -> None:
         self.queue: asyncio.Queue[Event] = asyncio.Queue(maxsize=maxsize)

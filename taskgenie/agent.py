@@ -5,7 +5,7 @@ import json
 import logging
 import time
 import uuid
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from taskgenie.archivist import (
     CompactionSkipped,
@@ -50,7 +50,7 @@ def _interrupted_tool_note(tool_name: str) -> str:
 class Agent:
     """Recursive agent: CEO, manager, and worker are all this class with different prompts/tools."""
 
-    REGISTRY: dict[str, "Agent"] = {}
+    REGISTRY: ClassVar[dict[str, Agent]] = {}
     # Optional scratch root injected by the active session; if None, falls back
     # to CONFIG.scratch_dir-derived behaviour.
     SCRATCH_ROOT: str | None = None
@@ -64,7 +64,7 @@ class Agent:
         name: str,
         role_type: RoleType,
         system_prompt: str,
-        parent: "Agent | None" = None,
+        parent: Agent | None = None,
         depth: int = 0,
         agent_id: str | None = None,
     ) -> None:
@@ -194,7 +194,7 @@ class Agent:
         return out
 
     @classmethod
-    def _rehydrate_one(cls, d: dict[str, Any]) -> "Agent":
+    def _rehydrate_one(cls, d: dict[str, Any]) -> Agent:
         agent = cls.__new__(cls)
         agent.id = d["id"]
         agent.name = d["name"]
@@ -519,7 +519,8 @@ class Agent:
         trying to clean up. Bounded by `_DRAIN_TIMEOUT_SECONDS` so a
         stuck child can't hang shutdown. Exceptions from the drain
         itself are suppressed so they don't mask the original return
-        value (or the original exception unwinding through `run()`).
+        value (or the original exception unwinding through `run()`) --
+        except this task's OWN cancellation, which is re-raised.
         """
         pending = [t for t in self.task_assignments.values() if not t.done()]
         if not pending:
@@ -533,10 +534,17 @@ class Agent:
                     timeout=self._DRAIN_TIMEOUT_SECONDS,
                 )
             )
-        except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
-            # Best-effort. A stuck child or a re-arming cancellation
-            # MUST NOT replace the return value of run() or escape from
-            # its finally block.
+        except TimeoutError:
+            pass  # best-effort: a stuck child must not hang shutdown
+        except asyncio.CancelledError:
+            # The shield keeps the children unwinding either way. Re-raise
+            # if THIS task is being cancelled (Ctrl+C, our parent fired us):
+            # swallowing it would let this agent -- and, through `await t`,
+            # its parent -- carry on after being told to stop.
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+        except Exception:  # noqa: BLE001, S110 -- never mask run()'s own result
             pass
 
     # Run kinds that mean the agent is FINISHED -- terminal exits where
@@ -576,7 +584,7 @@ class Agent:
                         self._set_status("interrupted")
                 else:
                     self._set_status("error", error=f"{type(exc).__name__}: {exc}")
-            except Exception:
+            except Exception:  # noqa: BLE001, S110 -- an emit failure must not mask the original exception
                 pass  # _set_status emit failure must not mask the original
             raise
         finally:
@@ -611,7 +619,7 @@ class Agent:
                 response = await LLM.chat(
                     self.messages, tools=self.tools, model_override=model_override
                 )
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 -- any LLM failure becomes an error result (or a compaction retry)
                 # Reactive recovery: if the API said we exceeded the
                 # context window, force a compaction and retry ONCE. The
                 # heuristic in count_tokens occasionally under-counts a
@@ -634,7 +642,7 @@ class Agent:
                                 tools=self.tools,
                                 model_override=model_override,
                             )
-                        except Exception as e2:
+                        except Exception as e2:  # noqa: BLE001 -- any LLM failure after compaction becomes an error result
                             self._set_status("error", error=str(e2))
                             self._emit(
                                 "error",
@@ -832,7 +840,7 @@ class Agent:
                             ),
                         )
                         raise
-                    except Exception as e:
+                    except Exception as e:  # noqa: BLE001 -- any tool failure is reported to the agent as [tool_error]
                         result = f"[tool_error] {type(e).__name__}: {e}"
                         self._emit("error", message=str(result))
 
@@ -870,7 +878,7 @@ class Agent:
                         )
                     else:
                         self._emit("tool_result", tool=name, result=result_str)
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 -- whatever failed, the tool_call_id must get a reply
                     err = f"[tool_pipeline_error] {type(e).__name__}: {e}"
                     last = self.messages[-1] if self.messages else {}
                     already_appended = (
@@ -1073,7 +1081,7 @@ class Agent:
                 if current is not None and current.cancelling():
                     raise
                 results[h] = {"status": "cancelled"}
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 -- a crashed child is reported to the parent, not raised
                 results[h] = {"status": "error", "error": f"{type(e).__name__}: {e}"}
             self._delivered_handles.add(h)
         return results
@@ -1193,7 +1201,7 @@ class Agent:
                 t.cancel()
         return count
 
-    def _lookup_child(self, agent_id: str) -> "Agent | str":
+    def _lookup_child(self, agent_id: str) -> Agent | str:
         child = Agent.REGISTRY.get(agent_id)
         if not child:
             return f"no agent with id {agent_id}"

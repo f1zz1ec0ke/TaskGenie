@@ -93,6 +93,17 @@ to fail with its fix reverted).
   overflows the archivist's window. `is_context_length_error` moved to
   `llm.py` so the archivist can detect that (still importable from
   `agent` as `_is_context_length_error`).
+- **R103. `_drain_pending_assignments` swallowed its own cancellation**
+  (same class as R91, narrow window: a Ctrl+C landing while an agent
+  drains its children at a terminal exit let the agent -- and, through
+  `await t`, its parent -- carry on). Now re-raised when the draining
+  task itself is being cancelled; the shield still lets children unwind.
+- **Lint: ruff 0.17 widened its default rule set** (CI installs ruff
+  unpinned, so `main` went red with 123 findings). All fixed: safe
+  auto-fixes; `ClassVar` on mutable class attributes; three catch-alls
+  narrowed (`/reset` wait, `_compute_duration`, `_decode`); deliberate
+  boundary catch-alls kept with `# noqa: CODE -- reason`; `Session.load`
+  keeps `ValueError` (callers catch it) with a TRY004 noqa.
 
 ---
 

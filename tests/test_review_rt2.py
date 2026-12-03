@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import ClassVar
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -101,8 +102,8 @@ async def test_write_workspace_refuses_to_follow_planted_symlink(
     class _FakeAgent:
         workspace_dir = str(base)
         scratch_dir = str(base)
-        messages: list = []
-        read_workspace_paths: set = set()
+        messages: ClassVar[list] = []
+        read_workspace_paths: ClassVar[set] = set()
 
     # _safe_path resolves through the existing symlink, target lands
     # outside base, ValueError is the surface. The dispatcher wraps that
@@ -487,8 +488,10 @@ async def test_lost_update_warning_survives_compaction(tmp_path: Path) -> None:
     class _FakeAgent:
         workspace_dir = str(ws)
         scratch_dir = str(ws)
-        messages: list = []  # empty -- the original read_workspace call is GONE
-        read_workspace_paths: set = {"doc.md"}  # but the set survived
+        messages: ClassVar[
+            list
+        ] = []  # empty -- the original read_workspace call is GONE
+        read_workspace_paths: ClassVar[set] = {"doc.md"}  # but the set survived
 
     result = await _write_workspace(
         _FakeAgent(),
@@ -509,8 +512,8 @@ async def test_read_workspace_records_path_in_persistent_set(tmp_path: Path) -> 
     class _FakeAgent:
         workspace_dir = str(ws)
         scratch_dir = str(ws)
-        messages: list = []
-        read_workspace_paths: set = set()
+        messages: ClassVar[list] = []
+        read_workspace_paths: ClassVar[set] = set()
 
     a = _FakeAgent()
     await _read_workspace(a, {"path": "doc.md"})
@@ -647,8 +650,8 @@ async def test_append_mode_atomic_for_small_payloads(tmp_path: Path) -> None:
     class _FakeAgent:
         workspace_dir = str(ws)
         scratch_dir = str(ws)
-        messages: list = []
-        read_workspace_paths: set = set()
+        messages: ClassVar[list] = []
+        read_workspace_paths: ClassVar[set] = set()
 
     payload_a = "A" * 1024 + "\n"
     payload_b = "B" * 1024 + "\n"

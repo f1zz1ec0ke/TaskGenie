@@ -27,6 +27,7 @@ import io
 import sys
 import tempfile
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -34,7 +35,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from taskgenie.config import CONFIG
 from taskgenie.mcp_client import MCPClient
 from taskgenie.tools import work as work_module
-
 
 # ---------------------------------------------------------------------------
 # C1: MCP timeout
@@ -204,14 +204,14 @@ async def test_edit_workspace_cleans_up_temp_on_rename_failure(
 
     class _Agent:
         workspace_dir = str(workspace)
-        messages: list = []
+        messages: ClassVar[list] = []
 
     # Patch os.replace to raise. The new _edit_workspace uses tempfile
     # + os.replace (was Path.replace before; mkstemp gave us O_NOFOLLOW
     # for free), so we intercept at the actual call site.
     original_replace = work_module.os.replace
 
-    def boom(src, dst):  # noqa: ARG001
+    def boom(src, dst):
         raise OSError(18, "cross-device link not permitted")
 
     work_module.os.replace = boom
@@ -243,7 +243,7 @@ async def test_edit_workspace_happy_path_still_works(tmp_path: Path) -> None:
 
     class _Agent:
         workspace_dir = str(workspace)
-        messages: list = []
+        messages: ClassVar[list] = []
 
     result = await work_module._edit_workspace(
         _Agent(),

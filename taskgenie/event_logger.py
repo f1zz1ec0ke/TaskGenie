@@ -81,7 +81,7 @@ class JSONLEventLogger:
             return
         try:
             await asyncio.wait_for(self._queue.join(), timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
 
     async def stop(self) -> None:
@@ -90,7 +90,7 @@ class JSONLEventLogger:
         self._stop.set()
         try:
             await asyncio.wait_for(self._task, timeout=2.0)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             self._task.cancel()
         if self._queue is not None:
             BUS.unsubscribe(self._queue)
@@ -104,7 +104,7 @@ class JSONLEventLogger:
             while not (self._stop.is_set() and self._queue.empty()):
                 try:
                     event = await asyncio.wait_for(self._queue.get(), timeout=0.25)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     continue
                 try:
                     row = asdict(event)

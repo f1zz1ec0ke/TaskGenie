@@ -299,6 +299,42 @@ async def test_fire_cancels_workers_of_a_paused_manager() -> None:
     print("[fire_cancels_workers_of_a_paused_manager] OK")
 
 
+async def test_drain_reraises_its_own_cancellation() -> None:
+    """A Ctrl+C landing while an agent drains its children at a terminal
+    exit must propagate (it used to be swallowed, letting the agent and,
+    through `await t`, its parent carry on). The shield still lets the
+    children finish unwinding."""
+    restore = _install(ScriptLLM({}))
+    try:
+        agent = Agent(name="M", role_type="manager", system_prompt="m")
+        unwound = asyncio.Event()
+
+        async def slow_to_unwind() -> None:
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.3)
+                unwound.set()
+                raise
+
+        child = asyncio.create_task(slow_to_unwind())
+        await asyncio.sleep(0)
+        agent.task_assignments["h"] = child
+        drain = asyncio.create_task(agent._drain_pending_assignments())
+        await asyncio.sleep(0.05)
+        drain.cancel()
+        try:
+            await drain
+            raise AssertionError("drain swallowed its own cancellation")
+        except asyncio.CancelledError:
+            pass
+        await asyncio.wait_for(unwound.wait(), timeout=2)
+        await asyncio.gather(child, return_exceptions=True)
+    finally:
+        restore()
+    print("[drain_reraises_its_own_cancellation] OK")
+
+
 async def test_reset_team_cancels_grandchild_tasks() -> None:
     llm = ScriptLLM({"wkr": _forever})
     restore = _install(llm)
@@ -857,6 +893,7 @@ async def _async_tests() -> None:
     await test_await_results_still_reports_cancelled_child()
     await test_fire_stops_manager_in_await_results_and_cascades()
     await test_fire_cancels_workers_of_a_paused_manager()
+    await test_drain_reraises_its_own_cancellation()
     await test_reset_team_cancels_grandchild_tasks()
     await test_compaction_pins_latest_instruction()
     await test_pinned_instruction_survives_repeated_compaction()

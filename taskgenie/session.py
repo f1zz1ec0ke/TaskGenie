@@ -143,7 +143,7 @@ class Session:
         return self.project_dir
 
     @classmethod
-    def create(cls, task: str, project: str | None = None) -> "Session":
+    def create(cls, task: str, project: str | None = None) -> Session:
         """Create a new session with a unique ID derived from the task text."""
         session_id = make_session_id(task)
         now = _dt.datetime.now().isoformat(timespec="seconds")
@@ -166,7 +166,7 @@ class Session:
         return session
 
     @classmethod
-    def load(cls, session_id: str) -> "Session":
+    def load(cls, session_id: str) -> Session:
         """Load a session from disk. Raises FileNotFoundError or ValueError on bad state."""
         path = CONFIG.sessions_dir / session_id / STATE_FILE
         if not path.exists():
@@ -178,7 +178,7 @@ class Session:
                 f"Session {session_id} has a corrupt state.json: {e}"
             ) from e
         if not isinstance(raw, dict):
-            raise ValueError(f"Session {session_id} state.json is not a JSON object")
+            raise ValueError(f"Session {session_id} state.json is not a JSON object")  # noqa: TRY004 -- callers catch ValueError for every corrupt-state case
         # Filter to fields the dataclass actually knows about so a state.json
         # written by a newer version (with extra fields) still loads on an
         # older binary. Missing fields fall back to dataclass defaults.
@@ -198,7 +198,7 @@ class Session:
         return session
 
     @classmethod
-    def load_latest(cls) -> "Session | None":
+    def load_latest(cls) -> Session | None:
         sessions = cls.list_all()
         if not sessions:
             return None

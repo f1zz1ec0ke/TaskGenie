@@ -345,9 +345,11 @@ class TUI:
             parent = getattr(agent, "parent", None)
             if parent is None:
                 self.root_id = aid
-            elif parent.id in self.agents:
-                if aid not in self.agents[parent.id].children_ids:
-                    self.agents[parent.id].children_ids.append(aid)
+            elif (
+                parent.id in self.agents
+                and aid not in self.agents[parent.id].children_ids
+            ):
+                self.agents[parent.id].children_ids.append(aid)
 
     def _handle_event(self, event: Event) -> None:
         kind = event.kind
@@ -605,7 +607,7 @@ class TUI:
             self._input_loop = asyncio.get_running_loop()
             self._input_loop.add_reader(self._stdin_fd, self._on_stdin_unix)
             self._reader_attached = True
-        except Exception:
+        except Exception:  # noqa: BLE001 -- no usable tty: run without keybindings rather than crash
             # If anything goes wrong (no real tty, locked-down env),
             # don't crash the TUI -- just lose keybindings for this run.
             self._termios_old = None
@@ -620,7 +622,7 @@ class TUI:
         ):
             try:
                 self._input_loop.remove_reader(self._stdin_fd)
-            except Exception:
+            except Exception:  # noqa: BLE001, S110 -- best-effort terminal cleanup
                 pass
             self._reader_attached = False
         if self._termios_old is not None and self._stdin_fd is not None:
@@ -628,7 +630,7 @@ class TUI:
                 import termios
 
                 termios.tcsetattr(self._stdin_fd, termios.TCSADRAIN, self._termios_old)
-            except Exception:
+            except Exception:  # noqa: BLE001, S110 -- best-effort terminal cleanup
                 pass
             self._termios_old = None
 
@@ -1197,7 +1199,7 @@ class TUI:
                     try:
                         event = await asyncio.wait_for(q.get(), timeout=0.1)
                         self._handle_event(event)
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         pass
                     # Windows: stdin can't be add_reader'd, so we poll
                     # once per render tick. Unix already fed any

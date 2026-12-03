@@ -17,8 +17,7 @@ from taskgenie.agent import Agent
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
 from taskgenie.tui import TUI
-
-from tests.test_loop import ScriptedLLM, tc, _last_tool_results
+from tests.test_loop import ScriptedLLM, _last_tool_results, tc
 
 
 class FollowUpLLM(ScriptedLLM):
@@ -69,7 +68,7 @@ class FollowUpLLM(ScriptedLLM):
             }
         if turn == 3:
             payload = json.loads(last_results[0][1])
-            result = list(payload.values())[0]
+            result = next(iter(payload.values()))
             follow_ups = result.get("follow_ups", [])
             note = ""
             if follow_ups:
@@ -140,8 +139,7 @@ class FollowUpLLM(ScriptedLLM):
             # Aggregate any follow_ups from subordinates.
             aggregated = []
             for v in payload.values():
-                for fu in v.get("follow_ups", []) or []:
-                    aggregated.append(fu)
+                aggregated.extend(v.get("follow_ups", []) or [])
             # Relay one upward via the manager's own suggest_follow_up before completing.
             calls = []
             for i, fu in enumerate(aggregated):

@@ -140,7 +140,7 @@ class HappyPathLLM(ScriptedLLM):
             }
         if turn == 3:
             results = json.loads(last_results[0][1])
-            report = list(results.values())[0]["report"]
+            report = next(iter(results.values()))["report"]
             return {
                 "content": "Wrapping up.",
                 "tool_calls": [
@@ -278,7 +278,7 @@ class EscalationLLM(ScriptedLLM):
             if turn == 3:
                 # Got blocked result from manager → escalate to user.
                 results = json.loads(last_results[0][1])
-                blocker = list(results.values())[0]
+                blocker = next(iter(results.values()))
                 return {
                     "content": "My team is stuck and I cannot route around it. Escalating to the user.",
                     "tool_calls": [
@@ -350,7 +350,7 @@ class EscalationLLM(ScriptedLLM):
         if turn == 3:
             # Quant reported blocked → escalate (we have no other worker tools either).
             results = json.loads(last_results[0][1])
-            blocker = list(results.values())[0]
+            blocker = next(iter(results.values()))
             return {
                 "content": "My worker is blocked and I have no alternate tools available.",
                 "tool_calls": [

@@ -31,9 +31,8 @@ from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
 from taskgenie.config import CONFIG
 from taskgenie.prompts import CEO_ROLE_PROMPT
-from taskgenie.session import Session, SessionData, STATE_FILE
+from taskgenie.session import STATE_FILE, Session, SessionData
 from taskgenie.tools.registry import REGISTRY
-
 
 # ---------------------------------------------------------------------------
 # Shared LLM mocks

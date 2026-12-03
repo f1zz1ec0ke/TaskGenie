@@ -6,7 +6,7 @@ import json
 import shutil
 import sys
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,12 +16,12 @@ from rich.panel import Panel
 from rich.rule import Rule
 from rich.table import Table
 
+from taskgenie import stats as stats_module
 from taskgenie.agent import Agent
 from taskgenie.artifacts import write_final
 from taskgenie.config import CONFIG, setup_logging
 from taskgenie.event_logger import JSONLEventLogger
 from taskgenie.events import BUS, Event
-from taskgenie import stats as stats_module
 from taskgenie.mcp_client import MCPClient
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
@@ -141,7 +141,7 @@ async def _render_stats_panel(
         await logger.drain()
     try:
         stats = stats_module.compute(session.events_path, ceo_id=ceo.id)
-    except Exception:
+    except Exception:  # noqa: BLE001 -- the stats panel is cosmetic; never fail the run over it
         return
     console.print(stats_module.render_panel(stats))
 
@@ -195,11 +195,11 @@ async def _headless_event_printer(stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
             try:
                 event: Event = await asyncio.wait_for(queue.get(), timeout=0.5)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 continue
             if event.kind not in _HEADLESS_EVENT_KINDS:
                 continue
-            ts = datetime.fromtimestamp(event.ts, tz=timezone.utc).strftime("%H:%M:%S")
+            ts = datetime.fromtimestamp(event.ts, tz=UTC).strftime("%H:%M:%S")
             detail_parts: list[str] = []
             if event.kind == "hire" and "child_name" in event.data:
                 detail_parts.append(f"hired {event.data['child_name']}")
@@ -359,7 +359,7 @@ async def _reset_team(session: Session, ceo: Agent, console: Console) -> int:
                 asyncio.gather(*pending, return_exceptions=True),
                 timeout=2.0,
             )
-        except (asyncio.TimeoutError, Exception):
+        except TimeoutError:
             pass  # best-effort; /reset shouldn't hang the CLI
     ceo.children = []
     ceo.task_assignments = {}
@@ -516,7 +516,7 @@ async def _compute_stats_for_artifact(
     try:
         s = stats_module.compute(session.events_path, ceo_id=ceo.id)
         return asdict(s)
-    except Exception:
+    except Exception:  # noqa: BLE001 -- stats are optional in the artifacts; never fail the run over them
         return None
 
 
@@ -604,7 +604,7 @@ async def _drive_session(
                             border_style="cyan",
                         )
                     )
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 -- reported; writing artifacts must not fail a finished run
                 if headless:
                     print(
                         f"warning: failed to write artifacts: {e}",
@@ -671,7 +671,7 @@ async def _drive_session(
                         console.print(
                             f"[green]/export:[/] created [bold]{archive_path}[/]"
                         )
-                    except Exception as e:
+                    except Exception as e:  # noqa: BLE001 -- reported; a failed /export must not end the session
                         console.print(f"[red]/export failed:[/] {e}")
                     continue
                 if raw.startswith("/"):
@@ -1075,7 +1075,7 @@ def _compute_duration(started_at: str, last_saved_at: str) -> str:
         if total_secs < 0:
             return "-"
         return fmt_duration(total_secs)
-    except Exception:
+    except (TypeError, ValueError):
         return "-"
 
 
@@ -1172,7 +1172,7 @@ def _show_stats(session_id: str) -> int:
         return 1
     try:
         stats = stats_module.compute(session.events_path, ceo_id=session.data.ceo_id)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 -- CLI command: report any failure and exit 1
         console.print(f"[red]Failed to compute stats:[/] {e}")
         return 1
     console.print(stats_module.render_panel(stats))

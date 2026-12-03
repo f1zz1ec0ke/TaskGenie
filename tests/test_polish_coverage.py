@@ -27,7 +27,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -301,10 +301,7 @@ async def test_tool_fire_cancels_pending_child_task() -> None:
     # Manually plant a long-running task that mimics what _tool_assign
     # would create (without needing a real LLM).
     async def _slow():
-        try:
-            await asyncio.sleep(60)
-        except asyncio.CancelledError:
-            raise
+        await asyncio.sleep(60)
         return RunResult(kind="done", report="never")
 
     task = asyncio.create_task(_slow(), name="task-fake")
@@ -457,7 +454,7 @@ def test_mcp_register_namespaces_on_collision() -> None:
     class _FakeTool:
         name = "_collision_target"
         description = "from MCP"
-        inputSchema = {"type": "object", "properties": {}}
+        inputSchema: ClassVar[dict[str, Any]] = {"type": "object", "properties": {}}
 
     client = MCPClient()
     try:
@@ -521,7 +518,7 @@ def test_mcp_register_records_error_on_double_collision() -> None:
     class _Tool:
         name = "_dup"
         description = "d"
-        inputSchema = {"type": "object", "properties": {}}
+        inputSchema: ClassVar[dict[str, Any]] = {"type": "object", "properties": {}}
 
     client = MCPClient()
     try:
@@ -570,15 +567,13 @@ def test_resume_of_asking_session_takes_question_branch(tmp_path: Path) -> None:
 
         def spy_answer(*a, **kw):
             called["answer"] += 1
-            return None  # cancels the resume
+            # cancels the resume
 
         def spy_followup(*a, **kw):
             called["followup"] += 1
-            return None
 
         def spy_unblock(*a, **kw):
             called["unblock"] += 1
-            return None
 
         cli_module._read_answer_input = spy_answer  # type: ignore[assignment]
         cli_module._read_followup_input = spy_followup  # type: ignore[assignment]
@@ -698,7 +693,7 @@ async def test_run_session_cleans_up_when_tui_raises(tmp_path: Path) -> None:
     try:
         try:
             await cli_module._run_session(ceo, _RaisingTUI(), "do the thing")
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 -- the test asserts on whatever propagates
             raised = exc
 
         # Contract 1: the TUI's RuntimeError propagates promptly.
@@ -887,7 +882,7 @@ class _NoopMCP:
         pass
 
     @classmethod
-    async def from_config(cls, _path: str) -> "_NoopMCP":
+    async def from_config(cls, _path: str) -> _NoopMCP:
         return cls()
 
 
@@ -939,8 +934,8 @@ async def test_copy_to_workspace_create_mode(tmp_path: Path) -> None:
     class _A:
         scratch_dir = str(scratch)
         workspace_dir = str(ws)
-        messages: list = []
-        read_workspace_paths: set = set()
+        messages: ClassVar[list] = []
+        read_workspace_paths: ClassVar[set] = set()
 
     result = await _copy_to_workspace(
         _A(), {"scratch_path": "out.bin", "workspace_path": "deliv.bin"}
@@ -963,8 +958,8 @@ async def test_copy_to_workspace_create_refuses_existing(tmp_path: Path) -> None
     class _A:
         scratch_dir = str(scratch)
         workspace_dir = str(ws)
-        messages: list = []
-        read_workspace_paths: set = set()
+        messages: ClassVar[list] = []
+        read_workspace_paths: ClassVar[set] = set()
 
     result = await _copy_to_workspace(
         _A(),
@@ -993,9 +988,9 @@ async def test_copy_to_workspace_overwrite_warns_after_read(tmp_path: Path) -> N
     class _A:
         scratch_dir = str(scratch)
         workspace_dir = str(ws)
-        messages: list = []
+        messages: ClassVar[list] = []
         # Simulate a prior read_workspace of the destination.
-        read_workspace_paths: set = {"draft.md"}
+        read_workspace_paths: ClassVar[set] = {"draft.md"}
 
     result = await _copy_to_workspace(
         _A(),
@@ -1021,8 +1016,8 @@ async def test_copy_to_workspace_missing_source(tmp_path: Path) -> None:
     class _A:
         scratch_dir = str(scratch)
         workspace_dir = str(ws)
-        messages: list = []
-        read_workspace_paths: set = set()
+        messages: ClassVar[list] = []
+        read_workspace_paths: ClassVar[set] = set()
 
     result = await _copy_to_workspace(
         _A(), {"scratch_path": "nope.txt", "workspace_path": "out.txt"}
@@ -1043,8 +1038,8 @@ async def test_copy_from_workspace_basic(tmp_path: Path) -> None:
     class _A:
         scratch_dir = str(scratch)
         workspace_dir = str(ws)
-        messages: list = []
-        read_workspace_paths: set = set()
+        messages: ClassVar[list] = []
+        read_workspace_paths: ClassVar[set] = set()
 
     a = _A()
     result = await _copy_from_workspace(
@@ -1069,8 +1064,8 @@ async def test_copy_from_workspace_missing_source(tmp_path: Path) -> None:
     class _A:
         scratch_dir = str(scratch)
         workspace_dir = str(ws)
-        messages: list = []
-        read_workspace_paths: set = set()
+        messages: ClassVar[list] = []
+        read_workspace_paths: ClassVar[set] = set()
 
     result = await _copy_from_workspace(
         _A(), {"workspace_path": "missing.md", "scratch_path": "local.md"}
@@ -1103,8 +1098,9 @@ async def test_run_drain_skips_on_question_return(tmp_path: Path) -> None:
     the parent re-invokes run() with the user's answer and expects
     pending assignment handles to still be awaitable. Verifies the
     drain-only-on-terminal fix."""
-    from taskgenie.result import RunResult
     import json as _json
+
+    from taskgenie.result import RunResult
 
     Agent.REGISTRY.clear()
     Agent.SCRATCH_ROOT = str(tmp_path / "scratch")
@@ -1116,10 +1112,7 @@ async def test_run_drain_skips_on_question_return(tmp_path: Path) -> None:
     # Plant a fake long-running child task that the drain would
     # otherwise cancel.
     async def _slow() -> RunResult:
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            raise
+        await asyncio.Event().wait()
         return RunResult(kind="done", report="never")
 
     fake_task = asyncio.create_task(_slow(), name="task-fake")
@@ -1176,8 +1169,9 @@ async def test_run_drain_skips_on_question_return(tmp_path: Path) -> None:
 async def test_run_drain_fires_on_done_return(tmp_path: Path) -> None:
     """Inverse of the above: on a terminal kind=done return, the drain
     SHOULD reap in-flight children (the agent isn't coming back)."""
-    from taskgenie.result import RunResult
     import json as _json
+
+    from taskgenie.result import RunResult
 
     Agent.REGISTRY.clear()
     Agent.SCRATCH_ROOT = str(tmp_path / "scratch2")
@@ -1187,10 +1181,7 @@ async def test_run_drain_fires_on_done_return(tmp_path: Path) -> None:
     ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
 
     async def _slow() -> RunResult:
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            raise
+        await asyncio.Event().wait()
         return RunResult(kind="done", report="never")
 
     fake_task = asyncio.create_task(_slow(), name="task-fake")

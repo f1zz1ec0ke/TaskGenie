@@ -95,7 +95,7 @@ class StoryNarrator:
             self._task.cancel()
             try:
                 await self._task
-            except (asyncio.CancelledError, Exception):
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110 -- stopping our own task during TUI shutdown; re-raising would skip the unsubscribe
                 pass
 
     async def _loop(self) -> None:
@@ -117,7 +117,7 @@ class StoryNarrator:
                             break
                     if len(self._buf) > 150:
                         self._buf = self._buf[-150:]
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     pass
 
                 now = time.time()
@@ -133,7 +133,7 @@ class StoryNarrator:
                             self.entries.append(NarrationEntry(text=text))
                             if len(self.entries) > 50:
                                 self.entries = self.entries[-50:]
-                    except Exception:
+                    except Exception:  # noqa: BLE001, S110 -- narration is cosmetic; skip this update
                         pass
                     last_narration = time.time()
         except asyncio.CancelledError:
