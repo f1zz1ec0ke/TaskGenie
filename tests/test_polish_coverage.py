@@ -36,6 +36,7 @@ from taskgenie.agent import Agent
 from taskgenie.config import CONFIG
 from taskgenie.events import BUS, Event
 from taskgenie.interaction import PromptBroker
+from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
 from taskgenie.runner import RunOptions, SessionRunner, plan_resume
@@ -46,10 +47,10 @@ from tests.helpers import auto_answer, quiet_console
 
 
 def _new_ceo() -> Agent:
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     d = tempfile.mkdtemp(prefix="tg-polish-")
-    Agent.SCRATCH_ROOT = d
-    Agent.WORKSPACE_ROOT = d
+    current_org().scratch_root = d
+    current_org().workspace_root = d
     return Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
 
 
@@ -230,7 +231,7 @@ def test_tool_rehire_resets_messages_and_status() -> None:
         name="Worker", role_type="worker", role_prompt="initial role"
     )
     child_id = hire_result["agent_id"]
-    child = Agent.REGISTRY[child_id]
+    child = current_org().agents[child_id]
     # Simulate the child having accumulated messages + a blocked status.
     child.messages.append({"role": "user", "content": "go"})
     child.messages.append({"role": "assistant", "content": "stuck"})
@@ -295,7 +296,7 @@ async def test_tool_fire_cancels_pending_child_task() -> None:
     ceo = _new_ceo()
     hire_result = ceo._tool_hire(name="Worker", role_type="worker", role_prompt="x")
     child_id = hire_result["agent_id"]
-    child = Agent.REGISTRY[child_id]
+    child = current_org().agents[child_id]
 
     # Manually plant a long-running task that mimics what _tool_assign
     # would create (without needing a real LLM).
@@ -326,7 +327,7 @@ def test_tool_fire_does_not_cancel_already_done_task() -> None:
     """If the task already finished, no cancel-on-done weirdness."""
     ceo = _new_ceo()
     hire_result = ceo._tool_hire("W", "worker", "x")
-    child = Agent.REGISTRY[hire_result["agent_id"]]
+    child = current_org().agents[hire_result["agent_id"]]
 
     # Plant a task that's already done.
     async def _finished():
@@ -355,9 +356,9 @@ def test_tool_fire_does_not_cancel_already_done_task() -> None:
 def test_bulk_load_with_missing_parent_orphans_gracefully(tmp_path: Path) -> None:
     """A child whose parent_id points at an agent NOT in the dict should
     still load -- its `.parent` ends up None rather than KeyError."""
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = str(tmp_path)
-    Agent.WORKSPACE_ROOT = str(tmp_path)
+    current_org().agents.clear()
+    current_org().scratch_root = str(tmp_path)
+    current_org().workspace_root = str(tmp_path)
     agents = {
         "orphan-1": {
             "id": "orphan-1",
@@ -376,7 +377,7 @@ def test_bulk_load_with_missing_parent_orphans_gracefully(tmp_path: Path) -> Non
         },
     }
     Agent.bulk_load(agents)
-    orphan = Agent.REGISTRY["orphan-1"]
+    orphan = current_org().agents["orphan-1"]
     assert orphan.parent is None
     print("[bulk_load_with_missing_parent_orphans_gracefully] OK")
 
@@ -384,9 +385,9 @@ def test_bulk_load_with_missing_parent_orphans_gracefully(tmp_path: Path) -> Non
 def test_bulk_load_filters_absent_child_ids(tmp_path: Path) -> None:
     """If parent.child_ids references an id not in the snapshot dict,
     that entry should drop silently rather than crash."""
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = str(tmp_path)
-    Agent.WORKSPACE_ROOT = str(tmp_path)
+    current_org().agents.clear()
+    current_org().scratch_root = str(tmp_path)
+    current_org().workspace_root = str(tmp_path)
     agents = {
         "ceo-1": {
             "id": "ceo-1",
@@ -420,7 +421,7 @@ def test_bulk_load_filters_absent_child_ids(tmp_path: Path) -> None:
         },
     }
     Agent.bulk_load(agents)
-    ceo = Agent.REGISTRY["ceo-1"]
+    ceo = current_org().agents["ceo-1"]
     # Only the real kid links; missing-kid is dropped.
     assert len(ceo.children) == 1
     assert ceo.children[0].id == "real-kid"
@@ -555,16 +556,18 @@ def test_resume_of_asking_session_takes_question_branch(tmp_path: Path) -> None:
     the blocker or follow-up prompt); cancelling it ends the resume
     cleanly with exit code 0."""
     with _isolated_data_paths(tmp_path):
-        Agent.REGISTRY.clear()
-        Agent.SCRATCH_ROOT = str(tmp_path)
-        Agent.WORKSPACE_ROOT = str(tmp_path)
+        current_org().agents.clear()
+        current_org().scratch_root = str(tmp_path)
+        current_org().workspace_root = str(tmp_path)
         session = Session.create("asking test")
         ceo = Agent(name="CEO", role_type="ceo", system_prompt="...")
         session.set_ceo(ceo.id)
         session.mark_question(
             {"question": "X or Y?", "options": ["X", "Y"], "context": ""}
         )
-        session.snapshot_agents({aid: a.to_dict() for aid, a in Agent.REGISTRY.items()})
+        session.snapshot_agents(
+            {aid: a.to_dict() for aid, a in current_org().agents.items()}
+        )
         session.save()
         assert session.data.status == "asking"
 
@@ -603,9 +606,9 @@ def test_runner_snapshots_and_returns_130_when_cancelled(tmp_path: Path) -> None
     task. The runner must catch it, snapshot (so --resume works), return
     130, and leave no CEO task running."""
     with _isolated_data_paths(tmp_path):
-        Agent.REGISTRY.clear()
-        Agent.SCRATCH_ROOT = str(tmp_path)
-        Agent.WORKSPACE_ROOT = str(tmp_path)
+        current_org().agents.clear()
+        current_org().scratch_root = str(tmp_path)
+        current_org().workspace_root = str(tmp_path)
         session = Session.create("ctrl-c test")
         ceo = Agent(name="CEO", role_type="ceo", system_prompt="...")
 
@@ -683,14 +686,16 @@ def test_resume_snapshots_after_mark_answer(tmp_path: Path) -> None:
     flushed to disk before the CEO's next turn -- otherwise a crash during
     that turn would re-ask the same question on the next resume."""
     with _isolated_data_paths(tmp_path):
-        Agent.REGISTRY.clear()
-        Agent.SCRATCH_ROOT = str(tmp_path)
-        Agent.WORKSPACE_ROOT = str(tmp_path)
+        current_org().agents.clear()
+        current_org().scratch_root = str(tmp_path)
+        current_org().workspace_root = str(tmp_path)
         session = Session.create("snapshot-after-mark")
         ceo = Agent(name="CEO", role_type="ceo", system_prompt="...")
         session.set_ceo(ceo.id)
         session.mark_question({"question": "X?", "options": [], "context": ""})
-        session.snapshot_agents({aid: a.to_dict() for aid, a in Agent.REGISTRY.items()})
+        session.snapshot_agents(
+            {aid: a.to_dict() for aid, a in current_org().agents.items()}
+        )
         session.save()
 
         broker = PromptBroker()
@@ -956,11 +961,11 @@ async def test_run_drain_skips_on_question_return(tmp_path: Path) -> None:
 
     from taskgenie.result import RunResult
 
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = str(tmp_path / "scratch")
-    Agent.WORKSPACE_ROOT = str(tmp_path / "ws")
-    Path(Agent.SCRATCH_ROOT).mkdir(exist_ok=True)
-    Path(Agent.WORKSPACE_ROOT).mkdir(exist_ok=True)
+    current_org().agents.clear()
+    current_org().scratch_root = str(tmp_path / "scratch")
+    current_org().workspace_root = str(tmp_path / "ws")
+    Path(current_org().scratch_root).mkdir(exist_ok=True)
+    Path(current_org().workspace_root).mkdir(exist_ok=True)
     ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
 
     # Plant a fake long-running child task that the drain would
@@ -1027,11 +1032,11 @@ async def test_run_drain_fires_on_done_return(tmp_path: Path) -> None:
 
     from taskgenie.result import RunResult
 
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = str(tmp_path / "scratch2")
-    Agent.WORKSPACE_ROOT = str(tmp_path / "ws2")
-    Path(Agent.SCRATCH_ROOT).mkdir(exist_ok=True)
-    Path(Agent.WORKSPACE_ROOT).mkdir(exist_ok=True)
+    current_org().agents.clear()
+    current_org().scratch_root = str(tmp_path / "scratch2")
+    current_org().workspace_root = str(tmp_path / "ws2")
+    Path(current_org().scratch_root).mkdir(exist_ok=True)
+    Path(current_org().workspace_root).mkdir(exist_ok=True)
     ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
 
     async def _slow() -> RunResult:

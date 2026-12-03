@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from taskgenie.event_logger import read_events
+from taskgenie.event_logger import iter_events
 from taskgenie.utils import fmt_count, fmt_duration
 
 
@@ -29,6 +29,9 @@ class AgentSummary:
     status: str = "?"
     blocker: dict[str, str] | None = None
     follow_ups_raised: int = 0
+    # Time generating vs. waiting in TaskGenie's model queue.
+    model_seconds: float = 0.0
+    queued_seconds: float = 0.0
 
 
 @dataclass
@@ -52,6 +55,8 @@ class RunStats:
     started_at: str | None
     ended_at: str | None
     estimated_cost: float = 0.0  # Estimated cost in dollars
+    model_seconds_total: float = 0.0
+    queued_seconds_total: float = 0.0
 
 
 def to_dict(stats: RunStats) -> dict[str, Any]:
@@ -89,7 +94,8 @@ def _parse_ts(ts: Any) -> datetime | None:
 
 
 def compute(events_path: Path, ceo_id: str | None = None) -> RunStats:
-    events = read_events(events_path)
+    # Streamed: a long session's log can be hundreds of MB.
+    events = (row for _end, row in iter_events(events_path))
     agents: dict[str, AgentSummary] = {}
     hires = fires = rehires = 0
     blockers_total = blockers_escalated_to_user = 0
@@ -102,6 +108,8 @@ def compute(events_path: Path, ceo_id: str | None = None) -> RunStats:
     follow_ups_total = 0
     first_ts: datetime | None = None
     last_ts: datetime | None = None
+    model_seconds_total = 0.0
+    queued_seconds_total = 0.0
 
     for ev in events:
         kind = ev.get("kind")
@@ -135,7 +143,7 @@ def compute(events_path: Path, ceo_id: str | None = None) -> RunStats:
                 )
             continue
 
-        agent = agents.get(aid)
+        agent = agents.get(aid) if aid else None
         if not agent:
             continue
 
@@ -158,6 +166,12 @@ def compute(events_path: Path, ceo_id: str | None = None) -> RunStats:
             agent.completion_tokens += ct
             prompt_tokens_total += pt
             completion_tokens_total += ct
+            queued = float(data.get("queued_ms", 0.0) or 0.0) / 1000.0
+            total = float(data.get("duration_ms", 0.0) or 0.0) / 1000.0
+            agent.queued_seconds += queued
+            agent.model_seconds += max(0.0, total - queued)
+            queued_seconds_total += queued
+            model_seconds_total += max(0.0, total - queued)
         elif kind == "follow_up_suggested":
             agent.follow_ups_raised += 1
             follow_ups_total += 1
@@ -216,6 +230,8 @@ def compute(events_path: Path, ceo_id: str | None = None) -> RunStats:
         started_at=first_ts.isoformat(timespec="seconds") if first_ts else None,
         ended_at=last_ts.isoformat(timespec="seconds") if last_ts else None,
         estimated_cost=estimated_cost,
+        model_seconds_total=model_seconds_total,
+        queued_seconds_total=queued_seconds_total,
     )
 
 

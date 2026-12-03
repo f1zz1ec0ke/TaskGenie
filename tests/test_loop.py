@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
+from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
 from tests.helpers import BusRecorder
@@ -180,7 +181,9 @@ class HappyPathLLM(ScriptedLLM):
                 ],
             }
         if turn == 2:
-            mgr = next(a for a in Agent.REGISTRY.values() if a.name == "ResearchMgr")
+            mgr = next(
+                a for a in current_org().agents.values() if a.name == "ResearchMgr"
+            )
             alice_id = next(c.id for c in mgr.children if c.name == "Alice")
             bob_id = next(c.id for c in mgr.children if c.name == "Bob")
             return {
@@ -389,7 +392,7 @@ class EscalationLLM(ScriptedLLM):
 
 
 def _reset_state(mock_llm):
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     agent_module.LLM = mock_llm  # type: ignore[assignment]
 
 
@@ -408,7 +411,7 @@ async def test_happy_path() -> None:
     assert isinstance(result, RunResult), result
     assert result.kind == "done", result
     assert "Claude Code" in result.report and "Aider" in result.report, result.report
-    names = {a.name for a in Agent.REGISTRY.values()}
+    names = {a.name for a in current_org().agents.values()}
     assert names == {"CEO", "ResearchMgr", "Alice", "Bob"}, names
     vm = rec.projection()
     assert {v.name for v in vm.agents.values()} == names
@@ -435,7 +438,7 @@ async def test_escalation_with_user_unblock() -> None:
     assert "exec_code" in result.reason, result.reason
 
     # Verify the blocker propagated up: worker, manager, and CEO all should be blocked.
-    by_name = {a.name: a for a in Agent.REGISTRY.values()}
+    by_name = {a.name: a for a in current_org().agents.values()}
     assert by_name["CEO"].status == "blocked"
     assert by_name["AnalysisMgr"].status == "blocked"
     assert by_name["Quant"].status == "blocked"

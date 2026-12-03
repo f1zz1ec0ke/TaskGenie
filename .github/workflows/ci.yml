@@ -40,3 +40,21 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]"
       - run: pytest tests/ -v --timeout=60
+
+  # The web UI in a real browser: a whole session against the scripted model
+  # (scripts/demo_llm.py), desktop and phone layouts, no console errors.
+  web-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e ".[dev]" playwright
+      - run: python -m playwright install --with-deps chromium
+      - run: python scripts/web_smoke.py --artifacts smoke-artifacts
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: web-smoke
+          path: smoke-artifacts

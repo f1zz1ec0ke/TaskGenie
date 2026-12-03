@@ -41,6 +41,7 @@ from taskgenie.context import (
     dump_large_tool_result,
     should_compact,
 )
+from taskgenie.org import current_org
 
 
 def _tc(call_id: str, tool_name: str, **args):
@@ -329,9 +330,9 @@ class _BigToolThenCompleteLLM:
 def _new_worker(tmp_path: Path) -> Agent:
     """Create a worker-like agent we can run end-to-end with the scripted
     LLM. Worker because it has access to write_file / read_file."""
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = str(tmp_path)
-    Agent.WORKSPACE_ROOT = str(tmp_path)
+    current_org().agents.clear()
+    current_org().scratch_root = str(tmp_path)
+    current_org().workspace_root = str(tmp_path)
     return Agent(
         name="Worker",
         role_type="worker",
@@ -343,9 +344,9 @@ async def test_large_tool_result_dumped_to_scratch(tmp_path: Path) -> None:
     """End-to-end: a tool that returns a huge string lands in messages as a
     pointer, the full text is on disk in scratch, and no over-threshold
     blob remains inline."""
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = str(tmp_path / "scratch")
-    Agent.WORKSPACE_ROOT = str(tmp_path / "workspace")
+    current_org().agents.clear()
+    current_org().scratch_root = str(tmp_path / "scratch")
+    current_org().workspace_root = str(tmp_path / "workspace")
     worker = Agent(
         name="HeavyWorker",
         role_type="worker",
@@ -464,9 +465,9 @@ class _CountingLLM:
 async def test_pre_call_compaction_triggers_when_over_threshold(tmp_path: Path) -> None:
     """If self.messages already exceeds the threshold, agent.run() should
     invoke the Archivist BEFORE the LLM call."""
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = str(tmp_path)
-    Agent.WORKSPACE_ROOT = str(tmp_path)
+    current_org().agents.clear()
+    current_org().scratch_root = str(tmp_path)
+    current_org().workspace_root = str(tmp_path)
     worker = Agent(name="W", role_type="worker", system_prompt="ssssss" * 100)
 
     # Stuff its messages with bloat BEFORE run() starts.
@@ -508,9 +509,9 @@ async def test_pre_call_compaction_triggers_when_over_threshold(tmp_path: Path) 
 async def test_context_error_triggers_compact_and_retry(tmp_path: Path) -> None:
     """The first LLM call raises a context-length error; the agent must
     force a compaction and retry once. We track retries via a counter."""
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = str(tmp_path)
-    Agent.WORKSPACE_ROOT = str(tmp_path)
+    current_org().agents.clear()
+    current_org().scratch_root = str(tmp_path)
+    current_org().workspace_root = str(tmp_path)
     worker = Agent(name="W", role_type="worker", system_prompt="...")
     # Pre-load enough messages that the Archivist will have something to
     # compact (compact_messages no-ops when middle < 2).

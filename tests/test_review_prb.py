@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
 from taskgenie.config import CONFIG
+from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.session import STATE_FILE, Session, SessionData
 from taskgenie.tools.registry import REGISTRY
@@ -114,10 +115,10 @@ def _new_ceo() -> Agent:
     """See test_review_pra._new_ceo for why we use mkdtemp instead of a
     TemporaryDirectory context manager (the old version deleted the
     scratch dir before the test ran)."""
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     d = tempfile.mkdtemp(prefix="tg-test-prb-")
-    Agent.SCRATCH_ROOT = d
-    Agent.WORKSPACE_ROOT = d
+    current_org().scratch_root = d
+    current_org().workspace_root = d
     return Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
 
 
@@ -230,7 +231,7 @@ def test_ceo_tool_change_surfaces_in_diff(tmp_path: Path) -> None:
     resume-time tool diff. Pre-fix, the ceo bucket was never persisted."""
     object.__setattr__(CONFIG, "data_dir", str(tmp_path / "data"))
     CONFIG.sessions_dir.mkdir(parents=True, exist_ok=True)
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     session = Session.create("ceo-diff-test")
     session.save()
 
@@ -311,10 +312,10 @@ async def test_turn_limit_exhaustion_returns_exhausted() -> None:
 def test_hire_at_max_depth_returns_error() -> None:
     """An agent at depth >= max_depth must refuse to hire and return an
     error dict. Pre-fix this was never tested -- off-by-one prone."""
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     with tempfile.TemporaryDirectory() as d:
-        Agent.SCRATCH_ROOT = d
-        Agent.WORKSPACE_ROOT = d
+        current_org().scratch_root = d
+        current_org().workspace_root = d
         # Build a chain up to exactly max_depth.
         ceo = Agent(name="CEO", role_type="ceo", system_prompt="...")
         current = ceo
@@ -337,17 +338,17 @@ def test_hire_at_max_depth_returns_error() -> None:
         assert "error" in result
         assert "max hierarchy depth" in result["error"]
         # Critical: nothing got added to REGISTRY.
-        assert not any(a.name == "OneTooDeep" for a in Agent.REGISTRY.values())
+        assert not any(a.name == "OneTooDeep" for a in current_org().agents.values())
     print("[hire_at_max_depth_returns_error] OK")
 
 
 def test_hire_below_max_depth_succeeds() -> None:
     """Sanity check that hires below the cap still work -- so we know
     the cap isn't off-by-one in the opposite direction."""
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     with tempfile.TemporaryDirectory() as d:
-        Agent.SCRATCH_ROOT = d
-        Agent.WORKSPACE_ROOT = d
+        current_org().scratch_root = d
+        current_org().workspace_root = d
         ceo = Agent(name="CEO", role_type="ceo", system_prompt="...")
         assert ceo.depth == 0
         result = ceo._tool_hire(name="Mgr", role_type="manager", role_prompt="...")

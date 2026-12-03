@@ -124,7 +124,7 @@ def _safe_jsonable(obj: Any) -> Any:
 def _agent_tree(ceo: Agent) -> list[dict[str, Any]]:
     """Snapshot every agent: id, name, role, status, parent, follow_ups, report."""
     nodes: list[dict[str, Any]] = []
-    for a in Agent.REGISTRY.values():
+    for a in ceo.org.agents.values():
         # Pull the agent's final report from its last "complete" message if any.
         report = ""
         for m in reversed(a.messages):

@@ -36,6 +36,7 @@ from rich.text import Text
 from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
 from taskgenie.events import Event
+from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.terminal import format_event
 from taskgenie.tools.work import _safe_path
@@ -146,10 +147,10 @@ def _new_ceo() -> Agent:
     pattern deleted the tempdir before the test could use it, so every
     CEO created here was silently writing under a path that wouldn't be
     cleaned up by the context manager."""
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     d = tempfile.mkdtemp(prefix="tg-test-pra-")
-    Agent.SCRATCH_ROOT = d
-    Agent.WORKSPACE_ROOT = d
+    current_org().scratch_root = d
+    current_org().workspace_root = d
     return Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
 
 

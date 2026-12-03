@@ -5,7 +5,7 @@ import json
 import logging
 import time
 import uuid
-from typing import Any, ClassVar, Literal
+from typing import Any, Literal
 
 from taskgenie.archivist import (
     CompactionSkipped,
@@ -18,8 +18,10 @@ from taskgenie.events import BUS, Event
 from taskgenie.live import LIVE
 from taskgenie.llm import LLM
 from taskgenie.llm import is_context_length_error as _is_context_length_error
+from taskgenie.org import Org, current_org
 from taskgenie.prompts import NO_TOOL_CALL_NUDGE, manager_prompt, worker_prompt
 from taskgenie.result import RunResult
+from taskgenie.scheduler import lane_for_role
 from taskgenie.tools import REGISTRY
 from taskgenie.tools.work import scratch_for
 
@@ -90,15 +92,6 @@ def seal_unanswered_tool_calls(messages: list[dict[str, Any]]) -> int:
 class Agent:
     """Recursive agent: CEO, manager, and worker are all this class with different prompts/tools."""
 
-    REGISTRY: ClassVar[dict[str, Agent]] = {}
-    # Optional scratch root injected by the active session; if None, falls back
-    # to CONFIG.scratch_dir-derived behaviour.
-    SCRATCH_ROOT: str | None = None
-    # Shared workspace for deliverable-style artifacts (code, docs, etc.).
-    # Workers write here via write_workspace; everyone can read via
-    # read_workspace / list_workspace.
-    WORKSPACE_ROOT: str | None = None
-
     def __init__(
         self,
         name: str,
@@ -107,7 +100,13 @@ class Agent:
         parent: Agent | None = None,
         depth: int = 0,
         agent_id: str | None = None,
+        org: Org | None = None,
     ) -> None:
+        # The session this agent works for: its agents (by id) and its
+        # scratch / workspace roots. A hire joins its parent's org.
+        if org is None:
+            org = parent.org if parent is not None else current_org()
+        self.org: Org = org
         self.id = agent_id or f"{name}-{uuid.uuid4().hex[:6]}"
         self.name = name
         self.role_type: RoleType = role_type
@@ -170,9 +169,13 @@ class Agent:
         # Set by the web UI; the run loop holds at its next turn boundary.
         self.paused: bool = False
         self._resume_event: asyncio.Event | None = None
-        self.scratch_dir = scratch_for(self.id, root=Agent.SCRATCH_ROOT)
-        self.workspace_dir = Agent.WORKSPACE_ROOT
-        Agent.REGISTRY[self.id] = self
+        # Bumped by every event this agent emits (see save_fingerprint).
+        self._revision: int = 0
+        self.scratch_dir = scratch_for(self.id, root=org.scratch_root)
+        # Shared workspace for deliverables: workers write here via
+        # write_workspace; everyone can read it.
+        self.workspace_dir = org.workspace_root
+        org.agents[self.id] = self
         BUS.publish(
             Event(
                 "spawn",
@@ -241,8 +244,9 @@ class Agent:
         return out
 
     @classmethod
-    def _rehydrate_one(cls, d: dict[str, Any]) -> Agent:
+    def _rehydrate_one(cls, d: dict[str, Any], org: Org) -> Agent:
         agent = cls.__new__(cls)
+        agent.org = org
         agent.id = d["id"]
         agent.name = d["name"]
         agent.role_type = d["role_type"]
@@ -267,6 +271,7 @@ class Agent:
         agent.inbox = list(d.get("inbox", []) or [])
         agent.paused = False
         agent._resume_event = None
+        agent._revision = 0
         agent.blocker_reason = d.get("blocker_reason", "")
         agent.blocker_needs = d.get("blocker_needs", "")
         agent.follow_ups = d.get("follow_ups", [])
@@ -297,39 +302,42 @@ class Agent:
         agent.prompt_tokens = d.get("prompt_tokens", 0)
         agent.completion_tokens = d.get("completion_tokens", 0)
         agent.scratch_dir = d["scratch_dir"]
-        agent.workspace_dir = Agent.WORKSPACE_ROOT
-        cls.REGISTRY[agent.id] = agent
+        agent.workspace_dir = org.workspace_root
+        org.agents[agent.id] = agent
         return agent
 
     @classmethod
-    def bulk_load(cls, agents: dict[str, dict[str, Any]]) -> None:
-        """Rehydrate a previously-saved set of agents into REGISTRY.
-        Resets REGISTRY first so a fresh process starts clean.
+    def bulk_load(
+        cls, agents: dict[str, dict[str, Any]], org: Org | None = None
+    ) -> None:
+        """Rehydrate a previously-saved set of agents into `org` (default:
+        the current one), replacing whatever agents it had.
 
         Re-emits `spawn`/`state`/`blocked` events tagged `replay=True` so
         live views (the web UI) can rebuild the tree while persistent
         consumers (event_logger -> stats.compute) can ignore the
         replays for counter purposes.
         """
-        cls.REGISTRY.clear()
+        if org is None:
+            org = current_org()
+        org.agents.clear()
+        registry = org.agents
         # Two passes: instantiate all, then patch parent/child links so order
         # doesn't matter.
         for d in agents.values():
-            cls._rehydrate_one(d)
+            cls._rehydrate_one(d, org)
         # Sort by depth ASC so re-emitted spawn events arrive parent-first.
         # If a child's spawn arrived before its parent's, a live view would
         # treat the child as root (or build an incomplete tree) until
         # the parent's spawn corrected things.
         ordered = sorted(agents.values(), key=lambda d: d.get("depth", 0))
         for d in ordered:
-            agent = cls.REGISTRY[d["id"]]
+            agent = registry[d["id"]]
             parent_id = d.get("parent_id")
             if parent_id:
-                agent.parent = cls.REGISTRY.get(parent_id)
+                agent.parent = registry.get(parent_id)
             agent.children = [
-                cls.REGISTRY[cid]
-                for cid in d.get("child_ids", [])
-                if cid in cls.REGISTRY
+                registry[cid] for cid in d.get("child_ids", []) if cid in registry
             ]
             BUS.publish(
                 Event(
@@ -379,7 +387,28 @@ class Agent:
         return tools
 
     def _emit(self, kind: str, **data: Any) -> None:
+        self._revision += 1
         BUS.publish(Event(kind, self.id, self.name, data=data))  # type: ignore[arg-type]
+
+    def save_fingerprint(self) -> tuple[Any, ...]:
+        """Changes whenever this agent's saved state (`to_dict`) may have:
+        a save rewrites only agents whose fingerprint moved. Every state
+        change that emits an event bumps `_revision`; the rest covers
+        changes that don't (a message appended, the history replaced by a
+        compaction, a child's task finishing)."""
+        return (
+            self._revision,
+            id(self.messages),
+            len(self.messages),
+            self.status,
+            len(self.children),
+            len(self.task_targets),
+            len(self._delivered_handles),
+            sum(1 for t in self.task_assignments.values() if t.done()),
+            len(self.inbox),
+            len(self.follow_ups),
+            self.prompt_tokens + self.completion_tokens,
+        )
 
     def _set_status(self, status: Status, **extra: Any) -> None:
         self.status = status
@@ -463,7 +492,7 @@ class Agent:
             before_tokens=before_tokens,
             keep_recent=CONFIG.compact_keep_recent,
         )
-        start = time.monotonic()
+        start = time.perf_counter()
         end_payload: dict[str, Any] = {
             "before_messages": before,
             "before_tokens": before_tokens,
@@ -477,7 +506,9 @@ class Agent:
         after_tokens: int | None = None
         try:
             try:
-                new_messages = await compact_messages(self.name, self.messages)
+                new_messages = await compact_messages(
+                    self.name, self.messages, agent_id=self.id
+                )
             except CompactionSkipped as e:
                 # Structural no-op -- advance floor so we don't keep
                 # invoking the archivist on the same history every
@@ -534,7 +565,7 @@ class Agent:
             outcome = "success"
             return True
         finally:
-            duration_ms = (time.monotonic() - start) * 1000
+            duration_ms = (time.perf_counter() - start) * 1000
             end_payload["duration_ms"] = duration_ms
             # Tally for the parent-visible telemetry. duration_ms is
             # cumulative across every attempt (success/skipped/failed)
@@ -661,6 +692,9 @@ class Agent:
                 tools=self.tools,
                 model_override=model_override,
                 on_delta=self._on_live_delta,
+                lane=lane_for_role(self.role_type),
+                agent_id=self.id,
+                label=self.name,
             )
         finally:
             LIVE.end(self.id)
@@ -820,6 +854,7 @@ class Agent:
                 prompt_tokens=usage.get("prompt_tokens", 0),
                 completion_tokens=usage.get("completion_tokens", 0),
                 duration_ms=response.get("duration_ms", 0.0),
+                queued_ms=response.get("queued_ms", 0.0),
                 finish_reason=response.get("finish_reason"),
                 reasoning=response.get("reasoning", "") or "",
             )
@@ -830,10 +865,10 @@ class Agent:
 
             # Check session token budget (if configured)
             if CONFIG.max_session_tokens > 0:
-                # Sum all agents' tokens from the registry
+                # Sum every agent's tokens in this session
                 total = sum(
                     a.prompt_tokens + a.completion_tokens
-                    for a in Agent.REGISTRY.values()
+                    for a in self.org.agents.values()
                 )
                 if total > CONFIG.max_session_tokens:
                     self._set_status("error", error="Session token budget exceeded")
@@ -1237,7 +1272,7 @@ class Agent:
         target_id = self.task_targets.get(handle)
         if target_id is None:
             return {"status": "error", "error": "unknown task_handle"}
-        child = Agent.REGISTRY.get(target_id)
+        child = self.org.agents.get(target_id)
         name = child.name if child else target_id
         status = child.status if child else "unknown"
         return {
@@ -1340,7 +1375,7 @@ class Agent:
         return count
 
     def _lookup_child(self, agent_id: str) -> Agent | str:
-        child = Agent.REGISTRY.get(agent_id)
+        child = self.org.agents.get(agent_id)
         if not child:
             return f"no agent with id {agent_id}"
         if child not in self.children:

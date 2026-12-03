@@ -13,9 +13,22 @@ stream token by token so the live view has something to show. Agents that
 receive a message from you (web UI) acknowledge it on their next turn.
 
 Options:
-  --speed F   playback speed multiplier (default 1.0; 0 = no delays)
-  --ask       the CEO asks you a question before starting
-  --no-usage  reject `stream_options` like some servers do (tests fallback)
+  --speed F      playback speed multiplier (default 1.0; 0 = no delays)
+  --ask          the CEO asks you a question before starting
+  --no-usage     reject `stream_options` like some servers do (tests fallback)
+  --company N    a generated company of about N agents instead of the small
+                 one (departments, teams, workers): a scale rehearsal
+  --chaos P      each reply goes wrong with probability P (bad tool JSON, an
+                 unknown tool, a call written as text, an empty reply, a slow
+                 or dropped stream, HTTP 500, context overflow); best with
+                 --company, whose agents retry what failed
+  --seed S       make --chaos reproducible
+  --slots K      behave like a server with K parallel slots: requests beyond
+                 that queue here (and are counted -- TaskGenie should never
+                 send more than its TASKGENIE_MAX_CONCURRENT_LLM)
+
+GET /demo/stats reports requests by role, faults injected, peak concurrency
+and how many requests had to queue at the server.
 """
 
 from __future__ import annotations
@@ -23,9 +36,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import random
 import re
 import time
 import uuid
+from collections import Counter
 from typing import Any
 
 from aiohttp import web
@@ -389,6 +404,210 @@ def _report(followup: bool = False) -> str:
     )
 
 
+# -- a big company (--company N) ---------------------------------------------------
+#
+# The CEO hires departments; in a big company each department hires teams;
+# the leaves are workers who each write one file. Every agent decides its next
+# step from what has actually succeeded so far (hired, assigned, awaited,
+# written) rather than from a turn count, so a reply that went wrong
+# (--chaos) is simply retried on the next turn.
+
+_ERROR_PREFIXES = (
+    "ERROR",
+    "[error]",
+    "[tool_error]",
+    "[tool_pipeline_error]",
+    "[tool_args_error]",
+    "[unknown_tool]",
+)
+
+
+class Company:
+    """Shape of a generated org of about `size` agents."""
+
+    def __init__(self, size: int) -> None:
+        size = max(4, size)
+        if size <= 40:
+            self.depts = max(1, round((size - 1) ** 0.5))
+            self.teams = 0
+            self.workers = max(1, (size - 1 - self.depts) // self.depts)
+        else:
+            self.depts = max(2, round(size ** (1 / 3)))
+            self.teams = self.depts
+            leaves = size - 1 - self.depts - self.depts * self.teams
+            self.workers = max(1, round(leaves / (self.depts * self.teams)))
+
+    @property
+    def total(self) -> int:
+        managers = self.depts * (1 + self.teams)
+        leaves = self.depts * max(1, self.teams) * self.workers
+        return 1 + managers + leaves
+
+    def children(self, who: str) -> list[str]:
+        if who == "CEO":
+            return [f"Dept{i}" for i in range(1, self.depts + 1)]
+        m = re.fullmatch(r"Dept(\d+)", who)
+        if m and self.teams:
+            return [f"{who}Team{j}" for j in range(1, self.teams + 1)]
+        if m or re.fullmatch(r"Dept\d+Team\d+", who):
+            return [f"{who}W{k}" for k in range(1, self.workers + 1)]
+        return []
+
+    def is_worker(self, who: str) -> bool:
+        return bool(re.fullmatch(r"Dept\d+(Team\d+)?W\d+", who))
+
+
+def _outcomes(after: list[dict[str, Any]]) -> list[tuple[str, Any, bool]]:
+    """(tool, parsed result, succeeded) for each tool reply in `after`."""
+    names: dict[str, str] = {}
+    out: list[tuple[str, Any, bool]] = []
+    for m in after:
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                names[tc.get("id", "")] = (tc.get("function") or {}).get("name", "")
+        elif m.get("role") == "tool":
+            content = str(m.get("content") or "")
+            ok = not content.lstrip().startswith(_ERROR_PREFIXES)
+            value = _safe_json(content)
+            if "error" in value:
+                ok = False
+            out.append((names.get(m.get("tool_call_id", ""), ""), value, ok))
+    return out
+
+
+def _company_plan(
+    who: str, messages: list[dict[str, Any]], company: Company
+) -> dict[str, Any]:
+    _turns, task, after = _since_task(messages)
+    outcomes = _outcomes(after)
+    note = _user_note(messages)
+    prefix = f'Noted your message ("{note[:80]}"). ' if note else ""
+
+    if company.is_worker(who):
+        wrote = any(tool == "write_workspace" and ok for tool, _v, ok in outcomes)
+        path = (
+            re.sub(r"(Dept\d+)(Team\d+)?(W\d+)", r"\1/\2/\3", who)
+            .lower()
+            .replace("//", "/")
+        )
+        if not wrote:
+            return {
+                "reasoning": f"My part: {task[:80]}. One file, kept small.",
+                "content": prefix + f"Writing {path}.md.",
+                "calls": [
+                    _call(
+                        "write_workspace",
+                        path=f"{path}.md",
+                        content=f"# {who}\n\nDone: {task[:120]}\n",
+                        mode="overwrite",
+                    )
+                ],
+            }
+        return {
+            "content": prefix + "Written.",
+            "calls": [_call("complete", report=f"{who} wrote {path}.md")],
+        }
+
+    kids = company.children(who)
+    known = _known(messages)
+    missing = [k for k in kids if k not in known]
+    if missing:
+        role = "worker" if company.is_worker(missing[0]) else "manager"
+        return {
+            "reasoning": f"{len(kids)} reports under me; {len(missing)} still to hire.",
+            "content": prefix + f"Hiring {len(missing)}.",
+            "calls": [
+                _call(
+                    "hire",
+                    name=k,
+                    role_type=role,
+                    role_prompt=f"Own the {k} slice of the work.",
+                )
+                for k in missing
+            ],
+        }
+    handles = {
+        v["agent_id"]: v["task_handle"]
+        for tool, v, ok in outcomes
+        if tool == "assign" and ok and "task_handle" in v
+    }
+    todo = [k for k in kids if known[k] not in handles]
+    if todo:
+        return {
+            "content": prefix + f"Assigning {len(todo)} in parallel.",
+            "calls": [
+                _call(
+                    "assign",
+                    agent_id=known[k],
+                    task=f"Deliver the {k} part of: {task[:100]}",
+                )
+                for k in todo
+            ],
+        }
+    if not any(tool == "await_results" and ok for tool, _v, ok in outcomes):
+        return {
+            "content": f"Waiting on {len(handles)}.",
+            "calls": [_call("await_results", task_handles=list(handles.values()))],
+        }
+    if who == "CEO":
+        rows = "\n".join(f"| {k} | delivered |" for k in kids)
+        report = (
+            f"## Summary\n\nA company of {company.total} agents delivered the task.\n\n"
+            f"| Department | Status |\n|---|---|\n{rows}\n"
+        )
+    else:
+        report = f"{who}: all {len(kids)} reports delivered."
+    return {
+        "content": prefix + "Everyone reported back.",
+        "calls": [_call("complete", report=report)],
+    }
+
+
+# -- faults (--chaos P) ---------------------------------------------------------------
+
+FAULTS = (
+    ("bad_json", 3),  # tool arguments that aren't JSON
+    ("unknown_tool", 2),  # a tool that doesn't exist
+    ("text_call", 3),  # the call written as text instead of a tool call
+    ("empty", 2),  # nothing at all
+    ("slow", 2),  # a very slow stream
+    ("drop", 2),  # the connection drops mid-stream
+    ("http500", 2),  # the server errors
+    ("context", 1),  # "maximum context length exceeded"
+)
+
+
+def _pick_fault(rng: Any) -> str:
+    total = sum(w for _f, w in FAULTS)
+    r = rng.uniform(0, total)
+    for fault, weight in FAULTS:
+        r -= weight
+        if r <= 0:
+            return fault
+    return FAULTS[-1][0]
+
+
+def _apply_fault(plan: dict[str, Any], fault: str) -> dict[str, Any]:
+    plan = dict(plan)
+    calls = list(plan.get("calls", []))
+    if fault == "bad_json" and calls:
+        calls[0] = dict(calls[0], arguments=calls[0]["arguments"][:-1] + ',"oops":')
+    elif fault == "unknown_tool" and calls:
+        calls[0] = dict(calls[0], name="do_the_thing")
+    elif fault == "text_call" and calls:
+        first = calls[0]
+        plan["content"] = (
+            plan.get("content", "")
+            + f'\n<tool_call>{{"name": "{first["name"]}", "arguments": {first["arguments"]}}}</tool_call>'
+        )
+        calls = []
+    elif fault == "empty":
+        plan = {"content": ""}
+        calls = []
+    plan["calls"] = calls
+    return plan
+
+
 # -- HTTP ---------------------------------------------------------------------
 
 
@@ -407,13 +626,46 @@ def _pieces(text: str, size: int = 4) -> list[str]:
     return [text[i : i + size] for i in range(0, len(text), size)] or [""]
 
 
-def make_app(speed: float, ask: bool, usage: bool) -> web.Application:
+def make_app(
+    speed: float,
+    ask: bool,
+    usage: bool,
+    *,
+    company: int = 0,
+    chaos: float = 0.0,
+    seed: int | None = None,
+    slots: int = 0,
+) -> web.Application:
     delay = 0.0 if speed <= 0 else 0.025 / speed
+    org = Company(company) if company else None
+    rng = random.Random(seed)
+    gate = asyncio.Semaphore(slots) if slots else None
+    stats: dict[str, Any] = {
+        "requests": 0,
+        "by_role": Counter(),
+        "faults": Counter(),
+        "active": 0,
+        "peak": 0,
+        "queued_at_server": 0,
+        "company_size": org.total if org else None,
+    }
 
     async def models(request: web.Request) -> web.Response:
         return web.json_response(
             {"object": "list", "data": [{"id": "demo", "object": "model"}]}
         )
+
+    async def demo_stats(request: web.Request) -> web.Response:
+        return web.json_response(
+            {k: dict(v) if isinstance(v, Counter) else v for k, v in stats.items()}
+        )
+
+    def role_of(who: str) -> str:
+        if who in ("archivist", "narrator", "CEO"):
+            return who.lower()
+        if org is not None:
+            return "worker" if org.is_worker(who) else "manager"
+        return "manager" if who in DEPARTMENTS else "worker"
 
     async def completions(request: web.Request) -> web.StreamResponse:
         req = await request.json()
@@ -422,8 +674,47 @@ def make_app(speed: float, ask: bool, usage: bool) -> web.Application:
                 {"error": {"message": "Unrecognized request argument: stream_options"}},
                 status=400,
             )
+        stats["requests"] += 1
+        if gate is not None:
+            if gate.locked():
+                stats["queued_at_server"] += 1
+            await gate.acquire()
+        stats["active"] += 1
+        stats["peak"] = max(stats["peak"], stats["active"])
+        try:
+            return await respond(request, req)
+        finally:
+            stats["active"] -= 1
+            if gate is not None:
+                gate.release()
+
+    async def respond(request: web.Request, req: dict[str, Any]) -> web.StreamResponse:
         messages = req.get("messages", [])
         who = _who(messages)
+        stats["by_role"][role_of(who)] += 1
+        fault = _pick_fault(rng) if chaos and rng.random() < chaos else None
+        if (
+            fault
+            and who in ("archivist", "narrator")
+            and fault not in ("http500", "slow")
+        ):
+            fault = None
+        if fault:
+            stats["faults"][fault] += 1
+        if fault == "http500":
+            return web.json_response(
+                {"error": {"message": "demo: injected server error"}}, status=500
+            )
+        if fault == "context":
+            return web.json_response(
+                {
+                    "error": {
+                        "message": "This model's maximum context length is 4096 tokens.",
+                        "code": "context_length_exceeded",
+                    }
+                },
+                status=400,
+            )
         if who == "archivist":
             plan = {
                 "content": "Earlier: the agent planned, hired and assigned work; files were written.",
@@ -434,8 +725,13 @@ def make_app(speed: float, ask: bool, usage: bool) -> web.Application:
                 "content": "Middle management, now with a web dashboard. Progress, allegedly.",
                 "calls": [],
             }
+        elif org is not None:
+            plan = _company_plan(who, messages, org)
         else:
             plan = _plan(who, messages, ask)
+        if fault in ("bad_json", "unknown_tool", "text_call", "empty"):
+            plan = _apply_fault(plan, fault)
+        step = delay * (15 if fault == "slow" else 1)
         prompt_tokens = sum(len(str(m.get("content", ""))) for m in messages) // 4
         calls = [
             dict(c, id=f"call_{uuid.uuid4().hex[:12]}") for c in plan.get("calls", [])
@@ -465,7 +761,9 @@ def make_app(speed: float, ask: bool, usage: bool) -> web.Application:
                     }
                     for c in calls
                 ]
-            await asyncio.sleep(delay * 10)
+            await asyncio.sleep(step * 10)
+            if fault == "drop" and request.transport is not None:
+                request.transport.close()
             return web.json_response(
                 {
                     "id": "chatcmpl-demo",
@@ -492,10 +790,13 @@ def make_app(speed: float, ask: bool, usage: bool) -> web.Application:
             _pieces(plan.get("reasoning", "")) if plan.get("reasoning") else []
         ):
             await resp.write(_chunk({"reasoning_content": piece}))
-            await asyncio.sleep(delay)
-        for piece in _pieces(plan.get("content", "")):
+            await asyncio.sleep(step)
+        for n, piece in enumerate(_pieces(plan.get("content", ""))):
+            if fault == "drop" and n == 3 and request.transport is not None:
+                request.transport.close()  # mid-stream: the client must retry
+                return resp
             await resp.write(_chunk({"content": piece}))
-            await asyncio.sleep(delay)
+            await asyncio.sleep(step)
         for i, c in enumerate(calls):
             await resp.write(
                 _chunk(
@@ -517,7 +818,7 @@ def make_app(speed: float, ask: bool, usage: bool) -> web.Application:
                         {"tool_calls": [{"index": i, "function": {"arguments": piece}}]}
                     )
                 )
-                await asyncio.sleep(delay / 2)
+                await asyncio.sleep(step / 2)
         await resp.write(_chunk({}, "tool_calls" if calls else "stop"))
         if req.get("stream_options", {}).get("include_usage"):
             body = {
@@ -536,6 +837,7 @@ def make_app(speed: float, ask: bool, usage: bool) -> web.Application:
     app = web.Application()
     app.router.add_get("/v1/models", models)
     app.router.add_post("/v1/chat/completions", completions)
+    app.router.add_get("/demo/stats", demo_stats)
     return app
 
 
@@ -548,9 +850,21 @@ def main() -> None:
     parser.add_argument("--speed", type=float, default=1.0)
     parser.add_argument("--ask", action="store_true")
     parser.add_argument("--no-usage", action="store_true")
+    parser.add_argument("--company", type=int, default=0)
+    parser.add_argument("--chaos", type=float, default=0.0)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--slots", type=int, default=0)
     args = parser.parse_args()
     web.run_app(
-        make_app(args.speed, args.ask, not args.no_usage),
+        make_app(
+            args.speed,
+            args.ask,
+            not args.no_usage,
+            company=args.company,
+            chaos=args.chaos,
+            seed=args.seed,
+            slots=args.slots,
+        ),
         host=args.host,
         port=args.port,
         print=lambda *_: print(

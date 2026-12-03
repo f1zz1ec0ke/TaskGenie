@@ -20,14 +20,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
 from taskgenie.archivist import CompactionSkipped, CompactionTransientFailure
+from taskgenie.org import current_org
 from taskgenie.result import RunResult
 
 
 def _new_agent() -> Agent:
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     d = tempfile.mkdtemp(prefix="tg-test-tele-")
-    Agent.SCRATCH_ROOT = d
-    Agent.WORKSPACE_ROOT = d
+    current_org().scratch_root = d
+    current_org().workspace_root = d
     return Agent(name="W", role_type="worker", system_prompt="...")
 
 
@@ -46,7 +47,7 @@ async def test_successful_compaction_bumps_count_and_savings() -> None:
     a = _new_agent()
     a.messages.extend([{"role": "user", "content": "x" * 500}] * 20)
 
-    async def _stub_shrink(name, messages, keep_recent=None):
+    async def _stub_shrink(name, messages, keep_recent=None, **_kwargs):
         # Definitely shorter and definitely shorter in tokens.
         return [messages[0], {"role": "user", "content": "summary"}]
 
@@ -71,7 +72,7 @@ async def test_skipped_compaction_bumps_skipped_not_count() -> None:
     a = _new_agent()
     a.messages.extend([{"role": "user", "content": "x"}] * 5)
 
-    async def _stub_skip(name, messages, keep_recent=None):
+    async def _stub_skip(name, messages, keep_recent=None, **_kwargs):
         raise CompactionSkipped("test skip")
 
     original = agent_module.compact_messages
@@ -93,7 +94,7 @@ async def test_transient_failure_bumps_failed_not_count() -> None:
     a = _new_agent()
     a.messages.extend([{"role": "user", "content": "x"}] * 5)
 
-    async def _stub_transient(name, messages, keep_recent=None):
+    async def _stub_transient(name, messages, keep_recent=None, **_kwargs):
         raise CompactionTransientFailure("network blip")
 
     original = agent_module.compact_messages
@@ -118,7 +119,7 @@ async def test_unexpected_exception_still_counts_as_failed() -> None:
     a = _new_agent()
     a.messages.extend([{"role": "user", "content": "x"}] * 5)
 
-    async def _stub_explode(name, messages, keep_recent=None):
+    async def _stub_explode(name, messages, keep_recent=None, **_kwargs):
         raise RuntimeError("unexpected boom")
 
     original = agent_module.compact_messages
@@ -141,7 +142,7 @@ async def test_multiple_compactions_accumulate() -> None:
     a = _new_agent()
     a.messages.extend([{"role": "user", "content": "x" * 100}] * 30)
 
-    async def _stub_shrink(name, messages, keep_recent=None):
+    async def _stub_shrink(name, messages, keep_recent=None, **_kwargs):
         return messages[:5]  # always shrinks
 
     original = agent_module.compact_messages
@@ -306,7 +307,7 @@ async def test_run_returns_result_with_live_stats() -> None:
     # in-loop _maybe_compact call.
     a.messages.extend([{"role": "user", "content": "x" * 200}] * 10)
 
-    async def _stub_shrink(name, messages, keep_recent=None):
+    async def _stub_shrink(name, messages, keep_recent=None, **_kwargs):
         return [messages[0], {"role": "user", "content": "summary"}]
 
     original_llm = agent_module.LLM
@@ -354,9 +355,9 @@ def test_compaction_stats_persists_through_rehydrate() -> None:
     d = a.to_dict()
     assert d["compaction_stats"]["count"] == 7
 
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     Agent.bulk_load({d["id"]: d})
-    revived = Agent.REGISTRY[d["id"]]
+    revived = current_org().agents[d["id"]]
     assert revived.compaction_stats["count"] == 7
     assert revived.compaction_stats["skipped"] == 2
     assert revived.compaction_stats["failed"] == 1
@@ -369,9 +370,9 @@ def test_compaction_stats_persists_through_rehydrate() -> None:
 def test_compaction_stats_default_when_snapshot_lacks_field() -> None:
     """A pre-telemetry snapshot (no compaction_stats field) should
     rehydrate to the zeroed shape, not KeyError."""
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = tempfile.mkdtemp(prefix="tg-test-tele-")
-    Agent.WORKSPACE_ROOT = Agent.SCRATCH_ROOT
+    current_org().agents.clear()
+    current_org().scratch_root = tempfile.mkdtemp(prefix="tg-test-tele-")
+    current_org().workspace_root = current_org().scratch_root
     d = {
         "id": "ceo-old",
         "name": "CEO",
@@ -382,14 +383,14 @@ def test_compaction_stats_default_when_snapshot_lacks_field() -> None:
         "depth": 0,
         "status": "idle",
         "messages": [{"role": "system", "content": "..."}],
-        "scratch_dir": Agent.SCRATCH_ROOT,
+        "scratch_dir": current_org().scratch_root,
         "blocker_reason": "",
         "blocker_needs": "",
         "follow_ups": [],
         # Note: no compaction_stats key (pre-telemetry snapshot).
     }
     Agent.bulk_load({"ceo-old": d})
-    revived = Agent.REGISTRY["ceo-old"]
+    revived = current_org().agents["ceo-old"]
     assert revived.compaction_stats["count"] == 0
     assert revived.compaction_stats["duration_ms"] == 0.0
     print("[compaction_stats_default_when_snapshot_lacks_field] OK")

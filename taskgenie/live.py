@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -116,9 +116,10 @@ class LiveHub:
         if listener in self._listeners:
             self._listeners.remove(listener)
 
-    def clear(self) -> None:
-        """Forget every buffer (a session ended). Listeners stay."""
-        for agent_id in list(self._gens):
+    def clear(self, agent_ids: Iterable[str] | None = None) -> None:
+        """Forget the buffers of `agent_ids` (a session ended), or every
+        buffer. Listeners stay."""
+        for agent_id in list(self._gens if agent_ids is None else agent_ids):
             self.end(agent_id)
 
     def _notify(self, agent_id: str, delta: dict[str, Any]) -> None:

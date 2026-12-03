@@ -20,6 +20,7 @@ from openai import (
 )
 
 from taskgenie.config import CONFIG
+from taskgenie.scheduler import Lane, SlotScheduler
 
 logger = logging.getLogger(__name__)
 
@@ -267,16 +268,19 @@ def _parse_completion(resp: Any) -> dict[str, Any]:
 
 
 class LMStudioClient:
-    """Async wrapper around an OpenAI-compatible endpoint with retry and two
-    concurrency lanes: one for agent calls (so a manager fanning out N
-    children can't hammer the model server) and one for harness-internal
-    system calls (Archivist, narrator)."""
+    """Async wrapper around an OpenAI-compatible endpoint with retry, and
+    TaskGenie's own queue in front of it (`scheduler`): never more requests
+    in flight than the server has slots, and the order decided here --
+    leads before workers -- rather than by the server's arrival queue."""
 
     def __init__(self) -> None:
         self._client = AsyncOpenAI(base_url=CONFIG.base_url, api_key=CONFIG.api_key)
         self._model: str | None = CONFIG.model or None
-        self._sem = asyncio.Semaphore(CONFIG.max_concurrent_llm)
-        self._system_sem = asyncio.Semaphore(CONFIG.max_concurrent_system_llm)
+        self.scheduler = SlotScheduler(
+            CONFIG.max_concurrent_llm,
+            reserved=CONFIG.reserved_priority_slots,
+            system_cap=CONFIG.max_concurrent_system_llm,
+        )
         # Whether to ask for token usage on streamed replies
         # (`stream_options.include_usage`). Flipped off the first time a
         # server rejects the option.
@@ -297,21 +301,21 @@ class LMStudioClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         *,
-        bypass_semaphore: bool = False,
+        lane: Lane = "worker",
+        agent_id: str | None = None,
+        label: str = "",
         model_override: str | None = None,
         on_delta: DeltaCallback | None = None,
     ) -> dict[str, Any]:
         """Send a chat-completion request with retry-on-transient errors.
 
         Returns {content, reasoning, tool_calls, finish_reason, usage,
-        duration_ms}.
+        duration_ms, queued_ms}.
 
-        `bypass_semaphore=True` routes system calls (Archivist, narrator)
-        through their own lane, capped by `max_concurrent_system_llm`,
-        instead of the agent lane capped by `max_concurrent_llm`. Sharing
-        the agent lane would let two workers compacting at once starve real
-        agent calls; skipping caps entirely would let N agents compacting
-        at once flood the model server.
+        `lane` is the request's place in TaskGenie's queue (see
+        `scheduler`): "ceo", "manager", "system" (the Archivist),
+        "worker" or "background" (the narrator). `agent_id` / `label` only
+        say who is waiting, for the web UI. A retry keeps its place in line.
 
         `model_override` selects a specific model for this call. When None
         (the default), the client's configured or auto-detected model is
@@ -336,11 +340,17 @@ class LMStudioClient:
         logger.debug(f"LLM call: {len(messages)} messages, {len(tools or [])} tools")
 
         last_exc: Exception | None = None
-        start = time.monotonic()
-        sem = self._system_sem if bypass_semaphore else self._sem
+        start = time.perf_counter()
+        queued = 0.0
+        seq = self.scheduler.new_seq()
         for attempt in range(4):  # initial + 3 retries
             try:
-                async with sem:
+                async with self.scheduler.slot(
+                    lane, agent_id=agent_id, label=label, seq=seq
+                ) as ticket:
+                    queued += (
+                        ticket.granted_at or ticket.enqueued_at
+                    ) - ticket.enqueued_at
                     if stream:
                         assert on_delta is not None
                         result = await self._stream(kwargs, on_delta)
@@ -358,7 +368,8 @@ class LMStudioClient:
         else:  # never executed (loop breaks on success or raises on last attempt)
             raise last_exc  # type: ignore[misc]
 
-        result["duration_ms"] = (time.monotonic() - start) * 1000.0
+        result["duration_ms"] = (time.perf_counter() - start) * 1000.0
+        result["queued_ms"] = queued * 1000.0
         return result
 
     async def _stream(

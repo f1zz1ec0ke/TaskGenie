@@ -104,6 +104,12 @@ function stylesheet() {
     { selector: "node.live.pulse", style: { "underlay-opacity": 0.5, "underlay-padding": 11 } },
     { selector: "node.fresh", style: { "underlay-color": p.fresh, "underlay-opacity": 0.55, "underlay-padding": 12 } },
     { selector: "node.paused", style: { "border-style": "dashed", "border-width": 3, "border-color": p.muted } },
+    {
+      selector: "node.holds-selected",
+      style: { "border-width": 3, "border-style": "dashed", "border-color": p.accent },
+    },
+    // Asked for the model, waiting in TaskGenie's queue for a slot.
+    { selector: "node.queued", style: { "border-style": "dotted", "border-width": 3, "border-color": p.accent } },
     { selector: "node.fired", style: { opacity: 0.38 } },
     {
       selector: "node.collapsed",
@@ -135,6 +141,21 @@ function stylesheet() {
       },
     },
     { selector: "edge.fired", style: { "line-style": "dashed", opacity: 0.35 } },
+    // "Waits for" (await_results): from a lead to whoever it's blocked on.
+    {
+      selector: "edge.wait",
+      style: {
+        "curve-style": "bezier",
+        "line-style": "dashed",
+        "line-color": p.live,
+        "target-arrow-shape": "triangle",
+        "target-arrow-color": p.live,
+        "arrow-scale": 0.9,
+        width: 1.6,
+        opacity: 0.85,
+        "z-index": 5,
+      },
+    },
   ];
 }
 
@@ -279,8 +300,19 @@ export class OrgGraph {
     else cy.viewport({ zoom: z, pan });
   }
 
+  /** The agent's node, or its nearest ancestor's if it's in a collapsed team. */
+  _shownNode(agentId) {
+    let id = agentId;
+    while (id) {
+      const node = this.cy.getElementById(`a:${id}`);
+      if (node.length) return node;
+      id = this.parents?.get(id);
+    }
+    return this.cy.collection();
+  }
+
   focus(agentId) {
-    const node = this.cy.getElementById(`a:${agentId}`);
+    const node = this._shownNode(agentId);
     if (!node.length) return;
     this.autoFit = false;
     this.cy.animate({ center: { eles: node }, zoom: Math.max(this.cy.zoom(), 0.85), duration: 350 });
@@ -321,7 +353,8 @@ export class OrgGraph {
 
   /**
    * Bring the canvas in line with `agents` (Map id -> summary).
-   * opts: {rootId, live: Set, selected, showFired, collapsed: Set}
+   * opts: {rootId, live: Set, queued: Map (id -> place in the model queue),
+   *        selected, showFired, showWaits, collapsed: Set}
    */
   sync(agents, opts) {
     const cy = this.cy;
@@ -372,9 +405,10 @@ export class OrgGraph {
           position: positions.get(id),
         });
         const parentId = tree.parent.get(id);
-        // Connectors only to managers: a worker's team box already shows
-        // where it belongs, and hundreds of worker edges are just clutter.
-        if (parentId && a.role !== "worker") {
+        // Connectors only to the leads of expanded teams: a single
+        // member's box already shows whose it is, and hundreds of such
+        // edges are just clutter.
+        if (parentId && (tree.children.get(id) || []).length > 0) {
           wanted.set(`e:${id}`, {
             group: "edges",
             data: { id: `e:${id}`, source: `a:${parentId}`, target: `a:${id}`, turn: 22 },
@@ -383,7 +417,8 @@ export class OrgGraph {
       }
       cy.batch(() => {
         cy.elements().forEach((ele) => {
-          if (!wanted.has(ele.id())) ele.remove();
+          // Wait arrows are kept in step by _syncWaits.
+          if (!wanted.has(ele.id()) && !ele.hasClass("wait")) ele.remove();
         });
         // Parents before children so `parent` references resolve.
         for (const [eid, spec] of wanted) {
@@ -401,6 +436,9 @@ export class OrgGraph {
       this._applyPositions(tree, chosen.result);
     }
 
+    this.parents = new Map([...agents.values()].map((a) => [a.id, a.parent_id]));
+    const holder = opts.selected ? this._shownNode(opts.selected).data("agentId") : null;
+
     // -- appearance: colours, labels, classes --
     cy.batch(() => {
       for (const id of tree.order) {
@@ -414,11 +452,15 @@ export class OrgGraph {
         if (collapsed) label = `${label}\n+${collapsed} in team`;
         node.data("color", colors[a.status] || colors.idle);
         if (node.data("label") !== label) node.data("label", label);
-        node.toggleClass("live", opts.live.has(id));
+        const queued = !!opts.queued?.has(id);
+        node.toggleClass("queued", queued && opts.live.has(id));
+        node.toggleClass("live", opts.live.has(id) && !queued);
         node.toggleClass("paused", !!a.paused);
         node.toggleClass("fired", a.status === "fired");
         node.toggleClass("collapsed", !!collapsed);
         node.toggleClass("selected", opts.selected === id);
+        // The selected agent is inside this collapsed team.
+        node.toggleClass("holds-selected", holder === id && opts.selected !== id);
         const fresh = now - (a.spawn_ts || 0) < 1.6;
         node.toggleClass("fresh", fresh && !this.seen.has(id));
         if (!fresh) this.seen.add(id);
@@ -430,7 +472,36 @@ export class OrgGraph {
           if (cluster.data("label") !== text) cluster.data("label", text);
         }
       }
+      this._syncWaits(agents, opts);
     });
+  }
+
+  /** Dashed arrows from each agent blocked in await_results to the agents
+   *  it's still waiting on (or their collapsed team's lead). */
+  _syncWaits(agents, opts) {
+    const cy = this.cy;
+    const wanted = new Map();
+    if (opts.showWaits) {
+      for (const [id, a] of agents) {
+        if (!a.waiting_on?.length || !cy.getElementById(`a:${id}`).length) continue;
+        for (const t of a.waiting_on) {
+          const target = agents.get(t);
+          if (!target || target.status === "done" || target.status === "fired") continue;
+          let shown = t;
+          while (shown && !cy.getElementById(`a:${shown}`).length) shown = agents.get(shown)?.parent_id;
+          if (!shown || shown === id) continue;
+          wanted.set(`w:${id}>${shown}`, { source: `a:${id}`, target: `a:${shown}` });
+        }
+      }
+    }
+    cy.edges(".wait").forEach((e) => {
+      if (!wanted.has(e.id())) e.remove();
+    });
+    for (const [eid, ends] of wanted) {
+      if (!cy.getElementById(eid).length) {
+        cy.add({ group: "edges", classes: "wait", data: { id: eid, ...ends, turn: 0 } });
+      }
+    }
   }
 
   _ensureNode(eid, spec) {
@@ -567,13 +638,15 @@ function leafCols(n) {
 /**
  * Absolute centre positions for every visible agent.
  *
- * A team box has its manager on top and, below it, the workers' grid followed
- * by every sub-team and manager (expanded or collapsed), side by side and
- * top-aligned, wrapping onto more rows at `wrapW` (less the box padding at
- * each level of nesting). When a row holds an expanded sub-team, everything
- * else in it drops by PAD so all the team leads' nodes line up.
+ * A team box has its manager on top and, below it, a grid of its single
+ * members -- workers, and managers whose team is collapsed (or not hired
+ * yet) -- followed by its expanded sub-teams, side by side and top-aligned,
+ * wrapping onto more rows at `wrapW` (less the box padding at each level of
+ * nesting). When a row holds an expanded sub-team, the grid drops by PAD so
+ * all the team leads' nodes line up.
  *
- * Connectors run only to team leads and never through other members: with
+ * Connectors run only to the leads of expanded sub-teams (a single member's
+ * box already says whose it is) and never through other members: with
  * one row the manager sits centred above it and each connector turns in the
  * gap just above the row; with several rows the manager moves to a gutter
  * on the left, the rows are indented past it, and each connector runs down
@@ -612,23 +685,23 @@ function layout(tree, wrapW) {
       sizes.set(id, { w: CELL_W, h: CELL_H, leaf: true });
       return sizes.get(id);
     }
-    const workers = kids.filter((k) => isLeaf(k) && tree.role.get(k) === "worker");
-    const blocks = kids.filter((k) => !workers.includes(k));
+    const leaves = kids.filter(isLeaf);
+    const blocks = kids.filter((k) => !isLeaf(k));
     // Sub-teams get at most avail - 2*PAD, which also leaves room for the
     // gutter (GUTTER <= 2*PAD) if this team ends up with several rows.
     for (const b of blocks) measure(b, Math.max(CELL_W, avail - 2 * PAD));
     const items = (cols) => {
       const out = [];
-      if (workers.length) {
-        out.push({ kind: "grid", cols, w: cols * CELL_W, h: Math.ceil(workers.length / cols) * CELL_H });
+      if (leaves.length) {
+        out.push({ kind: "grid", cols, w: cols * CELL_W, h: Math.ceil(leaves.length / cols) * CELL_H });
       }
       for (const b of blocks) {
         const sz = sizes.get(b);
-        out.push({ kind: sz.leaf ? "cell" : "team", id: b, w: sz.w, h: sz.h });
+        out.push({ kind: "team", id: b, w: sz.w, h: sz.h });
       }
       return out;
     };
-    const colsFor = (width) => Math.max(1, Math.min(leafCols(workers.length), Math.floor(width / CELL_W)));
+    const colsFor = (width) => Math.max(1, Math.min(leafCols(leaves.length), Math.floor(width / CELL_W)));
     let gutter = 0;
     let rows = wrapRows(items(colsFor(avail)), avail);
     if (rows.length > 1) {
@@ -637,7 +710,7 @@ function layout(tree, wrapW) {
     }
     const innerW = Math.max(CELL_W, gutter + Math.max(...rows.map((r) => r.w)));
     const rowsH = rows.reduce((h, r) => h + r.h, 0) + GAP * Math.max(0, rows.length - 1);
-    sizes.set(id, { w: innerW + 2 * PAD, h: PAD + CELL_H + rowsH + PAD / 2, rows, workers, gutter });
+    sizes.set(id, { w: innerW + 2 * PAD, h: PAD + CELL_H + rowsH + PAD / 2, rows, leaves, gutter });
     return sizes.get(id);
   };
 
@@ -658,7 +731,7 @@ function layout(tree, wrapW) {
       let sx = s.gutter ? x + PAD + s.gutter : x + s.w / 2 - r.w / 2;
       for (const it of r.items) {
         if (it.kind === "grid") {
-          s.workers.forEach((wid, i) => {
+          s.leaves.forEach((wid, i) => {
             const col = i % it.cols;
             const rowI = Math.floor(i / it.cols);
             positions.set(wid, {

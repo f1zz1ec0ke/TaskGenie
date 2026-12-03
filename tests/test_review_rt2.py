@@ -24,6 +24,7 @@ from taskgenie.archivist import _safe_recent_keep
 from taskgenie.context import dump_large_tool_result
 from taskgenie.event_logger import _truncate_for_log
 from taskgenie.events import BUS, Event
+from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.stats import compute as stats_compute
 from taskgenie.tools.work import (
@@ -44,11 +45,11 @@ def _new_ceo(scratch_root: str | None = None) -> Agent:
     """Build a fresh CEO for a test. Uses mkdtemp (not TemporaryDirectory)
     because the directory must outlive the call -- the old fixture-style
     `with ... return` deleted the tempdir before the test actually ran."""
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     if scratch_root is None:
         scratch_root = tempfile.mkdtemp(prefix="tg-test-")
-    Agent.SCRATCH_ROOT = scratch_root
-    Agent.WORKSPACE_ROOT = scratch_root
+    current_org().scratch_root = scratch_root
+    current_org().workspace_root = scratch_root
     return Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
 
 
@@ -430,7 +431,7 @@ async def test_compaction_emits_events_on_target_agent(tmp_path: Path) -> None:
     try:
         # Stub the archivist's compaction to "succeed" with a smaller
         # message list so _maybe_compact emits a successful end event.
-        async def _stub_compact(name, messages, keep_recent=None):
+        async def _stub_compact(name, messages, keep_recent=None, **_kwargs):
             # Return [system, user, summary] -- definitely shorter.
             return messages[:2] + [
                 {"role": "user", "content": "[archived summary]: ..."}
@@ -534,7 +535,7 @@ async def test_maybe_compact_repeat_guard(tmp_path: Path) -> None:
 
     call_count = [0]
 
-    async def _noop_compact(name, messages, keep_recent=None):
+    async def _noop_compact(name, messages, keep_recent=None, **_kwargs):
         call_count[0] += 1
         return messages  # no shrink
 

@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import pytest
 
-from taskgenie.agent import Agent
+from taskgenie.org import current_org
 
 
 @pytest.fixture(autouse=True)
 def clean_agent_registry():
-    """Ensure Agent.REGISTRY is clean before and after each test."""
-    Agent.REGISTRY.clear()
+    """Ensure current_org().agents is clean before and after each test."""
+    current_org().agents.clear()
     yield
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
 
 
 @pytest.fixture
@@ -20,9 +20,9 @@ def tmp_workspace(tmp_path):
     """Provide a temporary workspace directory."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    Agent.WORKSPACE_ROOT = str(workspace)
+    current_org().workspace_root = str(workspace)
     yield workspace
-    Agent.WORKSPACE_ROOT = None
+    current_org().workspace_root = None
 
 
 @pytest.fixture
@@ -30,6 +30,6 @@ def tmp_scratch(tmp_path):
     """Provide a temporary scratch directory."""
     scratch = tmp_path / "scratch"
     scratch.mkdir()
-    Agent.SCRATCH_ROOT = str(scratch)
+    current_org().scratch_root = str(scratch)
     yield scratch
-    Agent.SCRATCH_ROOT = None
+    current_org().scratch_root = None

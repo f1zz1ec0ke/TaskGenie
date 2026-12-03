@@ -1,0 +1,255 @@
+"""Browser smoke test of the web UI against the scripted model.
+
+Starts scripts/demo_llm.py and `taskgenie --serve` on free ports (temp data
+and project dirs), then drives a headless Chromium through a whole session:
+sign in, start a task, answer the CEO's question, wait for the report, look
+at the org chart (desktop and phone), Stats, Files and the Report, end the
+session -- and fails on any console error.
+
+    pip install playwright && python -m playwright install chromium
+    python scripts/web_smoke.py [--artifacts DIR] [--headed]
+
+Exit code 0 on success. On failure it saves a screenshot and the server
+logs to the artifacts dir. No real model is used.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TOKEN = "smoke-test-token-0123456789abcdef"
+_AGENT_COUNT_JS = "() => window.__tgGraph?.cy.nodes('[kind = \"agent\"]').length || 0"
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _wait_http(url: str, timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            urllib.request.urlopen(url, timeout=2)  # noqa: S310 -- localhost only
+            return
+        except urllib.error.HTTPError:
+            return  # it answers (401 without a token is fine)
+        except OSError:
+            time.sleep(0.2)
+    raise RuntimeError(f"nothing listening at {url}")
+
+
+class Smoke:
+    def __init__(self, artifacts: Path, headed: bool) -> None:
+        self.artifacts = artifacts
+        self.headed = headed
+        self.tmp = Path(tempfile.mkdtemp(prefix="tg-smoke-"))
+        self.procs: list[subprocess.Popen[bytes]] = []
+        self.logs: list[Path] = []
+        self.console_errors: list[str] = []
+
+    def spawn(self, name: str, args: list[str], env: dict[str, str]) -> None:
+        log = self.tmp / f"{name}.log"
+        self.logs.append(log)
+        self.procs.append(
+            subprocess.Popen(  # noqa: S603 -- our own scripts
+                args,
+                cwd=self.tmp,
+                env={**os.environ, **env},
+                stdout=log.open("wb"),
+                stderr=subprocess.STDOUT,
+            )
+        )
+
+    def start(self) -> str:
+        model_port, web_port = _free_port(), _free_port()
+        self.spawn(
+            "model",
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "demo_llm.py"),
+                "--port",
+                str(model_port),
+                "--speed",
+                "6",
+                "--ask",
+                "--slots",
+                "4",
+            ],
+            {},
+        )
+        _wait_http(f"http://127.0.0.1:{model_port}/v1/models")
+        (self.tmp / "none.json").write_text("{}", encoding="utf-8")
+        self.spawn(
+            "server",
+            [
+                sys.executable,
+                "-m",
+                "taskgenie",
+                "--serve",
+                "--no-browser",
+                "--port",
+                str(web_port),
+            ],
+            {
+                "PYTHONPATH": str(ROOT),
+                "PYTHONIOENCODING": "utf-8",
+                "TASKGENIE_BASE_URL": f"http://127.0.0.1:{model_port}/v1",
+                "TASKGENIE_API_KEY": "x",
+                "TASKGENIE_MODEL": "demo",
+                "TASKGENIE_MCP_CONFIG": str(self.tmp / "none.json"),
+                "TASKGENIE_DATA_DIR": str(self.tmp / "data"),
+                "TASKGENIE_PROJECTS_DIR": str(self.tmp / "projects"),
+                "TASKGENIE_WEB_TOKEN": TOKEN,
+                "TASKGENIE_MAX_CONCURRENT_LLM": "4",
+                "TASKGENIE_NARRATOR": "true",
+            },
+        )
+        base = f"http://127.0.0.1:{web_port}"
+        _wait_http(f"{base}/api/server")
+        return base
+
+    def stop(self) -> None:
+        for p in self.procs:
+            p.terminate()
+        for p in self.procs:
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+    def run(self) -> None:
+        from playwright.sync_api import expect, sync_playwright
+
+        base = self.start()
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=not self.headed)
+            page = browser.new_page(viewport={"width": 1280, "height": 720})
+            self.page = page
+            page.on(
+                "console",
+                lambda m: m.type == "error" and self.console_errors.append(m.text),
+            )
+            page.on("pageerror", lambda e: self.console_errors.append(str(e)))
+
+            step = self.step
+            step("sign in")
+            page.goto(f"{base}/?token={TOKEN}")
+            page.wait_for_url(f"{base}/")
+            expect(page.locator(".brand-name")).to_have_text("TaskGenie")
+
+            step("start a session")
+            page.locator("button.tab", has_text="Sessions").click()
+            page.locator(".sessions textarea").fill("Build a platformer with ball pits")
+            page.locator(".sessions input").fill("smoke")
+            page.locator(".sessions button", has_text="Start").click()
+
+            step("answer the CEO's question")
+            expect(page.locator(".prompt h2")).to_have_text(
+                "The CEO has a question", timeout=30_000
+            )
+            page.locator(".prompt .options button").first.click()
+
+            step("wait for the report")
+            expect(page.locator(".prompt h2")).to_have_text(
+                "Done: your turn", timeout=120_000
+            )
+            agents = self.agent_count()
+            assert agents >= 9, f"expected the whole company in the chart, got {agents}"
+
+            step("stats, files, report")
+            page.locator("button.tab", has_text="Stats").click()
+            expect(page.locator(".stats table tbody tr")).to_have_count(
+                agents, timeout=15_000
+            )
+            page.locator("button.tab", has_text="Files").click()
+            expect(page.locator(".files").get_by_text("physics.py")).to_be_visible(
+                timeout=15_000
+            )
+            page.locator("button.tab", has_text="Report").click()
+            expect(page.locator(".report table")).to_be_visible()
+
+            step("phone layout")
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.reload()
+            page.locator(".mobilenav button", has_text="Org").click()
+            self.agent_count()
+            zoom = page.evaluate(
+                "() => { const g = window.__tgGraph; g.fit(false); return g.cy.zoom(); }"
+            )
+            assert zoom >= 0.5, f"phone chart too small to read (zoom {zoom:.2f})"
+            page.set_viewport_size({"width": 1280, "height": 720})
+
+            step("end the session")
+            page.locator(".prompt button", has_text="End session").click()
+            page.locator(".dialog button", has_text="End session").click()
+            expect(page.locator(".chip", has_text="Ended")).to_be_visible(
+                timeout=20_000
+            )
+
+            browser.close()
+        if self.console_errors:
+            raise AssertionError("console errors:\n" + "\n".join(self.console_errors))
+
+    def agent_count(self, at_least: int = 9, timeout: float = 20.0) -> int:
+        # Polled with evaluate: the UI's CSP forbids eval, which
+        # wait_for_function's polling relies on.
+        deadline = time.monotonic() + timeout
+        count = 0
+        while time.monotonic() < deadline:
+            count = int(self.page.evaluate(_AGENT_COUNT_JS))
+            if count >= at_least:
+                return count
+            time.sleep(0.2)
+        return count
+
+    def step(self, name: str) -> None:
+        print(f"[smoke] {name}", flush=True)
+
+    def fail(self, exc: BaseException) -> None:
+        self.artifacts.mkdir(parents=True, exist_ok=True)
+        page = getattr(self, "page", None)
+        if page is not None:
+            try:
+                page.screenshot(path=str(self.artifacts / "failure.png"))
+            except Exception as e:  # noqa: BLE001 -- best effort
+                print(f"[smoke] no screenshot: {e}")
+        for log in self.logs:
+            if log.exists():
+                (self.artifacts / log.name).write_bytes(log.read_bytes())
+        print(f"[smoke] FAILED: {exc}", file=sys.stderr)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--artifacts", type=Path, default=Path("smoke-artifacts"))
+    parser.add_argument("--headed", action="store_true")
+    args = parser.parse_args()
+    smoke = Smoke(args.artifacts, args.headed)
+    started = time.monotonic()
+    try:
+        smoke.run()
+    except BaseException as e:
+        smoke.fail(e)
+        return 1
+    finally:
+        smoke.stop()
+    print(f"[smoke] OK in {time.monotonic() - started:.1f}s")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

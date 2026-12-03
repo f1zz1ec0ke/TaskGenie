@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
+from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
 from tests.helpers import BusRecorder
@@ -118,7 +119,7 @@ class FollowUpLLM(ScriptedLLM):
                 ],
             }
         if turn == 2:
-            mgr = next(a for a in Agent.REGISTRY.values() if a.name == "Mgr")
+            mgr = next(a for a in current_org().agents.values() if a.name == "Mgr")
             alpha_id = next(c.id for c in mgr.children if c.name == "Alpha")
             beta_id = next(c.id for c in mgr.children if c.name == "Beta")
             return {
@@ -200,7 +201,7 @@ class FollowUpLLM(ScriptedLLM):
 
 
 def _reset(mock_llm):
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     agent_module.LLM = mock_llm  # type: ignore[assignment]
 
 
@@ -218,11 +219,11 @@ async def test_follow_up_propagation() -> None:
 
     # Alpha buffered one follow-up; verify it persisted on the agent and
     # rode up through the manager via its own suggest_follow_up.
-    alpha = next(a for a in Agent.REGISTRY.values() if a.name == "Alpha")
+    alpha = next(a for a in current_org().agents.values() if a.name == "Alpha")
     assert len(alpha.follow_ups) == 1
     assert "adjacent topic X" in alpha.follow_ups[0]["what"]
 
-    mgr = next(a for a in Agent.REGISTRY.values() if a.name == "Mgr")
+    mgr = next(a for a in current_org().agents.values() if a.name == "Mgr")
     # Mgr relayed Alpha's suggestion as its own (prefixed with "(relayed)").
     assert len(mgr.follow_ups) == 1
     assert "(relayed)" in mgr.follow_ups[0]["what"]

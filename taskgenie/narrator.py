@@ -174,6 +174,8 @@ class StoryNarrator:
                 },
             ],
             tools=None,
-            bypass_semaphore=True,
+            # Background: only when no agent is waiting for the model.
+            lane="background",
+            label="Narrator",
         )
         return (response.get("content") or "").strip()

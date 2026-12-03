@@ -199,6 +199,8 @@ async def compact_messages(
     target_name: str,
     messages: list[dict[str, Any]],
     keep_recent: int | None = None,
+    *,
+    agent_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return a compacted copy of `messages`.
 
@@ -211,6 +213,8 @@ async def compact_messages(
     Does NOT publish bus events; the caller (Agent) emits
     `compaction_start` / `compaction_end` around the await so the web UI
     can route activity to the right target agent's display.
+
+    `agent_id` only labels the Archivist's place in the model queue.
     """
     if keep_recent is None:
         keep_recent = CONFIG.compact_keep_recent
@@ -276,10 +280,10 @@ async def compact_messages(
     )
 
     async def _summarize(transcript: str) -> dict[str, Any]:
-        # bypass_semaphore routes this through LLM.chat's system lane
-        # (capped by max_concurrent_system_llm), not the agent lane. The
-        # caller does NOT hold the agent semaphore here: _maybe_compact
-        # runs BEFORE the agent's own LLM.chat.
+        # The system lane: ahead of workers in the model queue (whoever is
+        # being compacted can't continue until this returns), capped by
+        # max_concurrent_system_llm. The caller holds no slot here:
+        # _maybe_compact runs BEFORE the agent's own LLM.chat.
         return await LLM.chat(
             messages=[
                 {"role": "system", "content": ARCHIVIST_SYSTEM_PROMPT},
@@ -289,7 +293,9 @@ async def compact_messages(
                 },
             ],
             tools=None,
-            bypass_semaphore=True,
+            lane="system",
+            agent_id=agent_id,
+            label=f"Archivist for {target_name}",
         )
 
     # First attempt: every message in full, so the archivist can keep what

@@ -364,6 +364,43 @@ class _UnsafeOpenError(OSError):
     """
 
 
+def _fd_real_path(fd: int) -> str | None:
+    """The canonical path of an open file descriptor, or None where the
+    platform can't tell us."""
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        get_final_path = ctypes.windll.kernel32.GetFinalPathNameByHandleW
+        get_final_path.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+        ]
+        get_final_path.restype = wintypes.DWORD
+        size = 32768
+        buf = ctypes.create_unicode_buffer(size)
+        n = get_final_path(msvcrt.get_osfhandle(fd), buf, size, 0)
+        if n == 0 or n >= size:
+            return None
+        path = buf.value
+        # \\?\C:\dir -> C:\dir ; \\?\UNC\server\share -> \\server\share
+        if path.startswith("\\\\?\\UNC\\"):
+            return "\\\\" + path[8:]
+        if path.startswith("\\\\?\\"):
+            return path[4:]
+        return path
+    proc_link = f"/proc/self/fd/{fd}"
+    if not os.path.exists(proc_link):
+        return None
+    try:
+        return os.readlink(proc_link)
+    except OSError:
+        return None
+
+
 def _safe_open(p: Path, base: Path, base_flags: int, perm: int = 0o600) -> int:
     """Open `p` defensively against the full path-safety attack surface:
 
@@ -380,10 +417,11 @@ def _safe_open(p: Path, base: Path, base_flags: int, perm: int = 0o600) -> int:
          intermediate components, so the kernel happily traverses
          `subdir -> /tmp` and opens `/tmp/file.txt`.
 
-    On non-Linux systems without `/proc/self/fd`, the parent-component
-    check is skipped; we still get hardlink + leaf-symlink protection.
-    Windows has no `O_NOFOLLOW` and no `st_nlink` semantics; the open
-    proceeds with whatever flags are available. (The threat model is
+    On Windows (no `O_NOFOLLOW`) a symlink leaf is refused after the open,
+    and the parent check uses the handle's final path
+    (`GetFinalPathNameByHandle`) instead of /proc. On other systems
+    without `/proc/self/fd` (macOS) the parent-component check is skipped;
+    we still get hardlink + leaf-symlink protection. (The threat model is
     "operator runs TaskGenie on their own machine", so this is best-
     effort hardening, not a security boundary.)
     """
@@ -420,28 +458,27 @@ def _safe_open(p: Path, base: Path, base_flags: int, perm: int = 0o600) -> int:
                 "multiple paths reference this inode, distrust for I/O",
             )
 
-        # Parent-component TOCTOU re-check. /proc/self/fd/N gives the
-        # CANONICAL path of the open fd, after all symlink resolution.
-        # If it lands outside the base, the kernel followed a planted
-        # parent symlink between validation and open.
-        proc_link = f"/proc/self/fd/{fd}"
-        if os.path.exists(proc_link):
-            try:
-                actual = os.readlink(proc_link)
-            except OSError:
-                actual = None
-            if actual is not None:
-                actual_p = Path(actual)
-                base_resolved = Path(base).resolve()
-                if actual_p != base_resolved and base_resolved not in actual_p.parents:
-                    raise _UnsafeOpenError(
-                        errno.ENOTRECOVERABLE
-                        if hasattr(errno, "ENOTRECOVERABLE")
-                        else errno.EACCES,
-                        f"refused: {p!r} resolves to {actual!r} which "
-                        f"escapes base {str(base_resolved)!r} (likely a "
-                        "parent-component symlink planted after validation)",
-                    )
+        # Windows has no O_NOFOLLOW: refuse a symlink leaf here instead
+        # (the containment check below catches one swapped in after this).
+        if sys.platform == "win32" and os.path.islink(p):
+            raise _UnsafeOpenError(errno.ELOOP, f"refused: {p!r} is a symlink")
+        # Parent-component TOCTOU re-check. The fd's CANONICAL path, after
+        # all symlink resolution (/proc/self/fd/N on Linux, the handle's
+        # final path on Windows). If it lands outside the base, the kernel
+        # followed a planted symlink between validation and open.
+        actual = _fd_real_path(fd)
+        if actual is not None:
+            actual_p = Path(actual)
+            base_resolved = Path(base).resolve()
+            if actual_p != base_resolved and base_resolved not in actual_p.parents:
+                raise _UnsafeOpenError(
+                    errno.ENOTRECOVERABLE
+                    if hasattr(errno, "ENOTRECOVERABLE")
+                    else errno.EACCES,
+                    f"refused: {p!r} resolves to {actual!r} which "
+                    f"escapes base {str(base_resolved)!r} (likely a "
+                    "parent-component symlink planted after validation)",
+                )
         # All checks passed -- now safe to apply the deferred truncate.
         if defer_trunc:
             os.ftruncate(fd, 0)
@@ -965,7 +1002,7 @@ def _kill_proc_tree(proc: asyncio.subprocess.Process, on_posix: bool) -> None:
     or if killpg fails for any reason, fall back to killing the parent
     directly -- best-effort.
     """
-    if on_posix:
+    if on_posix and sys.platform != "win32":
         try:
             os.killpg(proc.pid, signal.SIGKILL)
             return

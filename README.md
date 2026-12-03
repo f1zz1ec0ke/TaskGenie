@@ -28,6 +28,8 @@ the hood.
 - **Steer any agent** -- Message an agent (delivered at its next turn), pause it, or fire it; its manager is told.
 - **MCP tools** -- Drop a `mcp.json` and workers get external tools automatically.
 - **Context management** -- Archivist compaction + large output dumping keep long runs from blowing the context window.
+- **Its own model queue** -- Never sends your server more requests than it has slots, and serves the CEO, managers and compactions first: a lead is never stuck behind hundreds of workers.
+- **Built for big orgs** -- Several sessions at once in `--serve`; each agent saved to its own file (only the ones that changed are rewritten); event-log checkpoints keep resume and replay fast.
 
 ## Requirements
 
@@ -50,7 +52,7 @@ cp mcp.example.json mcp.json     # edit BRAVE_API_KEY or remove servers
 taskgenie "Build a physics game with slides and ball pits."
 
 # Persistent server: start, resume, watch and replay sessions from the
-# browser (one session runs at a time)
+# browser (several can run at once: TASKGENIE_MAX_SESSIONS)
 taskgenie --serve
 
 # Pin the project directory name
@@ -85,22 +87,31 @@ Prompts can be answered in the browser **or** typed in the terminal.
 ### The web UI
 
 - **Org chart** -- every manager's team is a box; boxes nest for sub-teams.
-  A glowing ring means the agent is generating right now. Double-click a
-  team to collapse it; *Follow* keeps the inspector on whatever just happened.
+  A glowing ring means the agent is generating right now; a dotted ring
+  means it's waiting for a model slot (the header shows `6/8 slots · 37
+  queued`, and the inspector its place in line). *Waits* draws who is
+  blocked waiting on whom. Double-click a team to collapse it; past 60
+  agents, teams below the second level start collapsed. *Follow* keeps the
+  inspector on whatever just happened. The layout follows the screen's
+  shape, so a phone held upright gets a tall chart.
 - **Inspector** (click an agent) -- *Live* (the reply streaming in, its
   "thinking", tool calls as they are written), *Activity*, *History* (the
   full message history), *Charter* (system prompt), *Details* (task,
   report, follow-ups, tokens, memory compactions). Message / Pause / Fire
   from here.
-- **Log**, **Files** (every file with the agent that wrote it, preview,
-  download, zip export), **Story**, **Stats**, **Report**, **Sessions**
-  (start / resume / replay with a timeline scrubber).
+- **Log** (search; problems / you / milestones; one agent or a lead's
+  whole team), **Files** (every file with the agent that wrote it, preview,
+  download, zip export), **Story**, **Stats** (including time each agent
+  spent generating vs. waiting for a slot), **Report**, **Sessions**
+  (start / resume / stop / replay with a timeline scrubber).
+- With several sessions running, the header switches between them and
+  flags any that needs you.
 - When the CEO asks a question, gets blocked, or finishes a turn, a card
   appears for your answer or follow-up (with Retry / Reset team / Export /
   End session), plus an alert sound and a flashing tab title.
 
 Keyboard: `1`-`7` views, `j`/`k` next/previous agent, `g` follow, `f`
-hide fired agents, `.` fit, `m` message the selected agent, `/` search the
+hide fired agents, `w` waits, `.` fit, `m` message the selected agent, `/` search the
 log, `?` help, `Esc` close.
 
 ### On your phone
@@ -128,6 +139,15 @@ python scripts/demo_llm.py --port 9123 --speed 0.5 &
 TASKGENIE_BASE_URL=http://127.0.0.1:9123/v1 TASKGENIE_MODEL=demo taskgenie --serve
 ```
 
+It doubles as a rehearsal rig: `--company 300` plays a generated company
+of about 300 agents, `--chaos 0.05` makes 5% of replies go wrong the way
+local models do (broken tool JSON, unknown tools, calls written as text,
+empty replies, dropped streams, server errors, context overflows), and
+`--slots 8` behaves like a server with 8 parallel slots and counts any
+request that had to queue there (it should stay 0). `GET /demo/stats`
+reports it all. `tests/test_rehearsal.py` runs a small version in CI, and
+`scripts/web_smoke.py` drives a real browser through a whole session.
+
 ### Follow-ups
 
 When the CEO completes a turn you stay in the session: send a follow-up
@@ -142,8 +162,10 @@ from the card in the browser (or type it in the terminal). Commands:
   README.md                            ← CEO's report
 
 ./.taskgenie/sessions/<auto-id>/       ← session metadata
-  state.json                           ← for --resume
+  state.json                           ← for --resume (plus an index of agents)
+  agents/                              ← one file per agent
   events.jsonl                         ← event log (also drives replay)
+  view.json                            ← checkpoint of the web view
   final.md, final.html, final.json     ← artifacts
 ```
 
@@ -166,10 +188,12 @@ full list with comments. Key vars:
 | `TASKGENIE_WORKER_MODEL` | (none) | Override model for workers |
 | `TASKGENIE_MAX_DEPTH` | `8` | Max hierarchy depth |
 | `TASKGENIE_MAX_TURNS` | `1000` | Max LLM turns per agent |
-| `TASKGENIE_MAX_CONCURRENT_LLM` | `2` | Concurrent LLM calls cap |
-| `TASKGENIE_MAX_CONCURRENT_SYSTEM_LLM` | `1` | Separate cap for Archivist / narrator calls |
+| `TASKGENIE_MAX_CONCURRENT_LLM` | `2` | Requests in flight at the model server: set it to the server's parallel slots. The rest wait in TaskGenie's queue, CEO / managers / compactions first |
+| `TASKGENIE_PRIORITY_SLOTS` | a quarter of the slots | Slots only the CEO, managers and compactions may use (`-1` = auto: 8 slots → 2) |
+| `TASKGENIE_MAX_CONCURRENT_SYSTEM_LLM` | `1` | Most Archivist compactions at once |
+| `TASKGENIE_MAX_SESSIONS` | `3` | Sessions `--serve` runs at once (they share the model queue) |
 | `TASKGENIE_STREAM` | `true` | Stream replies (powers the live view); turn off if your server's streaming is broken |
-| `TASKGENIE_NARRATOR` | `true` | Story Mode narration (an extra LLM call about every 45s) |
+| `TASKGENIE_NARRATOR` | `true` | Story Mode narration (an extra LLM call about every 45s, only when nobody else is waiting for the model) |
 | `TASKGENIE_WEB_HOST` | `127.0.0.1` | Web UI bind address; `0.0.0.0` for LAN / VPN access |
 | `TASKGENIE_WEB_PORT` | `8765` | Web UI port (the next free one is used if taken) |
 | `TASKGENIE_WEB_TOKEN` | (generated) | Access token; empty = generate and keep in `.taskgenie/web_token` |

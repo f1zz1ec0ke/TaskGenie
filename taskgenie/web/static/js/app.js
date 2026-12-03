@@ -5,8 +5,8 @@ import {
 } from "../vendor/preact-htm-3.1.1.module.js";
 import { OrgGraph } from "./graph.js";
 import {
-  api, closeReplay, loadSessions, openReplay, selectAgent, sessionRunning, setPrefs, setView,
-  socket, store, subscribe, toast, update, view,
+  api, closeReplay, isRunning, loadSessions, openReplay, queuePositions, runningSessions, selectAgent,
+  sessionQuery, sessionRunning, setPrefs, setView, socket, store, subscribe, toast, update, view, watchSession,
 } from "./store.js";
 import {
   PHASE, ROLE_LABEL, STATUS, ago, clip, fmtBytes, fmtCount, fmtDateTime, fmtDuration, fmtTime,
@@ -227,11 +227,13 @@ function Header() {
   const sess = v.session;
   const counters = sess?.counters || {};
   const statuses = counters.statuses || {};
-  // The clock runs while the team works; it stops while waiting on you or
-  // once the session is over.
+  // The clock is time the team spent working: it runs while they work and
+  // stops while waiting on you, once the session is over, and across the
+  // gap before a resume.
   const working = sess?.phase === "running" && !v.replay;
   const start = counters.start_time;
-  const end = working ? now : counters.last_event_ts || now;
+  const sinceLast = counters.last_event_ts ? Math.max(0, Math.min(now - counters.last_event_ts, 300)) : 0;
+  const elapsed = (counters.active_seconds || 0) + (working ? sinceLast : 0);
   const cost = s.server?.cost_per_million > 0
     ? ((counters.prompt_tokens + counters.completion_tokens) / 1e6) * s.server.cost_per_million
     : null;
@@ -245,20 +247,66 @@ function Header() {
         <${PhaseChip} phase=${sess.phase} replay=${v.replay} />
         <span class="stat" title="Agents by status">${counters.agents || 0} agents
           ${Object.entries(statuses).map(([st, n]) => html`<span class="mini" title=${`${n} ${statusLabel(st)}`}><${StatusDot} status=${st} />${n}</span>`)}</span>
+        ${!v.replay && html`<${SlotsChip} sched=${s.sched} />`}
         <span class="stat hide-sm" title="LLM calls">${fmtCount(counters.llm_calls)} calls</span>
         <span class="stat hide-sm" title="Prompt / completion tokens">${fmtCount(counters.prompt_tokens)} / ${fmtCount(counters.completion_tokens)} tok</span>
         ${cost !== null && html`<span class="stat hide-sm" title="Estimated cost">$${cost.toFixed(2)}</span>`}
         <span class="stat hide-sm" title="Tool calls">${fmtCount(counters.tool_calls)} tools</span>
-        ${start && html`<span class="stat" title="Elapsed">${fmtDuration(end - start)}</span>`}
+        ${start && html`<span class="stat" title=${`Time the team spent working (started ${fmtDateTime(start)})`}>${fmtDuration(elapsed)}</span>`}
       </div>`}
     </div>
     <div class="actions">
+      <${SessionSwitcher} current=${v.replay ? null : sess?.session_id} />
       <span class=${`conn ${s.conn}`} title=${s.conn === "open" ? "Connected" : "Not connected"}></span>
       <button class="icon-btn" aria-label="Pair phone" title="Open on your phone" onClick=${() => update((x) => (x.dialog = { type: "pair" }))}><${Icon} name="phone" /></button>
       <button class="icon-btn" aria-label="Menu" onClick=${() => setMenu(!menu)}><${Icon} name="menu" /></button>
       ${menu && html`<${Menu} close=${() => setMenu(false)} />`}
     </div>
   </header>`;
+}
+
+// Which running session this tab shows, when there's more than one (or
+// another one than the one on screen). Flags sessions waiting for you.
+function SessionSwitcher({ current }) {
+  const [open, setOpen] = useState(false);
+  const running = runningSessions();
+  useEffect(() => {
+    if (!open) return undefined;
+    const onDoc = (e) => !e.target.closest(".switcher") && setOpen(false);
+    document.addEventListener("click", onDoc);
+    return () => document.removeEventListener("click", onDoc);
+  }, [open]);
+  const others = running.filter((r) => r.session_id !== current);
+  if (!others.length) return null;
+  const waiting = others.some((r) => r.needs_you);
+  return html`<div class="switcher">
+    <button class=${`btn small ${waiting ? "attention" : ""}`} title="Running sessions" aria-haspopup="menu" aria-expanded=${open}
+      onClick=${() => setOpen(!open)}>${waiting ? html`<span class="badge-dot"></span>` : null}${running.length} running ▾</button>
+    ${open && html`<div class="menu switcher-menu" role="menu">
+      ${running.map((r) => html`<button role="menuitem" class=${r.session_id === current ? "on" : ""} onClick=${() => { setOpen(false); watchSession(r.session_id); setView("org"); }}>
+        <span class="switcher-task">${r.task}</span>
+        <span class="row gap small">${r.needs_you ? html`<span class="chip tone-asking">Needs you</span>` : html`<${PhaseChip} phase=${r.phase} />`}</span>
+      </button>`)}
+    </div>`}
+  </div>`;
+}
+
+const LANE_LABEL = { ceo: "CEO", manager: "managers", system: "system", worker: "workers", background: "narrator" };
+
+// The model queue at a glance: slots in use, and how many are waiting.
+function SlotsChip({ sched }) {
+  if (!sched) return null;
+  const running = Object.values(sched.running || {}).reduce((a, b) => a + b, 0);
+  const waiting = Object.values(sched.waiting || {}).reduce((a, b) => a + b, 0);
+  if (!running && !waiting) return null;
+  const detail = (counts) => Object.entries(counts || {}).filter(([, n]) => n).map(([lane, n]) => `${n} ${LANE_LABEL[lane] || lane}`).join(", ") || "none";
+  const title = [
+    `Model slots: ${running} of ${sched.slots} in use (${sched.reserved} kept for the CEO, managers and system calls)`,
+    `Running: ${detail(sched.running)}`,
+    `Waiting: ${detail(sched.waiting)}`,
+  ].join("\n");
+  return html`<span class=${`stat slots ${waiting ? "busy" : ""}`} title=${title}>
+    ${running}/${sched.slots} slots${waiting ? html`<span class="queued-count">${"\u00a0·\u00a0"}${fmtCount(waiting)} queued</span>` : null}</span>`;
 }
 
 function Menu({ close }) {
@@ -322,7 +370,7 @@ function OrgView() {
     graph.current = new OrgGraph(box.current, {
       onSelect: (id) => selectAgent(id),
       onHover: setHover,
-      onToggleCluster: (id) => update((x) => (x.collapsed.has(id) ? x.collapsed.delete(id) : x.collapsed.add(id))),
+      onToggleCluster: (id) => toggleTeam(id),
     });
     window.__tgGraph = graph.current;
     return () => graph.current.destroy();
@@ -332,13 +380,17 @@ function OrgView() {
     graph.current?.sync(v.agents, {
       rootId: v.session?.root_id,
       live: v.live,
+      queued: v.replay ? new Map() : queuePositions(),
       selected: s.selected,
       showFired: s.showFired,
-      collapsed: s.collapsed,
+      showWaits: s.showWaits,
+      collapsed: effectiveCollapsed(),
     });
   });
 
   const managers = [...v.agents.values()].filter((a) => a.children?.length);
+  const collapsed = effectiveCollapsed();
+  const waiting = [...v.agents.values()].some((a) => a.waiting_on?.length);
   const hovered = hover && v.agents.get(hover.id);
   return html`<div class="org">
     <div class="graph" ref=${box}></div>
@@ -348,8 +400,15 @@ function OrgView() {
       <button class="tool" title="Fit (.)" onClick=${() => graph.current.fit()}><${Icon} name="fit" /><span>Fit</span></button>
       ${!v.replay && html`<button class=${`tool ${s.follow ? "on" : ""}`} title="Follow activity (g)" onClick=${() => update((x) => (x.follow = !x.follow))}><${Icon} name="follow" /><span>Follow</span></button>`}
       <button class=${`tool ${s.showFired ? "" : "on"}`} title="Hide fired agents (f)" onClick=${toggleFired}><${Icon} name="eye" /><span>${s.showFired ? "Hide fired" : "Show fired"}</span></button>
-      ${managers.length > 1 && html`<button class="tool" title="Collapse every team" onClick=${() => update((x) => (x.collapsed = new Set(managers.filter((m) => m.role !== "ceo").map((m) => m.id))))}><${Icon} name="collapse" /><span>Collapse</span></button>`}
-      ${s.collapsed.size > 0 && html`<button class="tool" title="Expand every team" onClick=${() => update((x) => (x.collapsed = new Set()))}><${Icon} name="expand" /><span>Expand</span></button>`}
+      ${(waiting || s.showWaits) && html`<button class=${`tool ${s.showWaits ? "on" : ""}`} title="Show who is waiting on whom (w)" onClick=${toggleWaits}><${Icon} name="follow" /><span>Waits</span></button>`}
+      ${managers.length > 1 && html`<button class="tool" title="Collapse every team" onClick=${() => update((x) => {
+        x.collapsed = new Set(managers.filter((m) => m.role !== "ceo").map((m) => m.id));
+        x.expanded = new Set();
+      })}><${Icon} name="collapse" /><span>Collapse</span></button>`}
+      ${collapsed.size > 0 && html`<button class="tool" title="Expand every team" onClick=${() => update((x) => {
+        x.collapsed = new Set();
+        x.expanded = new Set(managers.map((m) => m.id));
+      })}><${Icon} name="expand" /><span>Expand</span></button>`}
     </div>
     ${!s.selected && v.agents.size > 0 && html`<div class="graph-hint">Click an agent to watch it work</div>`}
     ${hovered && html`<div class="tooltip" style=${`left:${hover.x}px;top:${hover.y}px`}>
@@ -364,6 +423,39 @@ function OrgView() {
 function toggleFired() {
   update((x) => (x.showFired = !x.showFired));
   storageSet("tg.showFired", store.showFired);
+}
+
+function toggleWaits() {
+  update((x) => (x.showWaits = !x.showWaits));
+  storageSet("tg.showWaits", store.showWaits);
+}
+
+// Past this many agents, teams below the top two levels start collapsed
+// (a team you expand or collapse yourself stays that way).
+const AUTO_COLLAPSE_AT = 60;
+
+function effectiveCollapsed() {
+  const v = view();
+  const out = new Set(store.collapsed);
+  if (v.agents.size > AUTO_COLLAPSE_AT) {
+    for (const a of v.agents.values()) {
+      if (a.depth >= 2 && a.children?.length && !store.expanded.has(a.id)) out.add(a.id);
+    }
+  }
+  return out;
+}
+
+function toggleTeam(id) {
+  const collapsed = effectiveCollapsed().has(id);
+  update((x) => {
+    if (collapsed) {
+      x.collapsed.delete(id);
+      x.expanded.add(id);
+    } else {
+      x.collapsed.add(id);
+      x.expanded.delete(id);
+    }
+  });
 }
 
 // -- inspector ---------------------------------------------------------------------
@@ -408,6 +500,7 @@ function Inspector() {
           ${agent.children?.length ? `${agent.children.length} direct reports · ` : ""}
           active ${ago(agent.last_activity, now)} · ${fmtCount(agent.prompt_tokens + agent.completion_tokens)} tokens
         </div>
+        <${WaitLinks} agent=${agent} agents=${v.agents} />
       </div>
       ${!v.replay && html`<button class=${`icon-btn ${s.follow ? "on" : ""}`} title="Follow activity (g)" aria-label="Follow activity" onClick=${() => update((x) => (x.follow = !x.follow))}><${Icon} name="follow" /></button>`}
       <button class="icon-btn hide-sm" title="Close (Esc)" aria-label="Close inspector" onClick=${closeInspector}><${Icon} name="close" /></button>
@@ -425,6 +518,19 @@ function Inspector() {
       ? html`<div class="composer-hint small muted">The CEO is waiting on you: answer in the card on the left.</div>`
       : canControl && html`<${Composer} agent=${agent} />`}
   </aside>`;
+}
+
+// Who this agent is blocked on (await_results), and who it is holding up.
+function WaitLinks({ agent, agents }) {
+  const active = (a) => a && a.status !== "done" && a.status !== "fired";
+  const on = (agent.waiting_on || []).map((id) => agents.get(id)).filter(active);
+  const by = [...agents.values()].filter((a) => a.waiting_on?.includes(agent.id) && a.status === "working");
+  if (!on.length && !by.length) return null;
+  const link = (a) => html`<a href="#" class="wait-link" onClick=${(e) => { e.preventDefault(); selectAgent(a.id); }}>${a.name}</a>`;
+  return html`<div class="small wait-links">
+    ${on.length > 0 && html`<div>Waiting on ${on.map((a, i) => html`${i ? ", " : ""}${link(a)}`)}</div>`}
+    ${by.length > 0 && html`<div>Holding up ${by.map((a, i) => html`${i ? ", " : ""}${link(a)}`)}</div>`}
+  </div>`;
 }
 
 function Controls({ agent }) {
@@ -460,7 +566,7 @@ function Controls({ agent }) {
   return html`<div class="controls">
     ${pausable && html`<button class="btn small" onClick=${() => pause(false)}><${Icon} name=${agent.paused ? "play" : "pause"} />${agent.paused ? "Resume" : "Pause"}</button>`}
     ${pausable && team && html`<button class="btn small" onClick=${() => pause(true)}>${agent.paused ? "Resume team" : "Pause team"}</button>`}
-    ${team && html`<button class="btn small" onClick=${() => update((x) => (x.collapsed.has(agent.id) ? x.collapsed.delete(agent.id) : x.collapsed.add(agent.id)))}>${store.collapsed.has(agent.id) ? "Expand team" : "Collapse team"}</button>`}
+    ${team && html`<button class="btn small" onClick=${() => toggleTeam(agent.id)}>${effectiveCollapsed().has(agent.id) ? "Expand team" : "Collapse team"}</button>`}
     ${agent.role !== "ceo" && html`<button class="btn small danger-ghost" onClick=${fire}><${Icon} name="fire" />Fire</button>`}
   </div>`;
 }
@@ -500,6 +606,16 @@ function LivePane({ agent, live }) {
   });
   if (s.replay) {
     return html`<${Empty} title="Replay">Live generation isn't recorded. Use Activity and History to see what this agent did.</${Empty}>`;
+  }
+  const queued = queuePositions().get(agent.id);
+  if (queued && live) {
+    return html`<div class="pane">
+      <p><span class="queued-dot"></span> Waiting for a model slot: <b>${queued.position}</b> of ${queued.total} in line.</p>
+      <p class="muted small">${queued.lane === "worker"
+        ? "Workers queue behind the CEO, managers and system calls, and leave the reserved slots to them."
+        : "Leads go to the front of the queue and can use the reserved slots."}</p>
+      ${agent.narration && html`<div class="label">Last said</div><div class="bubble assistant">${agent.narration}</div>`}
+    </div>`;
   }
   if (!g && !live) {
     return html`<div class="pane">
@@ -559,9 +675,9 @@ function useAgentFull(agent, dep) {
   const [data, setData] = useState(null);
   const [err, setErr] = useState(null);
   const load = useCallback(() => {
-    const q = s.replay ? `?session=${encodeURIComponent(s.replay.sid)}` : "";
-    api(`/api/agents/${encodeURIComponent(agent.id)}${q}`).then((d) => { setData(d); setErr(null); }, (e) => setErr(e.message));
-  }, [agent.id, s.replay?.sid, s.replay?.until]);
+    const sq = sessionQuery();
+    api(`/api/agents/${encodeURIComponent(agent.id)}${sq ? `?${sq}` : ""}`).then((d) => { setData(d); setErr(null); }, (e) => setErr(e.message));
+  }, [agent.id, s.replay?.sid, s.replay?.until, s.session?.session_id]);
   useEffect(() => {
     setData(null);
     load();
@@ -698,7 +814,7 @@ function PromptCard() {
         ${p.kind === "followup" && html`
           <button class="btn small" disabled=${busy} onClick=${() => command("retry")} title="Replay your last follow-up">Retry last</button>
           <button class="btn small" disabled=${busy} onClick=${() => command("reset", { title: "Reset the team?", body: "Every subordinate is fired; the CEO and the workspace stay. The next follow-up starts with a fresh team.", confirm: "Reset", danger: true })}>Reset team</button>
-          <a class="btn small" href=${`/api/export`} download>Export zip</a>
+          <a class="btn small" href=${`/api/export?${sessionQuery()}`} download>Export zip</a>
           <button class="btn small danger-ghost" disabled=${busy} onClick=${() => command("done", { title: "End this session?", body: runMode ? "TaskGenie will exit (this page will disconnect). The session is saved; resume it any time with taskgenie --resume." : "The session is saved; you can resume it later from Sessions.", confirm: "End session" })}>End session</button>`}
       </div>
       <button class="btn primary" disabled=${busy || !text.trim()} onClick=${() => send(text.trim())}>${p.kind === "question" ? "Answer" : p.kind === "blocker" ? "Resume" : "Send follow-up"} <span class="kbd-hint">Ctrl+Enter</span></button>
@@ -713,16 +829,34 @@ function LogView() {
   const v = view();
   const [q, setQ] = useState("");
   const [level, setLevel] = useState("all");
-  const [mine, setMine] = useState(false);
+  // Whose lines: everyone, the selected agent, or the selected agent's
+  // whole team (everyone under it).
+  const [scope, setScope] = useState("all");
   const scroller = useRef();
   const [stick, setStick] = useState(true);
   const items = useMemo(() => {
     const needle = q.toLowerCase();
+    let ids = null;
+    if (scope !== "all" && s.selected) {
+      ids = new Set([s.selected]);
+      if (scope === "team") {
+        const stack = [s.selected];
+        while (stack.length) {
+          for (const c of v.agents.get(stack.pop())?.children || []) {
+            if (!ids.has(c)) {
+              ids.add(c);
+              stack.push(c);
+            }
+          }
+        }
+      }
+    }
     return v.log.filter((e) =>
       (level === "all" || (level === "problems" ? e.level === "error" || e.level === "warn" : e.level === level)) &&
-      (!mine || !s.selected || e.agent_id === s.selected) &&
+      (!ids || ids.has(e.agent_id)) &&
       (!needle || `${e.agent_name} ${e.text}`.toLowerCase().includes(needle))).slice(-800);
-  }, [v.log, v.log.length, q, level, mine, s.selected]);
+  }, [v.log, v.log.length, q, level, scope, s.selected, v.agents]);
+  const selected = s.selected ? v.agents.get(s.selected) : null;
   useEffect(() => {
     if (stick && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
   });
@@ -730,7 +864,8 @@ function LogView() {
     <div class="filters">
       <input id="log-search" type="search" placeholder="Search the log (/)" value=${q} onInput=${(e) => setQ(e.target.value)} />
       <div class="seg">${[["all", "All"], ["problems", "Problems"], ["user", "You"], ["success", "Milestones"]].map(([id, label]) => html`<button class=${level === id ? "on" : ""} onClick=${() => setLevel(id)}>${label}</button>`)}</div>
-      ${s.selected && html`<label class="check small"><input type="checkbox" checked=${mine} onChange=${() => setMine(!mine)} /> Only ${v.agents.get(s.selected)?.name || "selected"}</label>`}
+      ${selected && html`<div class="seg">${[["all", "Everyone"], ["agent", selected.name], ...(selected.children?.length ? [["team", `${selected.name}'s team`]] : [])]
+        .map(([id, label]) => html`<button class=${scope === id ? "on" : ""} onClick=${() => setScope(id)}>${label}</button>`)}</div>`}
     </div>
     <div class="log" ref=${scroller} onScroll=${(e) => { const el = e.target; setStick(el.scrollHeight - el.scrollTop - el.clientHeight < 40); }}>
       ${items.length === 0 && html`<${Empty} title="Nothing here yet" />`}
@@ -751,15 +886,14 @@ function FilesView() {
   const [err, setErr] = useState(null);
   const [sel, setSel] = useState(null);
   const [preview, setPreview] = useState(null);
-  const sid = s.replay?.sid;
-  const q = sid ? `session=${encodeURIComponent(sid)}` : "";
+  const q = sessionQuery();
   useEffect(() => {
     let stop = false;
     const load = () => api(`/api/workspace?${q}`).then((d) => !stop && (setData(d), setErr(null)), (e) => !stop && setErr(e.message));
     load();
     const t = sessionRunning() ? setInterval(load, 4000) : null;
     return () => { stop = true; clearInterval(t); };
-  }, [q, s.server?.busy]);
+  }, [q, sessionRunning()]);
   useEffect(() => {
     if (!sel) return setPreview(null);
     setPreview({ loading: true });
@@ -821,7 +955,7 @@ function StatsView() {
     load();
     const t = sessionRunning() ? setInterval(load, 5000) : null;
     return () => { stop = true; clearInterval(t); };
-  }, [sid, s.server?.busy]);
+  }, [sid, sessionRunning()]);
   if (!sid) return html`<${Empty} title="No session" />`;
   if (err) return html`<p class="error pane">${err}</p>`;
   if (!stats) return html`<p class="muted pane">Loading…</p>`;
@@ -837,6 +971,8 @@ function StatsView() {
   const cards = [
     ["Duration", stats.duration_seconds != null ? fmtDuration(stats.duration_seconds) : "–"],
     ["LLM calls", fmtCount(stats.llm_calls_total)],
+    ["Model time", fmtDuration(stats.model_seconds_total || 0)],
+    ["Waiting for a slot", fmtDuration(stats.queued_seconds_total || 0)],
     ["Tokens in", fmtCount(stats.prompt_tokens_total)],
     ["Tokens out", fmtCount(stats.completion_tokens_total)],
     ["Tool calls", fmtCount(stats.tool_call_total)],
@@ -851,10 +987,10 @@ function StatsView() {
     <div class="cards">${cards.map(([k, v]) => html`<div class="card"><div class="card-k">${k}</div><div class="card-v">${v}</div></div>`)}</div>
     <div class="stats-grid">
       <div class="tablewrap"><table class="table">
-        <thead><tr>${th("name", "Agent")}${th("role_type", "Role")}${th("status", "Status")}${th("llm_calls", "Calls")}${th("tokens", "Tokens")}${th("tools", "Tools")}${th("follow_ups_raised", "Follow-ups")}</tr></thead>
+        <thead><tr>${th("name", "Agent")}${th("role_type", "Role")}${th("status", "Status")}${th("llm_calls", "Calls")}${th("model_seconds", "Model")}${th("queued_seconds", "Queued")}${th("tokens", "Tokens")}${th("tools", "Tools")}${th("follow_ups_raised", "Follow-ups")}</tr></thead>
         <tbody>${rows.map((r) => html`<tr onClick=${() => view().agents.has(r.id) && selectAgent(r.id)}>
           <td>${r.name}</td><td><${RoleBadge} role=${r.role_type} /></td><td><${StatusChip} status=${r.status} /></td>
-          <td>${r.llm_calls}</td><td title=${`${r.prompt_tokens} in / ${r.completion_tokens} out`}>${fmtCount(r.tokens)}</td><td>${r.tools}</td><td>${r.follow_ups_raised}</td></tr>`)}</tbody>
+          <td>${r.llm_calls}</td><td>${fmtDuration(r.model_seconds || 0)}</td><td>${fmtDuration(r.queued_seconds || 0)}</td><td title=${`${r.prompt_tokens} in / ${r.completion_tokens} out`}>${fmtCount(r.tokens)}</td><td>${r.tools}</td><td>${r.follow_ups_raised}</td></tr>`)}</tbody>
       </table></div>
       <div class="toolbars"><h3>Tools used</h3>${tools.map(([t, n]) => html`<div class="bar"><span class="mono small">${t}</span><span class="bar-track"><span class="bar-fill" style=${`width:${(100 * n) / maxTool}%`}></span></span><span class="small">${n}</span></div>`)}</div>
     </div>
@@ -885,7 +1021,12 @@ function SessionsView() {
     loadSessions();
   }, []);
   const serve = s.server?.mode === "serve";
-  const running = !!s.server?.busy;
+  const running = runningSessions();
+  const full = running.length >= (s.server?.max_sessions || 1);
+  const open = (sid) => {
+    watchSession(sid);
+    setView("org");
+  };
   const start = async () => {
     setBusy(true);
     try {
@@ -909,10 +1050,10 @@ function SessionsView() {
       toast(e.message, "error");
     }
   };
-  const stop = async () => {
-    if (!(await confirmDialog({ title: "Stop the running session?", body: "Work in progress is interrupted and saved; resume it later.", confirm: "Stop", danger: true }))) return;
+  const stop = async (sid) => {
+    if (!(await confirmDialog({ title: "Stop this session?", body: "Work in progress is interrupted and saved; resume it later.", confirm: "Stop", danger: true }))) return;
     try {
-      await socket.request({ t: "stop_session" });
+      await socket.request({ t: "stop_session", session_id: sid });
     } catch (e) {
       toast(e.message, "error");
     }
@@ -921,8 +1062,10 @@ function SessionsView() {
     ${serve
       ? html`<section class="newtask">
         <h2>New task</h2>
-        ${running
-          ? html`<p class="muted">A session is running. <a href="#" onClick=${(e) => { e.preventDefault(); closeReplay(); setView("org"); }}>Open it</a> or <a href="#" onClick=${(e) => { e.preventDefault(); stop(); }}>stop it</a> to start another.</p>`
+        ${running.length > 0 && html`<p class="muted small">${running.length === 1 ? "One session is" : `${running.length} sessions are`} running; they share the model's slots.
+          ${full ? ` That's the limit (${s.server?.max_sessions}): stop or finish one to start another.` : ""}</p>`}
+        ${full
+          ? null
           : html`<textarea rows="3" placeholder="What should the team do?" value=${task} onInput=${(e) => setTask(e.target.value)}
               onKeyDown=${(e) => e.key === "Enter" && (e.ctrlKey || e.metaKey) && task.trim() && start()}></textarea>
             <div class="row gap wrap"><input placeholder="Project folder name (optional)" value=${project} onInput=${(e) => setProject(e.target.value)} />
@@ -942,9 +1085,10 @@ function SessionsView() {
           ${r.active ? html`<span class="chip tone-working">Live</span>` : html`<${PhaseChip} phase=${r.status} />`}
           <div class="row gap">
             ${r.active
-              ? html`<button class="btn small primary" onClick=${() => { closeReplay(); setView("org"); }}>Open</button>`
+              ? html`<button class="btn small primary" onClick=${() => open(r.session_id)}>Open</button>
+                ${serve && html`<button class="btn small danger-ghost" onClick=${() => stop(r.session_id)}>Stop</button>`}`
               : html`<button class="btn small" onClick=${() => openReplay(r.session_id)}>Replay</button>`}
-            ${serve && !running && !r.active && html`<button class="btn small" onClick=${() => resume(r.session_id)}>Resume</button>`}
+            ${serve && !full && !r.active && html`<button class="btn small" onClick=${() => resume(r.session_id)}>Resume</button>`}
           </div>
         </div>
       </div>`)}
@@ -982,12 +1126,12 @@ function ReplayBar() {
     else tick();
   };
   const mark = r.marks?.reduce((best, m) => (m.i <= pos ? m : best), r.marks[0]);
-  const live = s.server?.busy && s.server.active_session === r.sid;
+  const live = isRunning(r.sid);
   return html`<div class="replaybar">
     <button class="icon-btn" aria-label=${r.playing ? "Pause replay" : "Play replay"} onClick=${play}><${Icon} name=${r.playing ? "pause" : "play"} /></button>
     <input type="range" min="0" max=${r.total} value=${pos} onInput=${(e) => go(Number(e.target.value))} aria-label="Replay position" />
     <span class="small muted nowrap">${pos}/${r.total}${mark?.ts ? ` · ${fmtTime(mark.ts)}` : ""}</span>
-    <button class="btn small" onClick=${() => { closeReplay(); if (!live) setView("sessions"); }}>${live ? "Back to live" : "Close"}</button>
+    <button class="btn small" onClick=${() => { if (live) watchSession(r.sid); else { closeReplay(); setView("sessions"); } }}>${live ? "Back to live" : "Close"}</button>
   </div>`;
 }
 
@@ -1022,6 +1166,7 @@ function App() {
       if (v) return setView(v[0]);
       if (e.key === "?") return update((x) => (x.dialog = { type: "help" }));
       if (e.key === "f") return toggleFired();
+      if (e.key === "w") return toggleWaits();
       if (e.key === "g") return update((x) => (x.follow = !x.follow));
       if (e.key === ".") return window.__tgGraph?.fit();
       if (e.key === "/") {

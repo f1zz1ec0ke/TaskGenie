@@ -2,7 +2,8 @@
 
 The session runner asks for input in three situations -- the CEO has a
 question, the CEO is blocked, or a turn finished and it's time for a
-follow-up. Each becomes a `Prompt` held by the `PromptBroker`; whichever
+follow-up. Each becomes a `Prompt` held by the `PromptBroker` (one per
+session; the server can run several sessions at once); whichever
 side replies first (a web client over the WebSocket, or a line typed in the
 terminal) resolves it. Asking is fully async: unlike the old
 `console.input` prompts it never blocks the event loop, so the web server
@@ -21,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from taskgenie.events import BUS, Event
+from taskgenie.events import BUS, SESSION_ID, Event
 
 logger = logging.getLogger(__name__)
 
@@ -39,21 +40,43 @@ class Prompt:
     data: dict[str, Any]
     id: str = field(default_factory=lambda: f"p-{uuid.uuid4().hex[:10]}")
     created: float = field(default_factory=time.time)
+    # The session asking (from events.SESSION_ID when the prompt opens).
+    session_id: str | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {"id": self.id, "kind": self.kind, "created": self.created, **self.data}
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "created": self.created,
+            "session_id": self.session_id,
+            **self.data,
+        }
 
 
 class PromptBroker:
-    """Holds at most one open prompt and resolves it with the first reply."""
+    """Holds each session's open prompt (at most one per session) and
+    resolves it with the first reply."""
 
     def __init__(self) -> None:
-        self._pending: tuple[Prompt, asyncio.Future[str | None]] | None = None
+        # prompt id -> (prompt, future), in the order they opened
+        self._open: dict[str, tuple[Prompt, asyncio.Future[str | None]]] = {}
         self._listeners: list[Callable[[str, Prompt], None]] = []
 
     @property
     def pending(self) -> Prompt | None:
-        return self._pending[0] if self._pending else None
+        """The most recently opened prompt (what the terminal answers)."""
+        if not self._open:
+            return None
+        return next(reversed(self._open.values()))[0]
+
+    def pending_for(self, session_id: str | None) -> Prompt | None:
+        for prompt, _future in self._open.values():
+            if prompt.session_id == session_id:
+                return prompt
+        return None
+
+    def prompts(self) -> list[Prompt]:
+        return [prompt for prompt, _future in self._open.values()]
 
     def add_listener(self, listener: Callable[[str, Prompt], None]) -> None:
         """listener(action, prompt) with action "open" or "close"."""
@@ -62,30 +85,32 @@ class PromptBroker:
     async def ask(self, kind: PromptKind, data: dict[str, Any]) -> str | None:
         """Wait for the user's reply. None means they chose to abandon (at a
         question / blocker) or to end the session (at a follow-up)."""
-        if self._pending is not None:
-            raise RuntimeError("a prompt is already open")
-        prompt = Prompt(kind=kind, data=data)
+        session_id = SESSION_ID.get()
+        if self.pending_for(session_id) is not None:
+            raise RuntimeError("a prompt is already open for this session")
+        prompt = Prompt(kind=kind, data=data, session_id=session_id)
         future: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
-        self._pending = (prompt, future)
+        self._open[prompt.id] = (prompt, future)
         self._announce("open", prompt)
         try:
             return await future
         finally:
-            self._pending = None
+            self._open.pop(prompt.id, None)
             self._announce("close", prompt)
 
     def reply(self, prompt_id: str | None, text: str | None) -> bool:
-        """Resolve the open prompt. `prompt_id` guards against a stale reply
-        (e.g. a second browser answering a prompt that already closed);
-        None skips the check. Returns False if nothing was resolved."""
-        if self._pending is None:
+        """Resolve a prompt. `prompt_id` guards against a stale reply (e.g. a
+        second browser answering a prompt that already closed); None means
+        the most recent one. Returns False if nothing was resolved."""
+        if prompt_id is None:
+            latest = self.pending
+            if latest is None:
+                return False
+            prompt_id = latest.id
+        entry = self._open.get(prompt_id)
+        if entry is None or entry[1].done():
             return False
-        prompt, future = self._pending
-        if prompt_id is not None and prompt_id != prompt.id:
-            return False
-        if future.done():
-            return False
-        future.set_result(text)
+        entry[1].set_result(text)
         return True
 
     def _announce(self, action: str, prompt: Prompt) -> None:
@@ -95,6 +120,7 @@ class PromptBroker:
                 "session",
                 "Session",
                 data={"action": action, "prompt": prompt.to_json()},
+                session_id=prompt.session_id,
             )
         )
         for listener in list(self._listeners):

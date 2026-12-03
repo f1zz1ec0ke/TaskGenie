@@ -35,10 +35,10 @@ from urllib.parse import urlencode
 from aiohttp import web
 
 from taskgenie import stats as stats_module
-from taskgenie.agent import Agent
 from taskgenie.artifacts import render_markdown
 from taskgenie.config import CONFIG
-from taskgenie.event_logger import read_events
+from taskgenie.replay import build_view, index_for
+from taskgenie.runner import ActiveSession
 from taskgenie.session import Session
 from taskgenie.tools.work import _safe_open, _safe_path
 from taskgenie.viewmodel import ViewModel
@@ -100,7 +100,9 @@ class WebApp:
         self.networks = networks
         self.tls = tls
         self.urls: list[str] = []
-        self._events_cache: dict[str, tuple[float, int, list[dict[str, Any]]]] = {}
+        # session id -> (log size, mtime, stats): recomputed only when the
+        # log has changed (the Stats view polls while a session runs).
+        self._stats_cache: dict[str, tuple[int, float, dict[str, Any]]] = {}
         self.app = web.Application(middlewares=[self._guard], client_max_size=1024**2)
         r = self.app.router
         r.add_get("/", self._index)
@@ -211,74 +213,54 @@ class WebApp:
 
     async def _sessions(self, request: web.Request) -> web.Response:
         rows = Session.list_all()
-        active = self.hub.manager.session_id if self.hub.manager.busy else None
         for row in rows:
-            row["active"] = row["session_id"] == active
+            row["active"] = self.hub.manager.is_running(row["session_id"])
         return web.json_response(
             {"sessions": rows, "server": self.hub.server_state()}, dumps=_dumps
         )
 
     def _session(self, sid: str | None) -> Session:
-        """The session a request refers to: `sid` if given, else the one the
-        UI is showing. Raises HTTPNotFound."""
-        sid = sid or self.hub.vm.session_id
+        """The session a request refers to: `sid` if given, else the newest
+        one. Raises HTTPNotFound."""
+        sid = sid or self.hub.latest_session_id
         if not sid or not valid_session_id(sid):
             raise web.HTTPNotFound(text="no such session")
         try:
-            return Session.load(sid)
+            # Without the agent files: no endpoint needs them all, and with
+            # hundreds of agents reading them is the slow part.
+            return Session.load(sid, agents=False)
         except (FileNotFoundError, ValueError) as e:
             raise web.HTTPNotFound(text=str(e)) from e
 
-    def _is_live(self, sid: str | None) -> bool:
-        """True if `sid` (or the default) is the session whose agents are in
-        this process's Agent.REGISTRY."""
-        manager = self.hub.manager
-        current = manager.session_id
-        return (
-            current is not None
-            and (sid is None or sid == current)
-            and (self.hub.vm.session_id == current)
-        )
+    def _live(self, sid: str | None) -> ActiveSession | None:
+        """`sid` (or the newest session) if this process is running it: its
+        agents are in memory and the hub has its view."""
+        active = self.hub.manager.get(sid or self.hub.latest_session_id)
+        if active is None or not active.running or active.org is None:
+            return None
+        if self.hub.view(active.session_id) is None:
+            return None
+        return active
 
-    def _events(self, session: Session) -> list[dict[str, Any]]:
-        path = session.events_path
-        try:
-            st = path.stat()
-        except FileNotFoundError:
-            return []
-        cached = self._events_cache.get(session.session_id)
-        if cached is not None and cached[0] == st.st_mtime and cached[1] == st.st_size:
-            return cached[2]
-        rows = read_events(path)
-        self._events_cache[session.session_id] = (st.st_mtime, st.st_size, rows)
-        while len(self._events_cache) > 4:
-            self._events_cache.pop(next(iter(self._events_cache)))
-        return rows
+    def _is_live(self, sid: str | None) -> bool:
+        return self._live(sid) is not None
 
     def _replay(self, session: Session, until: int | None = None) -> ViewModel:
-        return ViewModel.replay(
-            self._events(session),
-            session.session_id,
-            until=until,
-            info={
-                "session_id": session.session_id,
-                "task": session.data.task,
-                "project_dir": str(session.project_dir),
-                "started_at": session.data.started_at,
-            },
-        )
+        return build_view(session, until)[0]
 
     async def _session_view(self, request: web.Request) -> web.Response:
         session = self._session(request.match_info["sid"])
-        rows = self._events(session)
+        idx = await asyncio.to_thread(index_for, session)
+        total = len(idx)
         until_raw = request.query.get("until")
         until = None
         if until_raw not in (None, ""):
             try:
-                until = max(0, min(len(rows), int(until_raw)))
+                until = max(0, min(total, int(until_raw)))
             except ValueError as e:
                 raise web.HTTPBadRequest(text="until must be an integer") from e
-        vm = await asyncio.to_thread(self._replay, session, until)
+        vm, _rows = await asyncio.to_thread(build_view, session, until)
+        marks = await asyncio.to_thread(idx.marks)
         if vm.phase == "idle" or (
             until is None and not self._is_live(session.session_id)
         ):
@@ -286,7 +268,6 @@ class WebApp:
             # without a closing phase; for a finished session the saved
             # status is the truth.
             vm.phase = session.data.status
-        step = max(1, len(rows) // 400)
         final_report_html = None
         if vm.report is None:
             # Sessions from before `report` events: use the last report saved
@@ -301,12 +282,9 @@ class WebApp:
             {
                 "session_id": session.session_id,
                 "status": session.data.status,
-                "total": len(rows),
-                "until": len(rows) if until is None else until,
-                "marks": [
-                    {"i": i, "ts": rows[i].get("ts"), "kind": rows[i].get("kind")}
-                    for i in range(0, len(rows), step)
-                ],
+                "total": total,
+                "until": total if until is None else until,
+                "marks": marks,
                 "snapshot": vm.snapshot(log_tail=1000),
                 "files": vm.file_attribution(),
                 "final_report_html": final_report_html,
@@ -317,9 +295,11 @@ class WebApp:
     async def _agent(self, request: web.Request) -> web.Response:
         aid = request.match_info["aid"]
         sid = request.query.get("session") or None
-        if self._is_live(sid) and aid in Agent.REGISTRY:
-            agent = Agent.REGISTRY[aid]
-            detail = self.hub.vm.agent_detail(aid) or {}
+        active = self._live(sid)
+        if active is not None and active.org is not None and aid in active.org.agents:
+            agent = active.org.agents[aid]
+            vm = self.hub.view(active.session_id)
+            detail = (vm.agent_detail(aid) if vm is not None else None) or {}
             detail.update(
                 live=True,
                 system_prompt=agent.system_prompt,
@@ -331,7 +311,7 @@ class WebApp:
             )
             return web.json_response(detail, dumps=_dumps)
         session = self._session(sid)
-        saved = session.data.agents.get(aid)
+        saved = session.load_agent(aid)
         vm = await asyncio.to_thread(self._replay, session)
         replayed = vm.agent_detail(aid)
         if saved is None and replayed is None:
@@ -353,15 +333,18 @@ class WebApp:
 
     def _project_dir(self, request: web.Request) -> Path:
         sid = request.query.get("session") or None
-        if self._is_live(sid) and Agent.WORKSPACE_ROOT:
-            return Path(Agent.WORKSPACE_ROOT)
+        active = self._live(sid)
+        if active is not None:
+            return active.session.project_dir
         return self._session(sid).project_dir
 
     async def _workspace(self, request: web.Request) -> web.Response:
         sid = request.query.get("session") or None
         base = self._project_dir(request)
-        if self._is_live(sid):
-            attribution = self.hub.vm.file_attribution()
+        active = self._live(sid)
+        live_vm = self.hub.view(active.session_id) if active is not None else None
+        if live_vm is not None:
+            attribution = live_vm.file_attribution()
         else:
             attribution = (
                 await asyncio.to_thread(self._replay, self._session(sid))
@@ -448,10 +431,22 @@ class WebApp:
 
     async def _stats(self, request: web.Request) -> web.Response:
         session = self._session(request.query.get("session") or None)
+        try:
+            st = session.events_path.stat()
+            key = (st.st_size, st.st_mtime)
+        except FileNotFoundError:
+            key = (0, 0.0)
+        cached = self._stats_cache.get(session.session_id)
+        if cached is not None and (cached[0], cached[1]) == key:
+            return web.json_response(cached[2], dumps=_dumps)
         stats = await asyncio.to_thread(
             stats_module.compute, session.events_path, session.data.ceo_id
         )
-        return web.json_response(stats_module.to_dict(stats), dumps=_dumps)
+        out = stats_module.to_dict(stats)
+        self._stats_cache[session.session_id] = (key[0], key[1], out)
+        while len(self._stats_cache) > 8:
+            self._stats_cache.pop(next(iter(self._stats_cache)))
+        return web.json_response(out, dumps=_dumps)
 
 
 # -- helpers ---------------------------------------------------------------------------

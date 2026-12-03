@@ -34,6 +34,7 @@ from taskgenie.events import BUS, SESSION_ID, Event, belongs_to
 from taskgenie.interaction import Prompt, PromptBroker, interpret_terminal_line
 from taskgenie.live import LIVE, LiveHub
 from taskgenie.llm import LMStudioClient
+from taskgenie.org import Org, current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.runner import RunOptions, SessionManager
 from taskgenie.session import PROJECTS_ROOT_ENV, Session, _projects_root
@@ -62,15 +63,15 @@ def isolated(tmp: Path, **config: Any):
     saved_config = {k: getattr(CONFIG, k) for k in ("data_dir", "narrator", *config)}
     saved_env = os.environ.get(PROJECTS_ROOT_ENV)
     saved_llm = agent_module.LLM
-    saved_roots = (Agent.SCRATCH_ROOT, Agent.WORKSPACE_ROOT)
+    saved_roots = (current_org().scratch_root, current_org().workspace_root)
     object.__setattr__(CONFIG, "data_dir", str(tmp / "data"))
     object.__setattr__(CONFIG, "narrator", False)
     for k, v in config.items():
         object.__setattr__(CONFIG, k, v)
     os.environ[PROJECTS_ROOT_ENV] = str(tmp / "projects")
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = str(tmp / "scratch")
-    Agent.WORKSPACE_ROOT = str(tmp / "ws")
+    current_org().agents.clear()
+    current_org().scratch_root = str(tmp / "scratch")
+    current_org().workspace_root = str(tmp / "ws")
     try:
         yield
     finally:
@@ -81,8 +82,8 @@ def isolated(tmp: Path, **config: Any):
         else:
             os.environ[PROJECTS_ROOT_ENV] = saved_env
         agent_module.LLM = saved_llm
-        Agent.SCRATCH_ROOT, Agent.WORKSPACE_ROOT = saved_roots
-        Agent.REGISTRY.clear()
+        current_org().scratch_root, current_org().workspace_root = saved_roots
+        current_org().agents.clear()
         LIVE.clear()
 
 
@@ -514,7 +515,7 @@ def test_inbox_survives_snapshot_and_rehydrate(tmp_path: Path) -> None:
         a.post_user_message("remember this")
         d = json.loads(json.dumps(a.to_dict()))
         Agent.bulk_load({a.id: d})
-        b = Agent.REGISTRY[a.id]
+        b = current_org().agents[a.id]
         assert [m["text"] for m in b.inbox] == ["remember this"]
         assert b.paused is False
     print("[inbox_survives_snapshot_and_rehydrate] OK")
@@ -865,26 +866,63 @@ def test_coalesce_deltas() -> None:
 # ---------------------------------------------------------------------------
 
 
+class _FakeActive:
+    def __init__(self, session_id: str) -> None:
+        self.session_id = session_id
+        self.running = True
+        self.org = Org(session_id)
+        self.session = SimpleNamespace(
+            session_id=session_id,
+            data=SimpleNamespace(task=f"task {session_id}", started_at=""),
+        )
+
+
 class _FakeManager:
+    """Just enough of SessionManager for the hub and server."""
+
     def __init__(self) -> None:
-        self.busy = False
-        self.session_id: str | None = None
+        self.sessions: dict[str, _FakeActive] = {}
+        self.max_sessions = 1
         self.listeners: list[Any] = []
         self.started: list[tuple[str, str | None]] = []
+
+    def add_running(self, session_id: str) -> _FakeActive:
+        self.sessions[session_id] = _FakeActive(session_id)
+        return self.sessions[session_id]
+
+    @property
+    def busy(self) -> bool:
+        return bool(self.running())
+
+    def get(self, session_id):
+        return self.sessions.get(session_id) if session_id else None
+
+    def running(self):
+        return [a for a in self.sessions.values() if a.running]
+
+    def is_running(self, session_id) -> bool:
+        active = self.get(session_id)
+        return active is not None and active.running
 
     def add_listener(self, fn) -> None:
         self.listeners.append(fn)
 
     def start_new(self, task: str, project: str | None = None):
+        if len(self.running()) >= self.max_sessions:
+            raise RuntimeError("a session is already running")
         self.started.append((task, project))
-        self.busy = True
-        self.session_id = "s-new"
+        return self.add_running("s-new")
 
     def resume(self, sid):
         raise FileNotFoundError(f"no session: {sid}")
 
+    async def stop(self, session_id):
+        if session_id in self.sessions:
+            self.sessions[session_id].running = False
+
     async def shutdown(self):
-        self.busy = False
+        for sid in list(self.sessions):
+            await self.stop(sid)
 
 
 @contextlib.asynccontextmanager
@@ -1177,12 +1215,15 @@ async def test_session_driven_from_a_websocket_client(tmp_path: Path) -> None:
             main_py = next(f for f in files["files"] if f["path"] == "main.py")
             assert main_py["writes"][0]["agent_name"] == "Builder"
             server = await (await client.get("/api/server")).json()
-            assert server["busy"] and server["active_session"] == manager.session_id
+            latest = manager.latest
+            assert server["busy"] and [r["session_id"] for r in server["running"]] == [
+                latest.session_id
+            ]
 
             await ws.send_json({"t": "command", "name": "done", "id": 2})
-            await asyncio.wait_for(manager.task, 10)
-            assert manager.task.result() == 0
-            session = Session.load(manager.session_id)
+            await asyncio.wait_for(latest.task, 10)
+            assert latest.task.result() == 0
+            session = Session.load(latest.session_id)
             assert session.data.status == "done"
             rows = read_events(session.events_path)
             assert rows and all(r.get("session_id") == session.session_id for r in rows)
@@ -1220,7 +1261,7 @@ async def test_session_manager_runs_one_session_at_a_time(tmp_path: Path) -> Non
             broker=None, console=quiet_console(), options=RunOptions(headless=True)
         )
         manager.add_listener(lambda ev, s: events.append(ev))
-        task = manager.start_new("first")
+        task = manager.start_new("first").task
         try:
             await asyncio.sleep(0.05)
             assert manager.busy

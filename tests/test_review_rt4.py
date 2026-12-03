@@ -36,6 +36,7 @@ from taskgenie.config import CONFIG
 from taskgenie.context import count_tool_tokens, should_compact
 from taskgenie.events import BUS
 from taskgenie.llm import LMStudioClient, coalesce_user_turns
+from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT, NO_TOOL_CALL_NUDGE
 from taskgenie.result import RunResult
 from taskgenie.runner import interrupted_resume_note as _interrupted_resume_note
@@ -97,16 +98,16 @@ async def _forever(*_a: Any) -> dict[str, Any]:
 def _install(llm: Any) -> Callable[[], None]:
     """Fresh registry + scratch/workspace roots + mock LLM. Returns restore."""
     prev_llm = agent_module.LLM
-    prev_scratch, prev_ws = Agent.SCRATCH_ROOT, Agent.WORKSPACE_ROOT
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = tempfile.mkdtemp()
-    Agent.WORKSPACE_ROOT = tempfile.mkdtemp()
+    prev_scratch, prev_ws = current_org().scratch_root, current_org().workspace_root
+    current_org().agents.clear()
+    current_org().scratch_root = tempfile.mkdtemp()
+    current_org().workspace_root = tempfile.mkdtemp()
     agent_module.LLM = llm
 
     def restore() -> None:
         agent_module.LLM = prev_llm
-        Agent.SCRATCH_ROOT, Agent.WORKSPACE_ROOT = prev_scratch, prev_ws
-        Agent.REGISTRY.clear()
+        current_org().scratch_root, current_org().workspace_root = prev_scratch, prev_ws
+        current_org().agents.clear()
 
     return restore
 
@@ -152,10 +153,10 @@ async def test_ctrl_c_during_await_results_propagates() -> None:
                 tc("c0", "hire", name="Eng", role_type="manager", role_prompt="x")
             )
         if n == 1:
-            eng = next(a for a in Agent.REGISTRY.values() if a.name == "Eng")
+            eng = next(a for a in current_org().agents.values() if a.name == "Eng")
             return reply(tc("c1", "assign", agent_id=eng.id, task="build"))
         if n == 2:
-            boss = next(a for a in Agent.REGISTRY.values() if a.name == "CEO")
+            boss = next(a for a in current_org().agents.values() if a.name == "CEO")
             return reply(
                 tc("c2", "await_results", task_handles=list(boss.task_assignments))
             )
@@ -179,7 +180,7 @@ async def test_ctrl_c_during_await_results_propagates() -> None:
         except asyncio.CancelledError:
             pass
         assert "CEO#3" not in llm.calls, f"CEO kept calling the LLM: {llm.calls}"
-        eng = next(a for a in Agent.REGISTRY.values() if a.name == "Eng")
+        eng = next(a for a in current_org().agents.values() if a.name == "Eng")
         assert ceo_agent.status == "interrupted", ceo_agent.status
         assert eng.status == "interrupted", eng.status
         assert _dangling(ceo_agent.messages) == []
@@ -190,7 +191,9 @@ async def test_ctrl_c_during_await_results_propagates() -> None:
         assert "[interrupted" in await_reply["content"]
         assert "assign" in await_reply["content"]
         # The snapshot taken after Ctrl+C must still serialize.
-        json.dumps({a.id: a.to_dict() for a in Agent.REGISTRY.values()}, default=str)
+        json.dumps(
+            {a.id: a.to_dict() for a in current_org().agents.values()}, default=str
+        )
     finally:
         restore()
     print("[ctrl_c_during_await_results_propagates] OK")
@@ -219,13 +222,13 @@ async def test_await_results_still_reports_cancelled_child() -> None:
 
 async def test_fire_stops_manager_in_await_results_and_cascades() -> None:
     def mgr(n: int, _m: list) -> dict[str, Any]:
-        me = next(a for a in Agent.REGISTRY.values() if a.name == "Mgr")
+        me = next(a for a in current_org().agents.values() if a.name == "Mgr")
         if n == 0:
             return reply(
                 tc("m0", "hire", name="Wkr", role_type="worker", role_prompt="w")
             )
         if n == 1:
-            wkr = next(a for a in Agent.REGISTRY.values() if a.name == "Wkr")
+            wkr = next(a for a in current_org().agents.values() if a.name == "Wkr")
             return reply(tc("m1", "assign", agent_id=wkr.id, task="t"))
         if n == 2:
             return reply(
@@ -257,7 +260,7 @@ async def test_fire_stops_manager_in_await_results_and_cascades() -> None:
         assert len(llm.calls) == calls_at_fire, (
             f"zombie calls: {llm.calls[calls_at_fire:]}"
         )
-        worker = next(a for a in Agent.REGISTRY.values() if a.name == "Wkr")
+        worker = next(a for a in current_org().agents.values() if a.name == "Wkr")
         assert manager.status == "fired", manager.status
         assert worker.status == "fired", worker.status
         assert _dangling(manager.messages) == []
@@ -566,7 +569,7 @@ async def test_summary_that_does_not_shrink_tokens_is_rejected() -> None:
     restore = _install(ScriptLLM({}))
     original = agent_module.compact_messages
 
-    async def bloated(name, messages, keep_recent=None):
+    async def bloated(name, messages, keep_recent=None, **_kwargs):
         # Fewer messages, but MORE text than the history it replaces.
         return [
             messages[0],
@@ -637,15 +640,20 @@ def test_coalesce_user_turns() -> None:
 
 
 async def test_system_lane_is_capped_and_separate() -> None:
-    live = {"agent": 0, "system": 0}
-    peak = {"agent": 0, "system": 0}
+    """System calls (the Archivist) are capped on their own, and nothing --
+    system calls included -- ever exceeds the server's slots."""
+    live = {"agent": 0, "system": 0, "total": 0}
+    peak = {"agent": 0, "system": 0, "total": 0}
 
     async def fake_create(**kwargs):
         lane = "system" if kwargs["messages"][0]["content"] == "sys-lane" else "agent"
         live[lane] += 1
-        peak[lane] = max(peak[lane], live[lane])
+        live["total"] += 1
+        for key in (lane, "total"):
+            peak[key] = max(peak[key], live[key])
         await asyncio.sleep(0.05)
         live[lane] -= 1
+        live["total"] -= 1
         msg = SimpleNamespace(content="ok", tool_calls=None)
         return SimpleNamespace(
             choices=[SimpleNamespace(message=msg, finish_reason="stop")],
@@ -658,12 +666,12 @@ async def test_system_lane_is_capped_and_separate() -> None:
     )
     client._model = "m"
     calls = [
-        client.chat([{"role": "system", "content": "sys-lane"}], bypass_semaphore=True)
+        client.chat([{"role": "system", "content": "sys-lane"}], lane="system")
         for _ in range(5)
     ] + [client.chat([{"role": "system", "content": "agent-lane"}]) for _ in range(5)]
     await asyncio.gather(*calls)
     assert peak["system"] == CONFIG.max_concurrent_system_llm, peak
-    assert peak["agent"] == CONFIG.max_concurrent_llm, peak
+    assert peak["total"] == CONFIG.max_concurrent_llm, peak
     print("[system_lane_is_capped_and_separate] OK")
 
 
@@ -692,14 +700,14 @@ async def test_unread_results_survive_snapshot_and_stale_handles_explain() -> No
         await boss._tool_await_results(["h-seen"])
         kid._set_status("interrupted")
 
-        snap = {a.id: a.to_dict() for a in Agent.REGISTRY.values()}
+        snap = {a.id: a.to_dict() for a in current_org().agents.values()}
         snap = json.loads(json.dumps(snap))  # round-trip like state.json
         assert set(snap[boss.id]["pending_results"]) == {"h-done"}, snap[boss.id][
             "pending_results"
         ]
 
         Agent.bulk_load(snap)
-        boss2 = Agent.REGISTRY[boss.id]
+        boss2 = current_org().agents[boss.id]
         res = await boss2._tool_await_results(["h-done", "h-cut", "h-bogus"])
         assert res["h-done"]["report"] == "kid report", res
         assert "no longer live" in res["h-cut"]["error"], res
@@ -806,7 +814,7 @@ async def test_reported_prompt_tokens_drive_compaction() -> None:
     original = agent_module.compact_messages
     called: list[int] = []
 
-    async def fake_compact(name, messages, keep_recent=None):
+    async def fake_compact(name, messages, keep_recent=None, **_kwargs):
         called.append(len(messages))
         raise CompactionSkipped("test")
 
@@ -845,7 +853,7 @@ async def test_follow_ups_delivered_once() -> None:
         assert r2.follow_ups == [], f"re-delivered: {r2.follow_ups}"
         assert len(a.follow_ups) == 1, "cumulative list should stay intact"
         Agent.bulk_load({a.id: a.to_dict()})
-        assert Agent.REGISTRY[a.id]._follow_ups_delivered == 1
+        assert current_org().agents[a.id]._follow_ups_delivered == 1
     finally:
         restore()
     print("[follow_ups_delivered_once] OK")

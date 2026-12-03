@@ -27,6 +27,9 @@ from typing import Any
 from taskgenie.events import Event, belongs_to
 
 ACTIVITY_LOG_CAP = 200
+# Gaps between events longer than this don't count as working time (the
+# session was waiting on you, or stopped and resumed later).
+IDLE_GAP_SECONDS = 300.0
 EVENT_LOG_CAP = 1000
 STORY_CAP = 50
 _TRIM_CHARS = 200
@@ -120,6 +123,8 @@ class AgentView:
         self.tool_calls = 0
         self.paused = False
         self.inbox_pending = 0
+        # Agents this one is blocked on in `await_results` (by id).
+        self.waiting_on: list[str] = []
         self.compaction_count = 0
         self.compaction_skipped = 0
         self.compaction_failed = 0
@@ -184,6 +189,7 @@ class AgentView:
             "tool_calls": self.tool_calls,
             "paused": self.paused,
             "inbox_pending": self.inbox_pending,
+            "waiting_on": list(self.waiting_on),
             "compaction": {
                 "count": self.compaction_count,
                 "skipped": self.compaction_skipped,
@@ -231,10 +237,16 @@ class ViewModel:
         self.tool_calls_total = 0
         self.start_time: float | None = None
         self.last_event_ts: float | None = None
+        # Time the team spent working: the sum of gaps between events,
+        # leaving out idle gaps (so a resumed session's clock doesn't count
+        # the days in between).
+        self.active_seconds = 0.0
         self.log: deque[dict[str, Any]] = deque(maxlen=EVENT_LOG_CAP)
         # path -> list of {agent_id, agent_name, tool, ts, mode}
         self.files: dict[str, list[dict[str, Any]]] = {}
         self.story: list[dict[str, Any]] = []
+        # task handle -> the agent it was assigned to (for `waiting_on`)
+        self.handles: dict[str, str] = {}
         # agent_id -> (tool, args) of the call awaiting its result
         self._pending_call: dict[str, tuple[str, dict[str, Any]]] = {}
         self._dirty_agents: set[str] = set()
@@ -297,7 +309,12 @@ class ViewModel:
             return
         if self.start_time is None or event.ts < self.start_time:
             self.start_time = event.ts
-        self.last_event_ts = event.ts
+        if self.last_event_ts is not None:
+            gap = event.ts - self.last_event_ts
+            if 0 < gap <= IDLE_GAP_SECONDS:
+                self.active_seconds += gap
+        if self.last_event_ts is None or event.ts > self.last_event_ts:
+            self.last_event_ts = event.ts
         handler = getattr(self, f"_on_{event.kind}", None)
         if handler is not None:
             handler(event, event.data or {})
@@ -330,13 +347,54 @@ class ViewModel:
             vm.apply_dict(row)
         return vm
 
+    # -- checkpoints (see taskgenie/replay.py) --------------------------------
+
+    def to_state(self) -> dict[str, Any]:
+        """Everything this projection knows, as JSON-ready data. Pending
+        changes are not included: a checkpoint is a starting point, not a
+        patch."""
+        state = {k: v for k, v in vars(self).items() if not k.startswith("_")}
+        state["log"] = list(self.log)
+        state["agents"] = {aid: dict(vars(view)) for aid, view in self.agents.items()}
+        state["pending_call"] = {
+            aid: [tool, args] for aid, (tool, args) in self._pending_call.items()
+        }
+        return state
+
+    @classmethod
+    def from_state(cls, state: dict[str, Any]) -> ViewModel:
+        """Inverse of `to_state`. Fields a newer version added keep their
+        defaults (the checkpoint's version check guards real changes)."""
+        vm = cls(state.get("session_id"))
+        pending = state.get("pending_call") or {}
+        for key, value in state.items():
+            if key in ("agents", "log", "pending_call"):
+                continue
+            setattr(vm, key, value)
+        vm.log = deque(state.get("log") or [], maxlen=EVENT_LOG_CAP)
+        for aid, fields in (state.get("agents") or {}).items():
+            view = AgentView(
+                aid,
+                fields.get("name", aid),
+                fields.get("role_type", "worker"),
+                fields.get("depth", 0),
+                fields.get("parent_id"),
+            )
+            view.__dict__.update(fields)
+            vm.agents[aid] = view
+        vm._pending_call = {aid: (tool, args) for aid, (tool, args) in pending.items()}
+        vm._dirty_agents = set(vm.agents)
+        return vm
+
     def restarted(self) -> None:
         """The history just replayed came from an earlier process, which is
         gone: a pause doesn't survive a restart (it isn't saved), so don't
-        show one -- the Resume button would have nothing to resume."""
+        show one -- the Resume button would have nothing to resume. Nor
+        does a wait: task handles die with the process."""
         for view in self.agents.values():
-            if view.paused:
+            if view.paused or view.waiting_on:
                 view.paused = False
+                view.waiting_on = []
                 self._dirty_agents.add(view.id)
 
     def _view(self, event: Event) -> AgentView | None:
@@ -395,6 +453,8 @@ class ViewModel:
         if view is None:
             return
         view.status = data.get("status", view.status)
+        if view.status != "working" and view.waiting_on:
+            view.waiting_on = []  # stopped (fired, interrupted...) mid-wait
         if "task" in data:
             view.task = data["task"]
             self._activity(view, "task", trunc(data["task"], 200), event.ts)
@@ -424,6 +484,13 @@ class ViewModel:
         view.tool_calls += 1
         self.tool_calls_total += 1
         self._pending_call[view.id] = (tool, args)
+        if tool == "await_results":
+            handles = args.get("task_handles") or []
+            view.waiting_on = [
+                self.handles[h]
+                for h in handles
+                if isinstance(h, str) and h in self.handles
+            ]
         self._activity(view, "tool", tool, event.ts, tool_args=trim_for_activity(args))
         self._log(event, "tool_call", f"{view.name} → {tool}({short_args(args)})")
         self._touch(view, event.ts)
@@ -436,6 +503,9 @@ class ViewModel:
         tool = data.get("tool", "")
         result = str(data.get("result", ""))
         failed = result.lstrip().startswith(_FAILURE_PREFIXES)
+        if tool == "await_results" and view.waiting_on:
+            view.waiting_on = []
+            self._dirty_agents.add(view.id)
         self._activity(
             view, "result", trunc(result, 300), event.ts, tool=tool, failed=failed
         )
@@ -486,6 +556,8 @@ class ViewModel:
         if view is None:
             return
         task = data.get("task", "")
+        if data.get("task_handle") and data.get("agent_id"):
+            self.handles[data["task_handle"]] = data["agent_id"]
         self._activity(
             view,
             "assign",
@@ -747,6 +819,7 @@ class ViewModel:
             "tool_calls": self.tool_calls_total,
             "start_time": self.start_time,
             "last_event_ts": self.last_event_ts,
+            "active_seconds": round(self.active_seconds, 1),
         }
 
     def session_json(self) -> dict[str, Any]:

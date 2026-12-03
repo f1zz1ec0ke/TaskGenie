@@ -20,6 +20,7 @@ from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
 from taskgenie.config import CONFIG
 from taskgenie.interaction import PromptBroker
+from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.runner import RunOptions, SessionRunner, reset_team
 from taskgenie.session import PROJECTS_ROOT_ENV, Session
@@ -64,10 +65,10 @@ def _setup_session(tmp_path: Path) -> Session:
     object.__setattr__(CONFIG, "data_dir", str(tmp_path / "data"))
     CONFIG.sessions_dir.mkdir(parents=True, exist_ok=True)
     os.environ[PROJECTS_ROOT_ENV] = str(tmp_path / "projects")
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     session = Session.create("multi-turn task")
-    Agent.SCRATCH_ROOT = str(session.scratch_root)
-    Agent.WORKSPACE_ROOT = str(session.project_dir)
+    current_org().scratch_root = str(session.scratch_root)
+    current_org().workspace_root = str(session.project_dir)
     return session
 
 
@@ -197,7 +198,7 @@ async def test_reset_fires_team_but_keeps_ceo(tmp_path: Path) -> None:
         assert ceo.children == []
         # Fired agents are dropped from the registry (so successive resets
         # don't grow state.json); the web view still shows them as fired.
-        assert set(Agent.REGISTRY) == {ceo.id}
+        assert set(current_org().agents) == {ceo.id}
         last_msg = ceo.messages[-1]
         assert last_msg["role"] == "user" and "/reset" in last_msg["content"]
         assert (session.project_dir / "keepme.txt").read_text(

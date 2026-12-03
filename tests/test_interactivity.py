@@ -23,6 +23,7 @@ from taskgenie.agent import Agent
 from taskgenie.artifacts import write_final
 from taskgenie.config import CONFIG
 from taskgenie.interaction import PromptBroker
+from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.runner import RunOptions, SessionRunner
 from taskgenie.session import PROJECTS_ROOT_ENV, Session
@@ -69,7 +70,7 @@ class AskUserLLM(ScriptedLLM):
 
 
 def _reset(mock_llm) -> None:
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     agent_module.LLM = mock_llm  # type: ignore[assignment]
 
 
@@ -83,7 +84,7 @@ async def test_ask_user_round_trip(tmp_path: Path) -> None:
     os.environ[PROJECTS_ROOT_ENV] = str(tmp_path / "projects")
 
     session = Session.create("test interactivity task")
-    Agent.SCRATCH_ROOT = str(session.scratch_root)
+    current_org().scratch_root = str(session.scratch_root)
     ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
 
     # Answer the CEO's question, then end the session at the follow-up
@@ -139,9 +140,9 @@ def test_artifact_extensions(tmp_path: Path) -> None:
     object.__setattr__(CONFIG, "data_dir", str(tmp_path))
     CONFIG.sessions_dir.mkdir(parents=True, exist_ok=True)
     os.environ[PROJECTS_ROOT_ENV] = str(tmp_path / "projects")
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     session = Session.create("artifact extension task")
-    Agent.SCRATCH_ROOT = str(session.scratch_root)
+    current_org().scratch_root = str(session.scratch_root)
     ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
     report = "# Hello\n\nThis is the report.\n"
 

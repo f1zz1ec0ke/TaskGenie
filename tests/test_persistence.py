@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
 from taskgenie.config import CONFIG
+from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.session import Session
 from taskgenie.tools.registry import REGISTRY
@@ -29,8 +30,8 @@ from tests.test_loop import EscalationLLM
 
 
 def _reset(mock_llm, data_dir):
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = str(Path(data_dir) / "scratch")
+    current_org().agents.clear()
+    current_org().scratch_root = str(Path(data_dir) / "scratch")
     agent_module.LLM = mock_llm  # type: ignore[assignment]
 
 
@@ -70,7 +71,9 @@ async def test_save_load_resume() -> None:
             }
         )
         session.set_ceo(ceo.id)
-        session.snapshot_agents({aid: a.to_dict() for aid, a in Agent.REGISTRY.items()})
+        session.snapshot_agents(
+            {aid: a.to_dict() for aid, a in current_org().agents.items()}
+        )
         session.save()
         original_session_id = session.session_id
         original_ceo_id = ceo.id
@@ -79,22 +82,24 @@ async def test_save_load_resume() -> None:
         state_on_disk = json.loads(session.state_path.read_text())
         assert state_on_disk["status"] == "blocked"
         assert state_on_disk["ceo_id"] == original_ceo_id
-        assert len(state_on_disk["agents"]) == 3  # CEO, AnalysisMgr, Quant
+        # CEO, AnalysisMgr, Quant: each in its own file, indexed in state.json
+        assert len(state_on_disk["agent_index"]) == 3
+        assert len(list(session.agents_dir.glob("*.json"))) == 3
 
         # --- Phase 2: simulate process restart — wipe registry, reload.
-        Agent.REGISTRY.clear()
+        current_org().agents.clear()
         reloaded = S.load(original_session_id)
         assert reloaded.data.status == "blocked"
         assert reloaded.data.task == "Analyze something needing code execution."
 
         Agent.bulk_load(reloaded.data.agents)
-        assert len(Agent.REGISTRY) == 3
-        ceo2 = Agent.REGISTRY[reloaded.data.ceo_id]
+        assert len(current_org().agents) == 3
+        ceo2 = current_org().agents[reloaded.data.ceo_id]
         assert ceo2.name == "CEO"
         assert ceo2.status == "blocked"
         # Subordinates should also be back with their state.
-        mgr = next(a for a in Agent.REGISTRY.values() if a.name == "AnalysisMgr")
-        worker = next(a for a in Agent.REGISTRY.values() if a.name == "Quant")
+        mgr = next(a for a in current_org().agents.values() if a.name == "AnalysisMgr")
+        worker = next(a for a in current_org().agents.values() if a.name == "Quant")
         assert mgr.status == "blocked"
         assert worker.status == "blocked"
         # Parent links restored
@@ -121,7 +126,7 @@ async def test_save_load_resume() -> None:
 
         reloaded.mark_done(result2.report)
         reloaded.snapshot_agents(
-            {aid: a.to_dict() for aid, a in Agent.REGISTRY.items()}
+            {aid: a.to_dict() for aid, a in current_org().agents.items()}
         )
         reloaded.save()
         final_disk = json.loads(reloaded.state_path.read_text())

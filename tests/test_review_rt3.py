@@ -31,6 +31,7 @@ from taskgenie.archivist import (
 from taskgenie.config import CONFIG
 from taskgenie.event_logger import _truncate_for_log
 from taskgenie.events import BUS, Event
+from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.session import Session
 from taskgenie.stats import compute as stats_compute
@@ -73,11 +74,11 @@ def _has_hardlink_support() -> bool:
 
 
 def _new_ceo(scratch_root: str | None = None) -> Agent:
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     if scratch_root is None:
         scratch_root = tempfile.mkdtemp(prefix="tg-test-rt3-")
-    Agent.SCRATCH_ROOT = scratch_root
-    Agent.WORKSPACE_ROOT = scratch_root
+    current_org().scratch_root = scratch_root
+    current_org().workspace_root = scratch_root
     return Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
 
 
@@ -245,9 +246,9 @@ def test_session_save_cleans_tempfile_on_json_dump_failure(tmp_path: Path) -> No
 def test_compaction_floor_persists_through_rehydrate() -> None:
     """A compaction floor set just before save should survive a save/load
     round-trip so the repeat-compact guard isn't reset on resume."""
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = tempfile.mkdtemp(prefix="tg-test-rt3-")
-    Agent.WORKSPACE_ROOT = Agent.SCRATCH_ROOT
+    current_org().agents.clear()
+    current_org().scratch_root = tempfile.mkdtemp(prefix="tg-test-rt3-")
+    current_org().workspace_root = current_org().scratch_root
     agent = Agent(name="CEO", role_type="ceo", system_prompt="...")
     agent.messages.extend([{"role": "user", "content": "x"}] * 20)
     agent._compaction_floor = 17  # arbitrary marker
@@ -255,9 +256,9 @@ def test_compaction_floor_persists_through_rehydrate() -> None:
     assert d["compaction_floor"] == 17, d.get("compaction_floor")
 
     # Rehydrate via the classmethod.
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     Agent.bulk_load({d["id"]: d})
-    revived = Agent.REGISTRY[d["id"]]
+    revived = current_org().agents[d["id"]]
     assert revived._compaction_floor == 17, revived._compaction_floor
     print("[compaction_floor_persists_through_rehydrate] OK")
 
@@ -266,9 +267,9 @@ def test_compaction_floor_old_snapshot_defaults_to_len_messages() -> None:
     """Pre-round-three snapshots have no compaction_floor field. Use
     len(messages) as default so a long-history resume doesn't immediately
     re-compact on the next turn."""
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = tempfile.mkdtemp(prefix="tg-test-rt3-")
-    Agent.WORKSPACE_ROOT = Agent.SCRATCH_ROOT
+    current_org().agents.clear()
+    current_org().scratch_root = tempfile.mkdtemp(prefix="tg-test-rt3-")
+    current_org().workspace_root = current_org().scratch_root
     # Hand-construct a dict with no compaction_floor (old format).
     d = {
         "id": "ceo-1",
@@ -281,13 +282,13 @@ def test_compaction_floor_old_snapshot_defaults_to_len_messages() -> None:
         "status": "idle",
         "messages": [{"role": "system", "content": "..."}]
         + [{"role": "user", "content": "x"} for _ in range(50)],
-        "scratch_dir": Agent.SCRATCH_ROOT,
+        "scratch_dir": current_org().scratch_root,
         "blocker_reason": "",
         "blocker_needs": "",
         "follow_ups": [],
     }
     Agent.bulk_load({"ceo-1": d})
-    revived = Agent.REGISTRY["ceo-1"]
+    revived = current_org().agents["ceo-1"]
     # No floor in dict; default to len(messages).
     assert revived._compaction_floor == 51, revived._compaction_floor
     print("[compaction_floor_old_snapshot_defaults_to_len_messages] OK")
@@ -443,15 +444,15 @@ async def test_archivist_raises_skipped_when_original_task_has_tool_calls() -> N
 async def test_maybe_compact_distinguishes_skip_vs_transient() -> None:
     """Skip advances the floor (don't keep retrying); transient does
     not (retry next threshold)."""
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = tempfile.mkdtemp(prefix="tg-test-rt3-")
-    Agent.WORKSPACE_ROOT = Agent.SCRATCH_ROOT
+    current_org().agents.clear()
+    current_org().scratch_root = tempfile.mkdtemp(prefix="tg-test-rt3-")
+    current_org().workspace_root = current_org().scratch_root
     agent = Agent(name="CEO", role_type="ceo", system_prompt="...")
     # Pad messages.
     agent.messages.extend([{"role": "user", "content": "x"}] * 20)
 
     # Force-compact with a stub that always SKIPS.
-    async def _skip(name, messages, keep_recent=None):
+    async def _skip(name, messages, keep_recent=None, **_kwargs):
         raise CompactionSkipped("test skip")
 
     original = agent_module.compact_messages
@@ -469,7 +470,7 @@ async def test_maybe_compact_distinguishes_skip_vs_transient() -> None:
     agent._compaction_floor = 0
     pre_floor = agent._compaction_floor
 
-    async def _transient(name, messages, keep_recent=None):
+    async def _transient(name, messages, keep_recent=None, **_kwargs):
         raise CompactionTransientFailure("simulated blip")
 
     agent_module.compact_messages = _transient
@@ -487,13 +488,13 @@ async def test_maybe_compact_distinguishes_skip_vs_transient() -> None:
 async def test_maybe_compact_always_emits_end_event_even_on_raise() -> None:
     """If compact_messages raises an unexpected exception (not Skipped /
     not Transient), the try/finally must still emit compaction_end."""
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = tempfile.mkdtemp(prefix="tg-test-rt3-")
-    Agent.WORKSPACE_ROOT = Agent.SCRATCH_ROOT
+    current_org().agents.clear()
+    current_org().scratch_root = tempfile.mkdtemp(prefix="tg-test-rt3-")
+    current_org().workspace_root = current_org().scratch_root
     agent = Agent(name="CEO", role_type="ceo", system_prompt="...")
     agent.messages.extend([{"role": "user", "content": "x"}] * 20)
 
-    async def _explode(name, messages, keep_recent=None):
+    async def _explode(name, messages, keep_recent=None, **_kwargs):
         raise RuntimeError("unexpected boom")
 
     probe = BUS.subscribe()
@@ -704,9 +705,9 @@ def test_bulk_load_emits_spawns_depth_ordered(tmp_path: Path) -> None:
     """A snapshot dict with a child saved BEFORE its parent (by insertion
     order) must re-emit spawns parent-first so the TUI's root_id ends up
     on the depth-0 CEO, not the depth-1 child."""
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = str(tmp_path)
-    Agent.WORKSPACE_ROOT = str(tmp_path)
+    current_org().agents.clear()
+    current_org().scratch_root = str(tmp_path)
+    current_org().workspace_root = str(tmp_path)
 
     agents = {
         "child-id": {
@@ -870,8 +871,8 @@ def test_cancel_while_waiting_at_a_prompt_snapshots_and_exits_130(
     object.__setattr__(CONFIG, "data_dir", str(tmp_path))
     agent_module.LLM = _AskingLLM()  # type: ignore[assignment]
     try:
-        Agent.REGISTRY.clear()
-        Agent.SCRATCH_ROOT = Agent.WORKSPACE_ROOT = str(tmp_path)
+        current_org().agents.clear()
+        current_org().scratch_root = current_org().workspace_root = str(tmp_path)
         session = Session.create("prompt cancel test")
         ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
         broker = PromptBroker()

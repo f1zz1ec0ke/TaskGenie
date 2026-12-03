@@ -86,6 +86,35 @@ with their fix reverted):
   (a cross-site 303 doesn't carry a SameSite=Strict cookie). The token
   URL answers with a same-site refresh page instead.
 
+**v2 round 2 -- scale (same branch):** TaskGenie's own model queue
+(`scheduler.py`; lanes, reserved priority slots, system cap, narrator in
+the background; visible in the UI and Stats), per-session `Org`s instead
+of process-wide agent state so `--serve` runs several sessions at once,
+per-agent save files rewritten only when changed (written off the event
+loop), streamed event-log reads with a row index and view checkpoints,
+the org chart at scale (shape-aware layout, connector lanes, auto-
+collapse, wait arrows, team log filter), and a scale/chaos rehearsal
+(`demo_llm.py --company/--chaos/--slots`, `tests/test_rehearsal.py`) plus
+a browser smoke job (`scripts/web_smoke.py`). Found and fixed along the
+way:
+
+- **W16. The org chart could stay on "No session" after a reload**:
+  components subscribed to the store after their first render and missed
+  a snapshot landing in between. They catch up on subscribe.
+- **W17. The first save of a big session blocked the event loop ~1.5 s**
+  (272 agents, one fsync each, in the loop). Saves now serialize in the
+  loop and write in parallel in a thread (10 ms in the loop).
+- **W18. Leaf-symlink protection was missing on Windows** (no
+  `O_NOFOLLOW`). `_safe_open` now refuses a symlink leaf there and checks
+  containment against the handle's final path, like `/proc/self/fd` on
+  Linux.
+- **W19. Durations measured 0 ms on Windows** (`time.monotonic` ticks
+  every ~15.6 ms there); compaction, LLM and queue timing use
+  `perf_counter`.
+- **W20. An event log whose last line lacked a newline lost that row**
+  in the new streaming reader; a complete JSON row is accepted, a
+  half-written one waits.
+
 **Round four (branch `fix/cancellation-compaction-resume`):** whole-
 system review focused on runtime semantics (cancellation, long runs,
 resume). Every item below was reproduced with a scripted LLM before

@@ -26,13 +26,16 @@ Two storage zones per session:
 | File | What it owns |
 |---|---|
 | `taskgenie/agent.py` | `Agent` class. Run loop, tool dispatch, compaction integration, pipeline guard. Most "agent behavior" lives here. |
-| `taskgenie/llm.py` | `LMStudioClient`. Retry-with-backoff, concurrency semaphore. Archivist calls bypass the semaphore. |
+| `taskgenie/llm.py` | `LMStudioClient`. Retry-with-backoff, streaming; every call goes through `LLM.scheduler`. |
+| `taskgenie/scheduler.py` | `SlotScheduler`: TaskGenie's own model queue. Never more requests in flight than the server's slots; lanes (CEO, managers + system, workers, background), reserved priority slots, a system cap. |
+| `taskgenie/org.py` | `Org`: one session's agents (by id) and its scratch / workspace roots; `current_org()`. |
 | `taskgenie/events.py` | In-process `EventBus`. Subscribers get `asyncio.Queue`s; producers `put_nowait`. |
 | `taskgenie/result.py` | `RunResult` dataclass + `to_tool_payload()` (the JSON shape parents see via `await_results`). |
 | `taskgenie/prompts.py` | System prompts for CEO / manager / worker, plus the archivist's prompt. Load-bearing for behaviour. |
 | `taskgenie/context.py` | Token counting + tool-output dumping (large tool replies spill to scratch with an in-message pointer). |
 | `taskgenie/archivist.py` | History compaction. Pure async function (no bus emits) raising `CompactionSkipped` / `CompactionTransientFailure` so the agent caller distinguishes outcomes. |
-| `taskgenie/session.py` | Save / load / list. Atomic write via tempfile + `os.replace` + dir fsync. |
+| `taskgenie/session.py` | Save / load / list. One file per agent under `agents/`, rewritten only when its fingerprint moved; `state.json` holds the session and an agent index. Atomic writes; `save_async` writes in a thread. |
+| `taskgenie/replay.py` | Rebuilding a session's `ViewModel` from `events.jsonl` without reading it all: `EventIndex` (row offsets), `view.json` checkpoints, `build_view`, `update_checkpoint`. |
 | `taskgenie/event_logger.py` | Background JSONL writer; bounded per-field truncation; `Queue.join()`-based drain. |
 | `taskgenie/stats.py` | Deterministic post-run aggregation over `events.jsonl`. Skips replay events (`data["replay"] is True`). |
 | `taskgenie/mcp_client.py` | MCP server subprocess management; per-call `wait_for` timeout. |
@@ -47,7 +50,8 @@ Two storage zones per session:
 | `taskgenie/web/hub.py` | `WebHub`: applies bus events to the ViewModel, pushes batched patches / live tokens to browsers, executes browser commands. |
 | `taskgenie/web/security.py` | Token, network allowlist, origin check, session-id validation, security headers. |
 | `taskgenie/web/static/` | No-build frontend: `index.html`, `style.css`, `js/{app,store,graph,util}.js`, `vendor/` (Preact+htm, Cytoscape, qrcode-generator, with licenses). |
-| `scripts/demo_llm.py` | Scripted OpenAI-compatible server (streams, reasoning, a small company) for demos and end-to-end tests without a model. |
+| `scripts/demo_llm.py` | Scripted OpenAI-compatible server (streams, reasoning, a small company) for demos and end-to-end tests without a model. `--company N` / `--chaos P` / `--slots K` make it a scale and fault rehearsal; `GET /demo/stats`. |
+| `scripts/web_smoke.py` | Headless-browser smoke test of the web UI (Playwright) against the demo model; a CI job. |
 | `taskgenie/tools/work.py` | Worker tool schemas + dispatchers (read/write/edit/exec on scratch + workspace). |
 | `taskgenie/tools/management.py` | Manager + CEO tool schemas (hire/assign/await/review/rehire/fire/ask_user/complete/...). Dispatched directly by `Agent._execute_tool`. |
 | `taskgenie/tools/registry.py` | Tool registration, signature hashing for resume-time diff. |
@@ -71,8 +75,8 @@ Two storage zones per session:
   emitting an attacker-controlled path shouldn't be able to escape the
   workspace or scribble on `/etc/passwd` via a hardlink.
 
-- **Atomic JSON writes.** `Session.save` uses `NamedTemporaryFile` +
-  `os.replace` + `os.fsync` on the directory. The same pattern in
+- **Atomic JSON writes.** `Session.save` (`_atomic_write_text`) uses
+  `NamedTemporaryFile` + `os.replace` + `os.fsync` on the directory. The same pattern in
   `artifacts.py` writes `final.{md,html,json}`. Capture `tmp.name`
   IMMEDIATELY after opening — if you defer until after `json.dump`,
   cleanup on serialization failure won't fire.
@@ -97,6 +101,24 @@ Two storage zones per session:
   Code that emits on a session's behalf from *another* task (e.g. a web
   command handler) must set `SESSION_ID` around the call (see
   `WebHub._agent_command`), or its events are untagged.
+
+- **Agents belong to an org.** A session's agents live in its
+  `org.Org` (`agent.org.agents`), never in a process-wide registry:
+  several sessions run in one process. Look agents up through the
+  agent's org (or `ActiveSession.org` from the web side); a new agent
+  joins its parent's org. Only tests and CLI helpers outside a session
+  use `current_org()`'s process default.
+
+- **Every model call goes through the queue.** Call `LLM.chat` with the
+  caller's `lane` ("ceo" / "manager" / "worker" via
+  `scheduler.lane_for_role`, "system" for harness work an agent waits
+  on, "background" for anything cosmetic) and `agent_id` / `label` so
+  the UI can show who's waiting. Never call the endpoint around it:
+  the queue only works if it sees everything.
+
+- **Saving inside a running session is async.** Use
+  `runner.save_snapshot` (`Session.save_async`), not the blocking
+  `snapshot`: with hundreds of agents the writes take seconds.
 
 - **Never put tokens on the bus.** Streaming pieces go through
   `live.LIVE`; the bus is bounded and every bus event is written to
@@ -169,15 +191,24 @@ Two storage zones per session:
 ## Testing conventions
 
 - Every test file is a standalone `python -m tests.test_X` script
-  with its own `main()`. No pytest dependency yet. Tests print
-  `[name] OK` per case and a summary at the end.
+  with its own `main()` (CI runs the same functions under pytest).
+  Tests print `[name] OK` per case and a summary at the end.
+  `tests/` is a package so `tests.helpers` resolves even when another
+  `tests` package is installed in site-packages.
 - New behaviour gets a test in either:
   - The matching `tests/test_review_*.py` if it's part of a review
     cluster, or
   - A new `tests/test_<topic>.py` for distinct features.
-- Mock LLM `.chat()` methods MUST accept `**_kwargs`. The Archivist
-  passes `bypass_semaphore=True`; the real LLM signature accepts it
-  but old mocks needed updating in round 2.
+- Mock LLM `.chat()` methods MUST accept `**_kwargs` (the real call
+  passes `lane`, `agent_id`, `label`, `on_delta`, ...), and so must
+  stand-ins for `compact_messages` (it gets `agent_id`).
+- Agents made in a test join `current_org()` (the process default):
+  use `current_org().agents` / `.scratch_root` / `.workspace_root`.
+  A session started through `SessionManager` has its own org:
+  `manager.latest.org`.
+- Scale and failure modes: `tests/test_rehearsal.py` runs the demo
+  model's generated company with injected faults against the real LLM
+  client and queue; `python scripts/web_smoke.py` drives a browser.
 - Use `tempfile.mkdtemp()` not `with TemporaryDirectory() as d:` for
   scratch roots that need to outlive the immediate scope -- the
   context-manager form deletes the dir before the test runs (round 2

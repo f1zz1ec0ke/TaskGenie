@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TextIO
@@ -26,7 +26,7 @@ from rich.text import Text
 from rich.tree import Tree
 
 from taskgenie.config import CONFIG
-from taskgenie.events import BUS, Event, belongs_to
+from taskgenie.events import BUS, Event
 from taskgenie.interaction import Prompt
 
 _EVENT_KINDS = frozenset(
@@ -85,16 +85,18 @@ def format_event(event: Event) -> str | None:
 
 
 class EventPrinter:
-    """Prints `format_event` lines for the current session's events."""
+    """Prints `format_event` lines for the sessions `session_ids` returns
+    (running, or just finished). With more than one, each line says whose
+    it is."""
 
     def __init__(
         self,
-        session_id: Callable[[], str | None],
+        session_ids: Callable[[], Collection[str]],
         *,
         console: Console | None = None,
         stream: TextIO | None = None,
     ) -> None:
-        self._session_id = session_id
+        self._session_ids = session_ids
         self._console = console
         self._stream = stream or sys.stderr
         self._queue: asyncio.Queue[Event] | None = None
@@ -120,11 +122,14 @@ class EventPrinter:
         assert self._queue is not None
         while True:
             event = await self._queue.get()
-            if not belongs_to(event, self._session_id()):
+            known = self._session_ids()
+            if event.session_id is not None and event.session_id not in known:
                 continue
             line = format_event(event)
             if line is None:
                 continue
+            if len(known) > 1 and event.session_id:
+                line = f"[{event.session_id[-4:]}] {line}"
             if self._console is not None:
                 style = {
                     "error": "red",

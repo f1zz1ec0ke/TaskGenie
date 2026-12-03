@@ -47,9 +47,11 @@ async def _main(
         options=RunOptions(
             headless=headless, json_output=json_output, extra_output=extra_output
         ),
+        max_sessions=CONFIG.max_sessions if serve else 1,
     )
     printer = terminal.EventPrinter(
-        lambda: manager.session_id, console=None if headless else console
+        lambda: list(manager.sessions),
+        console=None if headless else console,
     )
     hub = server = None
     try:
@@ -74,7 +76,7 @@ async def _main(
             console.print(
                 Text(
                     "Start, resume and watch sessions from the browser. "
-                    "Ctrl+C stops the server (a running session is saved).",
+                    "Ctrl+C stops the server (running sessions are saved).",
                     style="dim",
                 )
             )
@@ -92,17 +94,17 @@ async def _main(
 
         try:
             if resume is not None:
-                session_task = manager.resume(resume or None)
+                active = manager.resume(resume or None)
                 if not resume:
                     console.print(
                         Text(
-                            f"Resuming latest session: {manager.session_id}",
+                            f"Resuming latest session: {active.session_id}",
                             style="dim",
                         )
                     )
             else:
                 assert task is not None
-                session_task = manager.start_new(task, project=project)
+                active = manager.start_new(task, project=project)
         except (FileNotFoundError, ValueError) as e:
             console.print(f"[red]{e}[/]")
             if json_output:
@@ -110,8 +112,7 @@ async def _main(
 
                 emit_json_result("error", error=str(e))
             return 1
-        session = manager.session
-        assert session is not None
+        session = active.session
         if headless:
             print(
                 f"session: {session.session_id} | project: {session.project_dir}",
@@ -131,7 +132,8 @@ async def _main(
                 from taskgenie.web.server import open_browser as _open
 
                 await _open(urls[0])
-        return await session_task
+        assert active.task is not None
+        return await active.task
     finally:
         await manager.shutdown()
         await printer.stop()
@@ -165,6 +167,7 @@ async def _start_web(
             "max_depth": CONFIG.max_depth,
             "max_turns": CONFIG.max_turns_per_agent,
             "max_concurrent_llm": CONFIG.max_concurrent_llm,
+            "priority_slots": CONFIG.reserved_priority_slots,
             "stream": CONFIG.stream,
             "narrator": CONFIG.narrator,
             "mcp_tools": mcp.registered_tools,
@@ -205,8 +208,9 @@ def _wire_terminal(
         if pending is None:
             if line is None or not line.strip():
                 return
-            if line.strip() == "/status" and manager.ceo is not None:
-                terminal.print_status_tree(console, manager.ceo)
+            latest = manager.latest
+            if line.strip() == "/status" and latest is not None and latest.ceo:
+                terminal.print_status_tree(console, latest.ceo)
                 return
             console.print(
                 Text(

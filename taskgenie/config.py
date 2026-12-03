@@ -77,11 +77,20 @@ class Config:
     temperature: float = _env_float("TASKGENIE_TEMPERATURE", 0.1)
     max_depth: int = _env_int("TASKGENIE_MAX_DEPTH", 8)
     max_turns_per_agent: int = _env_int("TASKGENIE_MAX_TURNS", 1000)
+    # Requests in flight at the model server at once: set it to the
+    # server's parallel slots. Everything beyond waits in TaskGenie's own
+    # queue, which puts the CEO, managers and system calls first (see
+    # taskgenie/scheduler.py) -- the server's own queue would serve them
+    # behind every worker that asked earlier.
     max_concurrent_llm: int = _env_int("TASKGENIE_MAX_CONCURRENT_LLM", 2)
-    # Separate cap for harness-internal LLM calls (Archivist compaction,
-    # Story Mode narrator). They get their own lane so they never queue
-    # behind agent calls, but stay bounded so N agents compacting at once
-    # can't flood a single-GPU server.
+    # Slots only the CEO / managers / system calls may use, so a lead never
+    # waits for a worker's reply to finish. -1 = a quarter of the slots
+    # (8 slots -> 2). Must be fewer than max_concurrent_llm.
+    priority_slots: int = _env_int("TASKGENIE_PRIORITY_SLOTS", -1)
+    # Sessions `taskgenie --serve` runs at once (they share the model queue).
+    max_sessions: int = _env_int("TASKGENIE_MAX_SESSIONS", 3)
+    # Most system calls (Archivist compactions) running at once, so a burst
+    # of compactions can't take over the priority slots.
     max_concurrent_system_llm: int = _env_int("TASKGENIE_MAX_CONCURRENT_SYSTEM_LLM", 1)
     exec_timeout_seconds: int = _env_int("TASKGENIE_EXEC_TIMEOUT", 60)
     mcp_call_timeout_seconds: int = _env_int("TASKGENIE_MCP_CALL_TIMEOUT", 60)
@@ -105,7 +114,7 @@ class Config:
     # generated. Turn off for servers whose streaming is broken.
     stream: bool = _env_bool("TASKGENIE_STREAM", True)
     # Story Mode: periodic sarcastic narration of the run (an extra LLM call
-    # roughly every 45s on the system lane).
+    # roughly every 45s, only when no agent is waiting for the model).
     narrator: bool = _env_bool("TASKGENIE_NARRATOR", True)
     # Web UI. 127.0.0.1 = this machine only; 0.0.0.0 = reachable from your
     # LAN / VPN (still token-protected and limited to web_allowed_networks).
@@ -139,6 +148,14 @@ class Config:
             errors.append(
                 f"max_concurrent_llm must be >= 1, got {self.max_concurrent_llm}"
             )
+        if not (-1 <= self.priority_slots < self.max_concurrent_llm):
+            errors.append(
+                f"priority_slots must be -1 (auto) or between 0 and "
+                f"max_concurrent_llm - 1 ({self.max_concurrent_llm - 1}), "
+                f"got {self.priority_slots}"
+            )
+        if self.max_sessions < 1:
+            errors.append(f"max_sessions must be >= 1, got {self.max_sessions}")
         if self.max_concurrent_system_llm < 1:
             errors.append(
                 f"max_concurrent_system_llm must be >= 1, got {self.max_concurrent_system_llm}"
@@ -171,6 +188,12 @@ class Config:
             raise ValueError(
                 "Invalid Config:\n" + "\n".join(f"  - {e}" for e in errors)
             )
+
+    @property
+    def reserved_priority_slots(self) -> int:
+        if self.priority_slots >= 0:
+            return self.priority_slots
+        return min(self.max_concurrent_llm // 4, self.max_concurrent_llm - 1)
 
     @property
     def sessions_dir(self) -> Path:

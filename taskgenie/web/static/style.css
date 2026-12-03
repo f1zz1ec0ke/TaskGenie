@@ -194,6 +194,8 @@ input:focus, textarea:focus, button:focus-visible, a:focus-visible { outline: 2p
 .meta { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 2px; font-size: 12px; color: var(--muted); }
 .stat { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .mini { display: inline-flex; align-items: center; gap: 3px; }
+.slots { gap: 0; }
+.slots.busy .queued-count { color: var(--accent); font-weight: 600; }
 .actions { display: flex; align-items: center; gap: 4px; position: relative; }
 .conn { width: 9px; height: 9px; border-radius: 50%; background: var(--st-idle); margin-right: 6px; }
 .conn.open { background: var(--ok); }
@@ -275,6 +277,7 @@ input:focus, textarea:focus, button:focus-visible, a:focus-visible { outline: 2p
 .tc-name { background: var(--panel-2); padding: 4px 10px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; font-weight: 600; }
 .toolcall .pre { padding: 8px 10px; max-height: 280px; overflow: auto; background: var(--code-bg); margin: 0; }
 .caret { display: inline-block; width: 7px; height: 1em; background: var(--accent); margin-left: 2px; vertical-align: text-bottom; animation: blink 1s steps(1) infinite; }
+.queued-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; border: 2px dotted var(--accent); margin-right: 6px; vertical-align: -1px; }
 .pulse-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--st-working); margin-right: 6px; animation: pulse 1.2s infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 @keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--st-working) 60%, transparent); } 100% { box-shadow: 0 0 0 8px transparent; } }
@@ -482,3 +485,16 @@ pre.code { background: var(--code-bg); padding: 12px; border-radius: 8px; overfl
   position: absolute; left: 12px; bottom: 12px; font-size: 12px; color: var(--muted);
   background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; pointer-events: none;
 }
+
+/* running-session switcher (header) */
+.switcher { position: relative; }
+.switcher .btn.attention { border-color: var(--st-asking); }
+.switcher .badge-dot { position: static; display: inline-block; margin-right: 6px; background: var(--st-asking); }
+.switcher-menu { right: 0; min-width: 280px; max-width: min(420px, 92vw); }
+.switcher-menu button { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.switcher-menu button.on { background: var(--panel-2); }
+.switcher-task { white-space: normal; text-align: left; font-weight: 600; }
+
+/* who waits on whom (inspector header) */
+.wait-links { margin-top: 4px; color: var(--muted); }
+.wait-links .wait-link { color: var(--fg); }

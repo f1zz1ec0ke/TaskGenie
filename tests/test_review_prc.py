@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -133,8 +134,10 @@ def test_kill_proc_tree_handles_dead_pid() -> None:
         def kill(self) -> None:
             raise ProcessLookupError
 
-    # Should not raise.
-    work_module._kill_proc_tree(_DeadProc(), on_posix=True)
+    # Should not raise. (The POSIX branch needs os.killpg, which Windows
+    # doesn't have -- and never takes: on_posix comes from os.name.)
+    if hasattr(os, "killpg"):
+        work_module._kill_proc_tree(_DeadProc(), on_posix=True)
     work_module._kill_proc_tree(_DeadProc(), on_posix=False)
     print("[kill_proc_tree_handles_dead_pid] OK")
 

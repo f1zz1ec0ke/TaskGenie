@@ -6,10 +6,10 @@ error), ask the user through the `PromptBroker` when input is needed, and
 snapshot state at every quiescent point.
 
 `SessionManager` owns the session lifecycle for both the one-shot CLI
-(`taskgenie "task"`) and the persistent server (`taskgenie --serve`). Agent
-state is process-global (Agent.REGISTRY and friends), so it runs one
-session at a time; each session runs in its own task with SESSION_ID set,
-so every event it produces is tagged with its id.
+(`taskgenie "task"`) and the persistent server (`taskgenie --serve`). Each
+session runs in its own task with its own `Org` (agents, scratch and
+workspace roots) and SESSION_ID set, so every event it produces is tagged
+with its id; the server can run several at once.
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ from taskgenie.events import BUS, SESSION_ID, Event
 from taskgenie.interaction import FOLLOWUP_COMMANDS, PromptBroker
 from taskgenie.live import LIVE
 from taskgenie.narrator import StoryNarrator
+from taskgenie.org import CURRENT_ORG, Org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
 from taskgenie.session import Session
@@ -90,7 +91,7 @@ def interrupted_resume_note(ceo: Agent) -> str | None:
     direct = [c for c in ceo.children if c.status == "interrupted"]
     deeper = sum(
         1
-        for a in Agent.REGISTRY.values()
+        for a in ceo.org.agents.values()
         if a.status == "interrupted" and a is not ceo and a.parent is not ceo
     )
     if not direct and not deeper:
@@ -115,10 +116,25 @@ def interrupted_resume_note(ceo: Agent) -> str | None:
 # -- session helpers ------------------------------------------------------------
 
 
-def snapshot(session: Session, ceo: Agent) -> None:
+def _stage(session: Session, ceo: Agent) -> None:
+    agents = ceo.org.agents
     session.set_ceo(ceo.id)
-    session.snapshot_agents({aid: a.to_dict() for aid, a in Agent.REGISTRY.items()})
+    session.snapshot_agents(
+        {aid: a.to_dict() for aid, a in agents.items()},
+        {aid: a.save_fingerprint() for aid, a in agents.items()},
+    )
+
+
+def snapshot(session: Session, ceo: Agent) -> None:
+    """Save the session now (blocking). Inside a running session use
+    `save_snapshot`, which writes in a thread."""
+    _stage(session, ceo)
     session.save()
+
+
+async def save_snapshot(session: Session, ceo: Agent) -> None:
+    _stage(session, ceo)
+    await session.save_async()
 
 
 def workspace_file_list(session: Session) -> list[str]:
@@ -183,13 +199,13 @@ def export_project(session: Session) -> Path:
     )
 
 
-async def cancel_tree_tasks(timeout: float = 2.0) -> None:
-    """Cancel and await every in-flight task in the agent tree. A session can
-    end at a question/blocker pause while subordinates are still running
-    (pauses don't drain); they must not outlive it."""
+async def cancel_tree_tasks(org: Org, timeout: float = 2.0) -> None:
+    """Cancel and await every in-flight task in a session's agent tree. A
+    session can end at a question/blocker pause while subordinates are
+    still running (pauses don't drain); they must not outlive it."""
     pending = [
         t
-        for a in list(Agent.REGISTRY.values())
+        for a in list(org.agents.values())
         for t in a.task_assignments.values()
         if not t.done()
     ]
@@ -212,19 +228,19 @@ async def reset_team(session: Session, ceo: Agent) -> int:
     paused on blocked/question leaves its own workers running.
     """
     fired_count = 0
-    all_agents = list(Agent.REGISTRY.values())
+    all_agents = list(ceo.org.agents.values())
     for agent in all_agents:
         if agent.id == ceo.id:
             continue
         if agent.status != "fired":
             agent._set_status("fired", reason="user /reset")
             fired_count += 1
-    await cancel_tree_tasks()
-    # GC from REGISTRY so successive resets don't grow state.json; the web
-    # view keeps showing them as fired.
+    await cancel_tree_tasks(ceo.org)
+    # Drop them from the org so successive resets don't grow state.json;
+    # the web view keeps showing them as fired.
     for agent in all_agents:
         if agent.id != ceo.id:
-            Agent.REGISTRY.pop(agent.id, None)
+            ceo.org.agents.pop(agent.id, None)
     ceo.children = []
     ceo.task_assignments = {}
     ceo.task_targets = {}
@@ -243,15 +259,19 @@ async def reset_team(session: Session, ceo: Agent) -> int:
     return fired_count
 
 
-def activate(session: Session) -> None:
-    """Point the process-global agent state at `session` and tag every
-    event produced from here on (in this task and the tasks it creates)
-    with its id."""
-    Agent.SCRATCH_ROOT = str(session.scratch_root)
-    Agent.WORKSPACE_ROOT = str(session.project_dir)
+def activate(session: Session) -> Org:
+    """Make a fresh org for `session` the current one, and tag every event
+    produced from here on (in this task and the tasks it creates) with the
+    session's id. Context variables: other sessions' tasks are unaffected."""
+    org = Org(
+        session.session_id,
+        scratch_root=str(session.scratch_root),
+        workspace_root=str(session.project_dir),
+    )
     session.project_dir.mkdir(parents=True, exist_ok=True)
-    LIVE.clear()
+    CURRENT_ORG.set(org)
     SESSION_ID.set(session.session_id)
+    return org
 
 
 def current_tool_diff(session: Session) -> str | None:
@@ -428,20 +448,20 @@ class SessionRunner:
                 self._err("interrupted")
             else:
                 self.console.print("[yellow]interrupted[/]")
-            snapshot(self.session, self.ceo)
+            await save_snapshot(self.session, self.ceo)
             self.phase("interrupted")
             if self.options.json_output:
                 emit_json_result("error", error="interrupted")
             return 130
         finally:
-            await cancel_tree_tasks()
+            await cancel_tree_tasks(self.ceo.org)
             # Save once more now that nothing is running: subordinates that
             # were still working under a question/blocker pause are only
             # 'interrupted' (with their tool batches sealed) after the
             # cancel above, and anything done at the last prompt (a fire, a
             # message) happened after the turn's own save.
             try:
-                snapshot(self.session, self.ceo)
+                await save_snapshot(self.session, self.ceo)
             except Exception:
                 logger.warning("final session save failed", exc_info=True)
 
@@ -472,7 +492,7 @@ class SessionRunner:
                     return 0
                 last_followup = nxt
                 self.session.mark_followup(nxt)
-                snapshot(self.session, self.ceo)
+                await save_snapshot(self.session, self.ceo)
                 message = build_followup_message(nxt)
                 continue
 
@@ -484,9 +504,9 @@ class SessionRunner:
                         "context": result.context,
                     }
                 )
-                snapshot(self.session, self.ceo)
+                await save_snapshot(self.session, self.ceo)
                 if self.options.headless:
-                    return self._headless_needs_input(
+                    return await self._headless_needs_input(
                         f"CEO asked a question (not supported in headless mode): "
                         f"{result.question}"
                     )
@@ -500,9 +520,9 @@ class SessionRunner:
                     },
                 )
                 if answer is None:
-                    return self._abandon(result.partial_progress)
+                    return await self._abandon(result.partial_progress)
                 self.session.mark_answer(answer)
-                snapshot(self.session, self.ceo)
+                await save_snapshot(self.session, self.ceo)
                 message = build_answer_message(answer)
                 continue
 
@@ -514,9 +534,9 @@ class SessionRunner:
                         "partial_progress": result.partial_progress,
                     }
                 )
-                snapshot(self.session, self.ceo)
+                await save_snapshot(self.session, self.ceo)
                 if self.options.headless:
-                    return self._headless_needs_input(
+                    return await self._headless_needs_input(
                         f"CEO is blocked: {result.reason or '(no reason)'} "
                         f"| needs: {result.needs or '(none)'}"
                     )
@@ -530,9 +550,9 @@ class SessionRunner:
                     },
                 )
                 if guidance is None:
-                    return self._abandon(result.partial_progress)
+                    return await self._abandon(result.partial_progress)
                 self.session.mark_unblock(guidance)
-                snapshot(self.session, self.ceo)
+                await save_snapshot(self.session, self.ceo)
                 message = build_unblock_message(
                     guidance, current_tool_diff(self.session)
                 )
@@ -541,7 +561,7 @@ class SessionRunner:
             # exhausted / error
             error = result.error or result.kind or "(unknown)"
             self.session.mark_error(error)
-            snapshot(self.session, self.ceo)
+            await save_snapshot(self.session, self.ceo)
             if self.options.json_output:
                 emit_json_result("error", error=error)
             if self.options.headless:
@@ -561,7 +581,7 @@ class SessionRunner:
                 return 1
             last_followup = nxt
             self.session.mark_followup(nxt)
-            snapshot(self.session, self.ceo)
+            await save_snapshot(self.session, self.ceo)
             message = build_followup_message(nxt)
 
     async def _run_ceo(self, message: str) -> RunResult:
@@ -584,7 +604,7 @@ class SessionRunner:
         report = result.report or ""
         self.last_report = report
         self.session.mark_done(report)
-        snapshot(self.session, self.ceo)
+        await save_snapshot(self.session, self.ceo)
         readme = write_project_readme(self.session, report)
         stats_dict = await self._stats_dict()
         paths: dict[str, Any] = {}
@@ -660,7 +680,7 @@ class SessionRunner:
                 return last_followup
             if text == "/reset":
                 fired = await reset_team(self.session, self.ceo)
-                snapshot(self.session, self.ceo)
+                await save_snapshot(self.session, self.ceo)
                 notice = (
                     f"/reset: fired {fired} subordinate agents. Workspace preserved."
                 )
@@ -715,7 +735,7 @@ class SessionRunner:
                 self.console.print("[yellow]Resume cancelled.[/]")
                 return None
             self.session.mark_answer(answer)
-            snapshot(self.session, self.ceo)
+            await save_snapshot(self.session, self.ceo)
             message = build_answer_message(answer)
         elif plan.kind == "followup":
             followup = await self._followup_loop(
@@ -727,7 +747,7 @@ class SessionRunner:
                 self.console.print("[dim]Nothing changed.[/]")
                 return None
             self.session.mark_followup(followup)
-            snapshot(self.session, self.ceo)
+            await save_snapshot(self.session, self.ceo)
             message = build_followup_message(followup)
         else:
             self.phase("blocked")
@@ -736,7 +756,7 @@ class SessionRunner:
                 self.console.print("[yellow]Resume cancelled.[/]")
                 return None
             self.session.mark_unblock(guidance)
-            snapshot(self.session, self.ceo)
+            await save_snapshot(self.session, self.ceo)
             message = build_unblock_message(guidance, plan.tool_diff)
 
         note = interrupted_resume_note(self.ceo)
@@ -746,9 +766,9 @@ class SessionRunner:
 
     # -- endings -------------------------------------------------------------
 
-    def _abandon(self, partial_progress: str) -> int:
+    async def _abandon(self, partial_progress: str) -> int:
         self.session.mark_abandoned()
-        snapshot(self.session, self.ceo)
+        await save_snapshot(self.session, self.ceo)
         self.phase("ended", outcome="abandoned")
         self.console.print("[yellow]Task abandoned (state saved).[/]")
         if partial_progress:
@@ -756,10 +776,10 @@ class SessionRunner:
         self._resume_hint()
         return 2
 
-    def _headless_needs_input(self, error: str) -> int:
+    async def _headless_needs_input(self, error: str) -> int:
         self._err(error)
         self.session.mark_abandoned()
-        snapshot(self.session, self.ceo)
+        await save_snapshot(self.session, self.ceo)
         if self.options.json_output:
             emit_json_result("error", error=error)
         return 2
@@ -802,11 +822,33 @@ class _ExitCode(Exception):
 # -- the manager -----------------------------------------------------------------------
 
 
-SessionListener = Callable[[str, Session], None]  # (event, session): starting / ended
+@dataclass(eq=False)
+class ActiveSession:
+    """A session this process is running (or just ran)."""
+
+    session: Session
+    task: asyncio.Task[int] | None = None
+    org: Org | None = None  # set once the session's task has started
+    ceo: Agent | None = None
+
+    @property
+    def session_id(self) -> str:
+        return self.session.session_id
+
+    @property
+    def running(self) -> bool:
+        return self.task is not None and not self.task.done()
+
+
+# (event, active): "starting" / "ended"
+SessionListener = Callable[[str, ActiveSession], None]
 
 
 class SessionManager:
-    """Starts, resumes and tracks the single active session."""
+    """Starts, resumes and tracks sessions. Each runs in its own task with
+    its own `Org` (agents, scratch, workspace) and its events tagged with
+    its id, so several can run side by side (`max_sessions`). They share
+    the model through one queue (`LLM.scheduler`)."""
 
     def __init__(
         self,
@@ -814,53 +856,76 @@ class SessionManager:
         broker: PromptBroker | None,
         console: Console,
         options: RunOptions | None = None,
+        max_sessions: int = 1,
     ) -> None:
         self.broker = broker
         self.console = console
         self.options = options or RunOptions()
-        self.session: Session | None = None
-        self.ceo: Agent | None = None
-        self.task: asyncio.Task[int] | None = None
+        self.max_sessions = max(1, max_sessions)
+        # Running sessions, and finished ones until they're replaced.
+        self.sessions: dict[str, ActiveSession] = {}
+        self.latest: ActiveSession | None = None
         self._listeners: list[SessionListener] = []
+
+    # -- looking up --------------------------------------------------------------
+
+    def get(self, session_id: str | None) -> ActiveSession | None:
+        return self.sessions.get(session_id) if session_id else None
+
+    def running(self) -> list[ActiveSession]:
+        return [a for a in self.sessions.values() if a.running]
+
+    def is_running(self, session_id: str | None) -> bool:
+        active = self.get(session_id)
+        return active is not None and active.running
 
     @property
     def busy(self) -> bool:
-        return self.task is not None and not self.task.done()
-
-    @property
-    def session_id(self) -> str | None:
-        return self.session.session_id if self.session is not None else None
+        """Whether any session is running."""
+        return any(a.running for a in self.sessions.values())
 
     def add_listener(self, listener: SessionListener) -> None:
         self._listeners.append(listener)
 
-    def _notify(self, event: str, session: Session) -> None:
+    def _notify(self, event: str, active: ActiveSession) -> None:
         for listener in list(self._listeners):
             try:
-                listener(event, session)
+                listener(event, active)
             except Exception:
                 logger.warning("session listener raised", exc_info=True)
 
-    def start_new(self, task: str, project: str | None = None) -> asyncio.Task[int]:
-        if self.busy:
-            raise RuntimeError("a session is already running")
+    # -- starting ----------------------------------------------------------------
+
+    def _check_capacity(self, session_id: str | None = None) -> None:
+        if session_id is not None and self.is_running(session_id):
+            raise RuntimeError("that session is already running")
+        running = len(self.running())
+        if running >= self.max_sessions:
+            raise RuntimeError(
+                "a session is already running"
+                if self.max_sessions == 1
+                else f"{running} sessions are already running (the limit is "
+                f"{self.max_sessions}; see TASKGENIE_MAX_SESSIONS)"
+            )
+
+    def start_new(self, task: str, project: str | None = None) -> ActiveSession:
+        self._check_capacity()
         task = task.strip()
         if not task:
             raise ValueError("the task is empty")
         session = Session.create(task, project=project)
 
-        async def open_session() -> tuple[Agent, str | None, ResumePlan | None]:
-            Agent.REGISTRY.clear()
-            ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
+        async def open_session(org: Org) -> tuple[Agent, str | None, ResumePlan | None]:
+            ceo = Agent(
+                name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT, org=org
+            )
             return ceo, task, None
 
         return self._launch(session, open_session)
 
-    def resume(self, session_id: str | None) -> asyncio.Task[int]:
+    def resume(self, session_id: str | None) -> ActiveSession:
         """Resume `session_id` (latest when None). Raises FileNotFoundError /
-        ValueError if it can't be loaded."""
-        if self.busy:
-            raise RuntimeError("a session is already running")
+        ValueError if it can't be loaded, RuntimeError if it's running."""
         if session_id:
             session = Session.load(session_id)
         else:
@@ -868,15 +933,19 @@ class SessionManager:
             if latest is None:
                 raise FileNotFoundError("no sessions to resume")
             session = latest
+        self._check_capacity(session.session_id)
         if (
             session.data.ceo_id is None
             or session.data.ceo_id not in session.data.agents
         ):
             raise ValueError("session has no CEO recorded; cannot resume")
 
-        async def open_session() -> tuple[Agent, str | None, ResumePlan | None]:
-            Agent.bulk_load(session.data.agents)
-            ceo = Agent.REGISTRY[session.data.ceo_id]  # type: ignore[index]
+        async def open_session(org: Org) -> tuple[Agent, str | None, ResumePlan | None]:
+            Agent.bulk_load(session.data.agents, org)
+            session.mark_agents_saved(
+                {aid: a.save_fingerprint() for aid, a in org.agents.items()}
+            )
+            ceo = org.agents[session.data.ceo_id]  # type: ignore[index]
             return ceo, None, plan_resume(session)
 
         return self._launch(session, open_session)
@@ -885,23 +954,24 @@ class SessionManager:
         self,
         session: Session,
         open_session: Callable[
-            [], Awaitable[tuple[Agent, str | None, ResumePlan | None]]
+            [Org], Awaitable[tuple[Agent, str | None, ResumePlan | None]]
         ],
-    ) -> asyncio.Task[int]:
-        self.session = session
-        self.ceo = None
+    ) -> ActiveSession:
+        active = ActiveSession(session)
 
         async def main() -> int:
-            activate(session)  # tags this task's (and its children's) events
-            self._notify("starting", session)
+            # Fresh org, and every event from this task (and the tasks it
+            # creates) tagged with this session's id.
+            org = active.org = activate(session)
+            self._notify("starting", active)
             event_logger = JSONLEventLogger(
                 session.events_path, session_id=session.session_id
             )
             event_logger.start()
             narrator: StoryNarrator | None = None
             try:
-                ceo, message, plan = await open_session()
-                self.ceo = ceo
+                ceo, message, plan = await open_session(org)
+                active.ceo = ceo
                 if not self.options.headless and CONFIG.narrator:
                     narrator = StoryNarrator(session_id=session.session_id)
                     await narrator.start()
@@ -924,11 +994,18 @@ class SessionManager:
                 if narrator is not None:
                     await narrator.stop()
                 await event_logger.stop()
-                LIVE.clear()
-                self._notify("ended", session)
+                LIVE.clear(org.agents)
+                self._notify("ended", active)
 
-        self.task = asyncio.create_task(main(), name=f"session-{session.session_id}")
-        return self.task
+        # Forget finished sessions the moment a new one starts: their state
+        # is on disk, and the web UI keeps its own view of them.
+        for sid, old in list(self.sessions.items()):
+            if not old.running:
+                del self.sessions[sid]
+        active.task = asyncio.create_task(main(), name=f"session-{session.session_id}")
+        self.sessions[session.session_id] = active
+        self.latest = active
+        return active
 
     def _crashed(self, session: Session, exc: Exception) -> None:
         """An internal error escaped the session: say so everywhere instead
@@ -958,14 +1035,24 @@ class SessionManager:
         if self.options.json_output:
             emit_json_result("error", error=text)
 
-    async def shutdown(self) -> int | None:
-        """Stop the active session (snapshotting it). Returns its exit code."""
-        task = self.task
-        if task is None or task.done():
-            if task is None or task.cancelled() or task.exception() is not None:
+    # -- stopping ----------------------------------------------------------------
+
+    async def stop(self, session_id: str) -> int | None:
+        """Stop one session (it saves itself). Returns its exit code."""
+        active = self.get(session_id)
+        if active is None or active.task is None:
+            return None
+        task = active.task
+        if task.done():
+            if task.cancelled() or task.exception() is not None:
                 return None
             return task.result()
         task.cancel()
         results = await asyncio.gather(task, return_exceptions=True)
         result = results[0]
         return result if isinstance(result, int) else None
+
+    async def shutdown(self) -> int | None:
+        """Stop every session. Returns the exit code of the latest one."""
+        codes = {sid: await self.stop(sid) for sid in list(self.sessions)}
+        return codes.get(self.latest.session_id) if self.latest is not None else None

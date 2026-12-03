@@ -15,7 +15,8 @@ export const store = {
   session: null, // live session (without agents/log)
   agents: new Map(), // live agents by id
   log: [],
-  live: new Set(), // agent ids currently generating
+  live: new Set(), // agent ids currently asking the model (queued or generating)
+  sched: null, // the model queue: {slots, reserved, running, waiting, queue: [...]}
   selected: null,
   follow: true, // selection follows the most recently active agent
   detail: null, // view-model detail of the selected agent (activity...)
@@ -23,7 +24,9 @@ export const store = {
   view: storageGet("tg.view", "org"),
   replay: null, // {sid, total, until, marks, snapshot, agents: Map, files, ...}
   showFired: storageGet("tg.showFired", true),
-  collapsed: new Set(),
+  showWaits: storageGet("tg.showWaits", false),
+  collapsed: new Set(), // teams you collapsed
+  expanded: new Set(), // teams you expanded (overrides auto-collapse in big orgs)
   toasts: [],
   sessions: null,
   prefs: storageGet("tg.prefs", { sound: true, desktop: false }),
@@ -74,8 +77,30 @@ export function view() {
   };
 }
 
+/** Sessions the server is running right now: [{session_id, task, phase, needs_you, ...}]. */
+export function runningSessions() {
+  return store.server?.running || [];
+}
+
+export function isRunning(sid) {
+  return !!sid && runningSessions().some((r) => r.session_id === sid);
+}
+
+/** Whether the page shows a session this server is running (not a replay). */
 export function sessionRunning() {
-  return !store.replay && !!store.server?.busy && store.session?.session_id === store.server?.active_session;
+  return !store.replay && isRunning(store.session?.session_id);
+}
+
+/** `session=<id>` for REST calls: the replayed session, or the one shown. */
+export function sessionQuery() {
+  const sid = store.replay?.sid || store.session?.session_id;
+  return sid ? `session=${encodeURIComponent(sid)}` : "";
+}
+
+/** Show another running session in this tab (null: follow the newest). */
+export function watchSession(sid) {
+  if (store.replay) closeReplay();
+  socket.send({ t: "watch_session", session_id: sid });
 }
 
 // -- REST ---------------------------------------------------------------------
@@ -207,10 +232,22 @@ function handle(msg) {
       return update((s) => {
         if (msg.agent && msg.agent.id === s.selected && !s.replay) s.detail = msg.agent;
       });
-    case "sessions_changed":
+    case "sched":
+      return update((s) => (s.sched = msg.sched));
+    case "sessions_changed": {
+      const before = new Map(runningSessions().map((r) => [r.session_id, r]));
       update((s) => (s.server = msg.server));
       if (store.view === "sessions") loadSessions();
+      // Another session started asking for you: this tab only gets its own
+      // session's prompt, so say so here.
+      for (const r of runningSessions()) {
+        if (r.session_id !== store.session?.session_id && r.needs_you && !before.get(r.session_id)?.needs_you) {
+          notify("Another session needs you", r.task || r.session_id);
+          toast(`Another session needs you: ${r.task}`, "warn");
+        }
+      }
       return;
+    }
     case "ack":
       return socket.ack(msg);
   }
@@ -233,12 +270,14 @@ function onSnapshot(msg) {
       s.log = [];
     }
     s.live = new Set(msg.live || []);
+    s.sched = msg.sched || null;
     if (newSession) {
       s.selected = null;
       s.detail = null;
       s.gen = null;
       s.follow = true;
       s.collapsed = new Set();
+      s.expanded = new Set();
     } else if (s.selected && !s.agents.has(s.selected)) {
       s.selected = null;
       s.detail = null;
@@ -511,4 +550,21 @@ function beep() {
   } catch {
     /* audio blocked until the user interacts with the page */
   }
+}
+
+// -- the model queue ------------------------------------------------------------
+
+let queueCache = { sched: null, map: new Map() };
+
+/** agent id -> {position (1-based), total, lane} for agents waiting for a model slot. */
+export function queuePositions() {
+  const sched = store.sched;
+  if (queueCache.sched === sched) return queueCache.map;
+  const map = new Map();
+  const total = sched?.queue?.length || 0;
+  sched?.queue?.forEach((q, i) => {
+    if (q.agent_id && !map.has(q.agent_id)) map.set(q.agent_id, { position: i + 1, total, lane: q.lane, waited: q.waited });
+  });
+  queueCache = { sched, map };
+  return map;
 }

@@ -4,8 +4,17 @@ Conservative checkpointing: only saves at clean quiescent points (after the
 CEO's run loop returns). State is JSON for readability; the per-agent scratch
 directories live alongside.
 
+Each agent is saved to its own file under `agents/`, and a save rewrites
+only the agents that changed since the last one (`snapshot_agents` takes
+their fingerprints): with hundreds of agents and long histories, rewriting
+everything at every save would cost seconds. `state.json` holds the session
+record plus a small index of the agents (enough to list sessions without
+opening every agent file). Sessions saved before this (format 1) kept every
+agent inside `state.json`; they still load, and convert on their next save.
+
 Two on-disk locations per session:
-  - `.taskgenie/sessions/<id>/`  — internal: state.json, events.jsonl, scratch
+  - `.taskgenie/sessions/<id>/`  — internal: state.json, agents/, events.jsonl,
+                                    view.json, scratch
   - `./TaskGenie/<project>/`     — USER-FACING: the workspace deliverables
                                     (game.py, README.md, etc.) plus a copy of
                                     the CEO's report. This is what the user
@@ -14,13 +23,16 @@ Two on-disk locations per session:
 
 from __future__ import annotations
 
+import asyncio
 import datetime as _dt
+import hashlib
 import json
 import logging
 import os
 import re
 import secrets
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -32,6 +44,9 @@ logger = logging.getLogger(__name__)
 
 STATE_FILE = "state.json"
 EVENTS_FILE = "events.jsonl"
+AGENTS_DIR = "agents"
+VIEW_FILE = "view.json"
+STATE_FORMAT = 2
 PROJECTS_ROOT_ENV = "TASKGENIE_PROJECTS_DIR"
 DEFAULT_PROJECTS_ROOT = "TaskGenie"
 
@@ -97,6 +112,15 @@ def _unique_project_dir(name: str) -> Path:
 
 
 @dataclass
+class _PreparedSave:
+    """A save serialized at one moment, ready to be written anywhere."""
+
+    files: list[tuple[str, str, Any]]  # (agents/ file name, json, fingerprint)
+    ids: dict[str, str]  # agents/ file name -> agent id, for every agent
+    state: str  # state.json
+
+
+@dataclass
 class HistoryEntry:
     kind: str  # "task" | "blocker" | "unblock" | "done" | "abandoned"
     ts: str = field(
@@ -115,9 +139,14 @@ class SessionData:
     status: str  # "running" | "blocked" | "asking" | "done" | "abandoned" | "error"
     ceo_id: str | None
     project_dir: str = ""  # absolute path to ./TaskGenie/<project>/
+    # In memory: every agent's saved state. On disk (format 2) these live in
+    # agents/<file>, and state.json carries `agent_index` instead.
     agents: dict[str, dict[str, Any]] = field(default_factory=dict)
     history: list[dict[str, Any]] = field(default_factory=list)
     tool_signature: dict[str, dict[str, str]] = field(default_factory=dict)
+    # agent id -> {file, name, role_type, status, parent_id, tokens}
+    agent_index: dict[str, dict[str, Any]] = field(default_factory=dict)
+    state_format: int = 1
 
     def add_history(self, entry: HistoryEntry) -> None:
         self.history.append(asdict(entry))
@@ -131,6 +160,11 @@ class Session:
         # Populated by load() when state.json carries fields this version
         # doesn't know about; surfaced for diagnostics.
         self._unknown_fields_on_load: list[str] = []
+        # Fingerprints of the agents as last written to agents/, and of the
+        # pending snapshot (None: rewrite every agent on the next save).
+        self._saved_fingerprints: dict[str, Any] = {}
+        self._fingerprints: dict[str, Any] | None = None
+        self._save_lock = asyncio.Lock()
 
     @property
     def session_id(self) -> str:
@@ -147,6 +181,14 @@ class Session:
     @property
     def events_path(self) -> Path:
         return self.root_dir / EVENTS_FILE
+
+    @property
+    def agents_dir(self) -> Path:
+        return self.root_dir / AGENTS_DIR
+
+    @property
+    def view_path(self) -> Path:
+        return self.root_dir / VIEW_FILE
 
     @property
     def scratch_root(self) -> Path:
@@ -194,8 +236,11 @@ class Session:
         return session
 
     @classmethod
-    def load(cls, session_id: str) -> Session:
-        """Load a session from disk. Raises FileNotFoundError or ValueError on bad state."""
+    def load(cls, session_id: str, *, agents: bool = True) -> Session:
+        """Load a session from disk. Raises FileNotFoundError or ValueError on
+        bad state. `agents=False` skips reading the agent files (listing,
+        the web UI's file / stats views): `data.agents` stays empty, and
+        `load_agent` reads one when needed."""
         path = CONFIG.sessions_dir / session_id / STATE_FILE
         if not path.exists():
             raise FileNotFoundError(f"no session: {session_id}")
@@ -222,8 +267,35 @@ class Session:
         session = cls(data)
         if unknown:
             session._unknown_fields_on_load = unknown
-        logger.info(f"Session {session.session_id} loaded ({len(data.agents)} agents)")
+        if data.state_format >= 2:
+            data.agents = {}
+            if agents:
+                for aid in data.agent_index:
+                    loaded = session.load_agent(aid)
+                    if loaded is not None:
+                        data.agents[aid] = loaded
+        logger.info(
+            f"Session {session.session_id} loaded ({len(data.agent_index or data.agents)} agents)"
+        )
         return session
+
+    def load_agent(self, agent_id: str) -> dict[str, Any] | None:
+        """One agent's saved state, or None if there's no such agent (or its
+        file is unreadable -- logged)."""
+        if self.data.state_format < 2 or agent_id in self.data.agents:
+            return self.data.agents.get(agent_id)
+        entry = self.data.agent_index.get(agent_id)
+        if entry is None:
+            return None
+        path = self.agents_dir / entry.get("file", "")
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            logger.warning(
+                f"Session {self.session_id}: can't read {path}", exc_info=True
+            )
+            return None
+        return loaded if isinstance(loaded, dict) else None
 
     @classmethod
     def load_latest(cls) -> Session | None:
@@ -246,7 +318,9 @@ class Session:
                 d = json.loads(state.read_text())
             except (json.JSONDecodeError, OSError):
                 continue
-            agents_dict = d.get("agents", {})
+            # Format 2 keeps a summary per agent in the index; format 1 has
+            # the agents themselves.
+            agents_dict = d.get("agent_index") or d.get("agents", {})
             total_prompt_tokens = 0
             total_completion_tokens = 0
             for agent_data in agents_dict.values():
@@ -270,6 +344,22 @@ class Session:
         return rows
 
     def save(self) -> None:
+        """Write the agents that changed since the last save, then state.json
+        (with the agent index). An agent file that's missing is rewritten
+        regardless of its fingerprint; files of agents no longer in the
+        session (a /reset fires them) are removed."""
+        self._write(self._prepare())
+
+    async def save_async(self) -> None:
+        """`save`, with the disk writes (one fsync per changed agent: with
+        hundreds of agents, seconds) in a thread. What's written is
+        serialized here first, so it's this moment's state even if agents
+        keep working while it's written."""
+        prepared = self._prepare()
+        async with self._save_lock:
+            await asyncio.to_thread(self._write, prepared)
+
+    def _prepare(self) -> _PreparedSave:
         logger.debug(f"Saving session {self.session_id}")
         self.data.last_saved_at = _dt.datetime.now().isoformat(timespec="seconds")
         self.data.tool_signature = {
@@ -280,59 +370,86 @@ class Session:
             # ceo-only tools would silently slip past the resume diff.
             "ceo": REGISTRY.signature("ceo"),
         }
-        self.root_dir.mkdir(parents=True, exist_ok=True)
-        # Atomic write. `default=str` mirrors event_logger/artifacts and
-        # keeps an accidentally-leaked non-JSON-native value (a Path, a
-        # set, a stray datetime) from raising mid-write and orphaning the
-        # temp file. The try/finally below cleans up any temp that didn't
-        # make it through `os.replace`.
-        #
-        # IMPORTANT: capture tmp_path the moment NamedTemporaryFile opens
-        # -- not after json.dump succeeds. The previous version captured
-        # it AFTER the write/flush/fsync, so the cleanup branch was
-        # skipped on exactly the json.dump failure it was supposed to
-        # handle. tempfile.NamedTemporaryFile(delete=False) creates the
-        # file on disk before yielding, so .name is valid immediately.
-        tmp_path: str | None = None
-        consumed = False
-        try:
-            with tempfile.NamedTemporaryFile(
-                "w",
-                dir=self.root_dir,
-                prefix=".state-",
-                suffix=".json.tmp",
-                delete=False,
-                encoding="utf-8",
-            ) as tmp:
-                tmp_path = (
-                    tmp.name
-                )  # CAPTURE FIRST so finally can clean up on any subsequent failure
-                json.dump(asdict(self.data), tmp, indent=2, default=str)
-                tmp.flush()
-                os.fsync(tmp.fileno())
-            os.replace(tmp_path, self.state_path)
-            consumed = True
-            # fsync the directory on POSIX so the rename itself is
-            # durable across power loss. Windows doesn't expose this;
-            # skip there.
-            if os.name != "nt":
-                try:
-                    dir_fd = os.open(self.root_dir, os.O_RDONLY)
-                    try:
-                        os.fsync(dir_fd)
-                    finally:
-                        os.close(dir_fd)
-                except OSError:
-                    pass
-        finally:
-            if tmp_path and not consumed:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+        fingerprints = self._fingerprints or {}
+        index: dict[str, dict[str, Any]] = {}
+        files: list[tuple[str, str, Any]] = []  # (file name, json, fingerprint)
+        for aid, agent in self.data.agents.items():
+            entry = {
+                "file": self.data.agent_index.get(aid, {}).get("file")
+                or agent_file_name(aid),
+                "name": agent.get("name", aid),
+                "role_type": agent.get("role_type", "?"),
+                "status": agent.get("status", "?"),
+                "parent_id": agent.get("parent_id"),
+                "prompt_tokens": agent.get("prompt_tokens", 0),
+                "completion_tokens": agent.get("completion_tokens", 0),
+            }
+            index[aid] = entry
+            fp = fingerprints.get(aid)
+            unchanged = fp is not None and self._saved_fingerprints.get(aid) == fp
+            if unchanged and (self.agents_dir / entry["file"]).exists():
+                continue
+            files.append((entry["file"], json.dumps(agent, default=str), fp))
+        self.data.agent_index = index
+        self.data.state_format = STATE_FORMAT
+        state = {
+            f.name: getattr(self.data, f.name)
+            for f in fields(SessionData)
+            if f.name != "agents"
+        }
+        state["agents"] = {}
+        return _PreparedSave(
+            files=files,
+            ids={entry["file"]: aid for aid, entry in index.items()},
+            state=json.dumps(state, indent=2, default=str),
+        )
 
-    def snapshot_agents(self, agents: dict[str, dict[str, Any]]) -> None:
+    def _write(self, prepared: _PreparedSave) -> None:
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        self.agents_dir.mkdir(parents=True, exist_ok=True)
+
+        def write_one(item: tuple[str, str, Any]) -> None:
+            _atomic_write_text(self.agents_dir / item[0], item[1])
+
+        # In parallel: each write waits on its own fsync.
+        if len(prepared.files) > 1:
+            with ThreadPoolExecutor(max_workers=8, thread_name_prefix="save") as pool:
+                list(pool.map(write_one, prepared.files))
+        elif prepared.files:
+            write_one(prepared.files[0])
+        _atomic_write_text(self.state_path, prepared.state)
+        _fsync_dir(self.agents_dir)
+        _fsync_dir(self.root_dir)
+        for stale in self.agents_dir.glob("*.json"):
+            if stale.name not in prepared.ids:
+                try:
+                    stale.unlink()
+                except OSError:
+                    logger.warning(f"could not remove {stale}", exc_info=True)
+        saved = dict(self._saved_fingerprints)
+        for name, _text, fp in prepared.files:
+            aid = prepared.ids.get(name)
+            if aid is not None and fp is not None:
+                saved[aid] = fp
+        self._saved_fingerprints = {
+            aid: fp for aid, fp in saved.items() if aid in prepared.ids.values()
+        }
+
+    def snapshot_agents(
+        self,
+        agents: dict[str, dict[str, Any]],
+        fingerprints: dict[str, Any] | None = None,
+    ) -> None:
+        """Stage every agent's state for the next save. `fingerprints`
+        (Agent.save_fingerprint) let the save skip agents unchanged since
+        the last one; without them every agent is rewritten."""
         self.data.agents = agents
+        self._fingerprints = fingerprints
+
+    def mark_agents_saved(self, fingerprints: dict[str, Any]) -> None:
+        """The agents just loaded from disk are what's saved: don't rewrite
+        them until they change."""
+        self._saved_fingerprints = dict(fingerprints)
 
     def set_ceo(self, ceo_id: str) -> None:
         self.data.ceo_id = ceo_id
@@ -428,3 +545,62 @@ class Session:
             out.append("CEO-only tools:")
             out.extend(ceo_diff)
         return "\n".join(out)
+
+
+def agent_file_name(agent_id: str) -> str:
+    """A file name for an agent's state. Agent ids carry a name the model
+    chose (`hire`), so keep only safe characters and add a hash of the id
+    so two names that sanitize alike can't collide."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", agent_id)[:60].strip("._") or "agent"
+    digest = hashlib.sha256(agent_id.encode("utf-8")).hexdigest()[:8]
+    return f"{safe}-{digest}.json"
+
+
+def _atomic_write_json(path: Path, obj: Any, *, indent: int | None) -> None:
+    """Write JSON to `path` atomically. `default=str` keeps a stray
+    non-JSON value (a Path, a set) from raising."""
+    _atomic_write_text(path, json.dumps(obj, indent=indent, default=str))
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write `text` to `path` atomically (temp file + fsync + os.replace)."""
+    # Capture tmp_path the moment the temp file opens, so the cleanup below
+    # also runs when the write itself fails.
+    tmp_path: str | None = None
+    consumed = False
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            dir=path.parent,
+            prefix=f".{path.stem}-",
+            suffix=".json.tmp",
+            delete=False,
+            encoding="utf-8",
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(text)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, path)
+        consumed = True
+    finally:
+        if tmp_path and not consumed:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Make renames in `directory` durable across power loss (POSIX; Windows
+    doesn't expose this)."""
+    if os.name == "nt":
+        return
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass

@@ -20,6 +20,7 @@ from taskgenie.agent import Agent, seal_unanswered_tool_calls
 from taskgenie.event_logger import JSONLEventLogger, read_events
 from taskgenie.events import BUS, Event
 from taskgenie.interaction import PromptBroker
+from taskgenie.org import current_org
 from taskgenie.runner import RunOptions, SessionManager
 from taskgenie.session import Session
 from taskgenie.viewmodel import ViewModel
@@ -99,7 +100,7 @@ async def test_stop_at_a_question_saves_running_subordinates_as_interrupted(
             manager = SessionManager(
                 broker=broker, console=quiet_console(), options=RunOptions()
             )
-            task = manager.start_new("ask while working")
+            task = manager.start_new("ask while working").task
             try:
                 if how == "stop":
                     await _wait_for(
@@ -114,7 +115,8 @@ async def test_stop_at_a_question_saves_running_subordinates_as_interrupted(
                     assert code == 2, code
             finally:
                 await manager.shutdown()
-            assert _saved_status(manager.session_id, "Builder") == "interrupted", how
+            sid = manager.latest.session_id
+            assert _saved_status(sid, "Builder") == "interrupted", how
     print("[stop_at_a_question_saves_running_subordinates_as_interrupted] OK")
 
 
@@ -162,18 +164,19 @@ async def test_actions_at_the_last_prompt_are_saved(tmp_path: Path) -> None:
         manager = SessionManager(
             broker=broker, console=quiet_console(), options=RunOptions()
         )
-        task = manager.start_new("quick team")
+        task = manager.start_new("quick team").task
         try:
             await _wait_for(
                 lambda: broker.pending is not None and broker.pending.kind == "followup"
             )
-            builder = next(a for a in Agent.REGISTRY.values() if a.name == "Builder")
+            org = manager.latest.org
+            builder = next(a for a in org.agents.values() if a.name == "Builder")
             builder.fire_by_user("not needed any more")
             broker.reply(broker.pending.id, None)  # end the session
             assert await asyncio.wait_for(task, 5) == 0
         finally:
             await manager.shutdown()
-        assert _saved_status(manager.session_id, "Builder") == "fired"
+        assert _saved_status(manager.latest.session_id, "Builder") == "fired"
     print("[actions_at_the_last_prompt_are_saved] OK")
 
 
@@ -223,7 +226,7 @@ def test_a_saved_working_agent_loads_as_interrupted_and_sealed(tmp_path: Path) -
         saved = worker.to_dict()
         saved["status"] = "working"
         Agent.bulk_load({saved["id"]: saved})
-        loaded = Agent.REGISTRY[saved["id"]]
+        loaded = current_org().agents[saved["id"]]
         assert loaded.status == "interrupted"
         assert (
             loaded.messages[-1]
@@ -254,7 +257,7 @@ async def test_a_session_crash_is_reported_and_shutdown_survives(
             manager = SessionManager(
                 broker=None, console=quiet_console(), options=RunOptions(headless=True)
             )
-            task = manager.start_new("doomed")
+            task = manager.start_new("doomed").task
             assert await asyncio.wait_for(task, 5) == 1
             assert await manager.shutdown() == 1, "no re-raise from a finished session"
             events = []
@@ -294,16 +297,14 @@ async def test_a_new_browser_does_not_swallow_updates_for_the_others(
     flush, so browsers already connected never saw them."""
     with isolated(tmp_path):
         manager = _FakeManager()
-        manager.busy, manager.session_id = True, "s1"
+        manager.add_running("s1")
         async with web_client(manager) as (client, hub, _broker):
-            hub.vm.reset("s1", {"session_id": "s1", "task": "t"})
+            vm = hub.open_view("s1", {"session_id": "s1", "task": "t"})
             await _sign_in(client)
             headers = {"Origin": _origin(client)}
             first = await client.ws_connect("/ws", headers=headers)
             assert (await first.receive_json(timeout=5))["t"] == "snapshot"
-            hub.vm.apply(
-                Event("spawn", "w", "W", data={"role_type": "worker", "depth": 1})
-            )
+            vm.apply(Event("spawn", "w", "W", data={"role_type": "worker", "depth": 1}))
             second = await client.ws_connect("/ws", headers=headers)
             snap = await second.receive_json(timeout=5)
             assert "w" in snap["session"]["agents"]
@@ -324,17 +325,15 @@ async def test_watching_an_agent_does_not_duplicate_its_activity(
     activity, and the next patch repeated it."""
     with isolated(tmp_path):
         manager = _FakeManager()
-        manager.busy, manager.session_id = True, "s1"
+        manager.add_running("s1")
         async with web_client(manager) as (client, hub, _broker):
-            hub.vm.reset("s1", {"session_id": "s1", "task": "t"})
-            hub.vm.apply(
-                Event("spawn", "w", "W", data={"role_type": "worker", "depth": 1})
-            )
+            vm = hub.open_view("s1", {"session_id": "s1", "task": "t"})
+            vm.apply(Event("spawn", "w", "W", data={"role_type": "worker", "depth": 1}))
             await _sign_in(client)
             ws = await client.ws_connect("/ws", headers={"Origin": _origin(client)})
             await ws.receive_json(timeout=5)
             await _messages_for(ws, 0.3)
-            hub.vm.apply(
+            vm.apply(
                 Event(
                     "tool_call",
                     "w",

@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from taskgenie.agent import Agent
 from taskgenie.config import CONFIG
+from taskgenie.org import current_org
 from taskgenie.prompts import manager_prompt, worker_prompt
 from taskgenie.session import PROJECTS_ROOT_ENV, Session
 from taskgenie.tools.registry import REGISTRY
@@ -26,11 +27,11 @@ async def test_worker_writes_workspace(tmp_path: Path) -> None:
     object.__setattr__(CONFIG, "data_dir", str(tmp_path))
     CONFIG.sessions_dir.mkdir(parents=True, exist_ok=True)
     os.environ[PROJECTS_ROOT_ENV] = str(tmp_path / "projects")
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
 
     session = Session.create("workspace task")
-    Agent.SCRATCH_ROOT = str(session.scratch_root)
-    Agent.WORKSPACE_ROOT = str(session.workspace_dir)
+    current_org().scratch_root = str(session.scratch_root)
+    current_org().workspace_root = str(session.workspace_dir)
 
     worker = Agent(
         name="W",
@@ -81,8 +82,8 @@ async def test_worker_writes_workspace(tmp_path: Path) -> None:
 
 async def test_workspace_tool_kinds() -> None:
     """write_workspace = work-only; read/list = both."""
-    Agent.REGISTRY.clear()
-    Agent.WORKSPACE_ROOT = "/tmp/whatever"
+    current_org().agents.clear()
+    current_org().workspace_root = "/tmp/whatever"
     worker = Agent(name="W", role_type="worker", system_prompt="...")
     mgr = Agent(name="M", role_type="manager", system_prompt="...")
 
@@ -104,10 +105,10 @@ async def test_write_modes(tmp_path: Path) -> None:
     object.__setattr__(CONFIG, "data_dir", str(tmp_path))
     CONFIG.sessions_dir.mkdir(parents=True, exist_ok=True)
     os.environ[PROJECTS_ROOT_ENV] = str(tmp_path / "projects")
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     session = Session.create("modes task")
-    Agent.SCRATCH_ROOT = str(session.scratch_root)
-    Agent.WORKSPACE_ROOT = str(session.project_dir)
+    current_org().scratch_root = str(session.scratch_root)
+    current_org().workspace_root = str(session.project_dir)
 
     worker = Agent(name="W", role_type="worker", system_prompt="...")
     write = REGISTRY.dispatcher("write_workspace")
@@ -152,10 +153,10 @@ async def test_edit_workspace(tmp_path: Path) -> None:
     object.__setattr__(CONFIG, "data_dir", str(tmp_path))
     CONFIG.sessions_dir.mkdir(parents=True, exist_ok=True)
     os.environ[PROJECTS_ROOT_ENV] = str(tmp_path / "projects-edit")
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     session = Session.create("edit task")
-    Agent.SCRATCH_ROOT = str(session.scratch_root)
-    Agent.WORKSPACE_ROOT = str(session.project_dir)
+    current_org().scratch_root = str(session.scratch_root)
+    current_org().workspace_root = str(session.project_dir)
 
     worker = Agent(name="W", role_type="worker", system_prompt="...")
     write = REGISTRY.dispatcher("write_workspace")
@@ -219,7 +220,7 @@ def test_project_dir_layout(tmp_path: Path) -> None:
     """Sessions land workspaces in ./TaskGenie/<project>/, not in the session dir."""
     object.__setattr__(CONFIG, "data_dir", str(tmp_path / "data"))
     os.environ[PROJECTS_ROOT_ENV] = str(tmp_path / "TaskGenie")
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
 
     # Default project name derived from the task slug
     s1 = Session.create("Build a physics game")
@@ -261,10 +262,10 @@ async def test_utf8_roundtrip(tmp_path: Path) -> None:
     object.__setattr__(CONFIG, "data_dir", str(tmp_path))
     CONFIG.sessions_dir.mkdir(parents=True, exist_ok=True)
     os.environ[PROJECTS_ROOT_ENV] = str(tmp_path / "projects-utf8")
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     session = Session.create("utf8 task")
-    Agent.SCRATCH_ROOT = str(session.scratch_root)
-    Agent.WORKSPACE_ROOT = str(session.project_dir)
+    current_org().scratch_root = str(session.scratch_root)
+    current_org().workspace_root = str(session.project_dir)
 
     worker = Agent(name="W", role_type="worker", system_prompt="...")
     write = REGISTRY.dispatcher("write_workspace")
@@ -338,10 +339,10 @@ async def test_overwrite_after_read_warns(tmp_path: Path) -> None:
     object.__setattr__(CONFIG, "data_dir", str(tmp_path))
     CONFIG.sessions_dir.mkdir(parents=True, exist_ok=True)
     os.environ[PROJECTS_ROOT_ENV] = str(tmp_path / "projects-warn")
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
     session = Session.create("warn task")
-    Agent.SCRATCH_ROOT = str(session.scratch_root)
-    Agent.WORKSPACE_ROOT = str(session.project_dir)
+    current_org().scratch_root = str(session.scratch_root)
+    current_org().workspace_root = str(session.project_dir)
 
     worker = Agent(name="W", role_type="worker", system_prompt="...")
     write = REGISTRY.dispatcher("write_workspace")
@@ -386,19 +387,19 @@ async def test_overwrite_after_read_warns(tmp_path: Path) -> None:
 async def test_ui_sees_ceo(tmp_path: Path) -> None:
     """Agents can exist before the web UI's view model sees their spawn
     events (e.g. a browser connects late, or the bus dropped events). The
-    snapshot path seeds them from Agent.REGISTRY; without it the CEO would
+    snapshot path seeds them from current_org().agents; without it the CEO would
     be invisible and the first manager would become the de-facto root.
     """
     object.__setattr__(CONFIG, "data_dir", str(tmp_path))
     CONFIG.sessions_dir.mkdir(parents=True, exist_ok=True)
     os.environ[PROJECTS_ROOT_ENV] = str(tmp_path / "projects-tui")
-    Agent.REGISTRY.clear()
+    current_org().agents.clear()
 
     # Spin up a CEO + manager + worker, then build the view model
     # AFTERWARDS, as when a browser connects late.
     session = Session.create("tui ceo task")
-    Agent.SCRATCH_ROOT = str(session.scratch_root)
-    Agent.WORKSPACE_ROOT = str(session.project_dir)
+    current_org().scratch_root = str(session.scratch_root)
+    current_org().workspace_root = str(session.project_dir)
     ceo = Agent(name="CEO", role_type="ceo", system_prompt="...")
     mgr = Agent(
         name="VisualsPolishManager",
@@ -424,7 +425,7 @@ async def test_ui_sees_ceo(tmp_path: Path) -> None:
     assert vm.root_id is None
     assert vm.agents == {}
 
-    vm.seed_from_registry(Agent.REGISTRY)
+    vm.seed_from_registry(current_org().agents)
     assert vm.root_id == ceo.id
     assert ceo.id in vm.agents
     assert mgr.id in vm.agents
@@ -433,7 +434,7 @@ async def test_ui_sees_ceo(tmp_path: Path) -> None:
     assert vm.agents[mgr.id].children_ids == [worker.id]
     assert vm.agents[worker.id].parent_id == mgr.id
     # Idempotent on re-call -- doesn't double-link
-    vm.seed_from_registry(Agent.REGISTRY)
+    vm.seed_from_registry(current_org().agents)
     assert vm.agents[ceo.id].children_ids == [mgr.id]
 
     print("[ui_sees_ceo] OK")

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -135,20 +136,48 @@ class JSONLEventLogger:
 def read_events(path: Path) -> list[dict]:
     """Read every event from a session log. Tolerates partial last lines.
 
-    Streams line-by-line rather than slurping the whole file into memory
-    so a long-running session (potentially hundreds of MBs of events.jsonl
-    when `max_turns_per_agent=1000`) doesn't OOM stats.compute.
+    Holds them all in memory: for anything that can grow (a long session's
+    log runs to hundreds of MB) use `iter_events` instead.
     """
+    return [row for _end, row in iter_events(path)]
+
+
+def parse_row(raw_line: bytes) -> dict | None:
+    """One log line as an event, or None (blank, cut off, or not an event).
+    A row cut off mid-write can never parse: rows are JSON objects."""
+    line = raw_line.strip()
+    if not line:
+        return None
+    try:
+        row = json.loads(line)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return row if isinstance(row, dict) else None
+
+
+def iter_events(
+    path: Path, start: int = 0, limit: int | None = None
+) -> Iterator[tuple[int, dict]]:
+    """Stream (end offset, event) pairs from byte offset `start`, at most
+    `limit` of them. Only complete rows are read: a last line the logger is
+    still writing (no newline, not a whole JSON object yet) ends the
+    stream, and the offsets returned never point into it -- resuming from
+    the last one picks it up once it's complete. Other undecodable lines
+    are skipped."""
     if not path.exists():
-        return []
-    out: list[dict] = []
-    with path.open("r", encoding="utf-8") as f:
+        return
+    count = 0
+    with path.open("rb") as f:
+        f.seek(start)
+        offset = start
         for raw_line in f:
-            line = raw_line.strip()
-            if not line:
+            row = parse_row(raw_line)
+            if not raw_line.endswith(b"\n") and row is None:
+                return  # still being written
+            offset += len(raw_line)
+            if row is None:
                 continue
-            try:
-                out.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return out
+            yield offset, row
+            count += 1
+            if limit is not None and count >= limit:
+                return
