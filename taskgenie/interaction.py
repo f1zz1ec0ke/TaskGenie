@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import sys
 import threading
 import time
@@ -128,6 +129,43 @@ class PromptBroker:
                 listener(action, prompt)
             except Exception:
                 logger.warning("prompt listener raised", exc_info=True)
+
+
+def session_tag(session_id: str | None) -> str:
+    """Short handle for a session in the terminal: `#` + its id's last 4
+    characters (the id's random suffix)."""
+    return f"#{(session_id or '')[-4:]}"
+
+
+def pick_terminal_prompt(
+    prompts: list[Prompt], line: str
+) -> tuple[Prompt | None, str, str | None]:
+    """Which open prompt a typed line answers: (prompt, the line without
+    its tag, error). With several open (sessions running side by side) the
+    line must start with the session's tag -- `#a3f9 yes` -- since a
+    guess would answer the wrong session."""
+    text = line.strip()
+    tagged = re.match(r"#([0-9a-zA-Z]{4})(?:\s+|$)(.*)", text, re.DOTALL)
+    if tagged:
+        tag = f"#{tagged.group(1)}"
+        for prompt in prompts:
+            if session_tag(prompt.session_id) == tag:
+                return prompt, tagged.group(2), None
+        open_tags = ", ".join(session_tag(p.session_id) for p in prompts)
+        return (
+            None,
+            text,
+            f"No session {tag} is waiting for you (waiting: {open_tags}).",
+        )
+    if len(prompts) > 1:
+        open_tags = ", ".join(session_tag(p.session_id) for p in prompts)
+        example = f"{session_tag(prompts[0].session_id)} yes"
+        error = (
+            f"Several sessions are waiting for you ({open_tags}): start your "
+            f"answer with the session's tag, e.g. `{example}`, or answer in the web UI."
+        )
+        return None, text, error
+    return (prompts[0] if prompts else None), text, None
 
 
 def interpret_terminal_line(

@@ -59,7 +59,11 @@ def test_only_changed_agents_are_rewritten(tmp_path: Path) -> None:
             kids[4]._set_status("working")
             snapshot(session, ceo)
             assert sorted(written) == sorted(
-                [agent_file_name(kids[2].id), agent_file_name(kids[4].id), "state.json"]
+                [
+                    agent_file_name(kids[2].id, session.data.save_generation),
+                    agent_file_name(kids[4].id, session.data.save_generation),
+                    "state.json",
+                ]
             ), written
         finally:
             session_module._atomic_write_text = original
@@ -73,7 +77,8 @@ def test_only_changed_agents_are_rewritten(tmp_path: Path) -> None:
         ceo.children = kids
         current_org().agents.pop(gone.id)
         snapshot(session, ceo)
-        assert not (session.agents_dir / agent_file_name(gone.id)).exists()
+        prefix = agent_file_name(gone.id, 0).rsplit("-g", 1)[0]
+        assert not any(f.name.startswith(prefix) for f in session.agents_dir.iterdir())
 
         loaded = Session.load(session.session_id)
         assert set(loaded.data.agents) == {ceo.id, *(k.id for k in kids)}
@@ -145,7 +150,7 @@ def test_format_one_sessions_still_load_and_convert(tmp_path: Path) -> None:
 
 def test_agent_file_names_are_safe() -> None:
     for aid in ("CEO-abc123", "../../etc-1", "a/b\\c:d-2", "x" * 300):
-        name = agent_file_name(aid)
+        name = agent_file_name(aid, 12)
         assert (
             "/" not in name
             and "\\" not in name
@@ -153,7 +158,10 @@ def test_agent_file_names_are_safe() -> None:
             and ".." not in name
         )
         assert name.endswith(".json") and len(name) < 90
-    assert agent_file_name("a/b-1") != agent_file_name("a_b-1"), "no collisions"
+    assert agent_file_name("a/b-1", 1) != agent_file_name("a_b-1", 1), "no collisions"
+    assert agent_file_name("a-1", 1) != agent_file_name("a-1", 2), (
+        "a save never overwrites"
+    )
     print("[agent_file_names_are_safe] OK")
 
 

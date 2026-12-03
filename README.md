@@ -163,7 +163,7 @@ from the card in the browser (or type it in the terminal). Commands:
 
 ./.taskgenie/sessions/<auto-id>/       ← session metadata
   state.json                           ← for --resume (plus an index of agents)
-  agents/                              ← one file per agent
+  agents/                              ← one file per agent (per save that changed it)
   events.jsonl                         ← event log (also drives replay)
   view.json                            ← checkpoint of the web view
   final.md, final.html, final.json     ← artifacts
@@ -189,7 +189,7 @@ full list with comments. Key vars:
 | `TASKGENIE_MAX_DEPTH` | `8` | Max hierarchy depth |
 | `TASKGENIE_MAX_TURNS` | `1000` | Max LLM turns per agent |
 | `TASKGENIE_MAX_CONCURRENT_LLM` | `2` | Requests in flight at the model server: set it to the server's parallel slots. The rest wait in TaskGenie's queue, CEO / managers / compactions first |
-| `TASKGENIE_PRIORITY_SLOTS` | a quarter of the slots | Slots only the CEO, managers and compactions may use (`-1` = auto: 8 slots → 2) |
+| `TASKGENIE_PRIORITY_SLOTS` | a quarter of the slots | Slots only the CEO, managers and compactions may use (`-1` = auto: 8 slots → 2; under 4 slots → none, and leads only go first in the queue) |
 | `TASKGENIE_MAX_CONCURRENT_SYSTEM_LLM` | `1` | Most Archivist compactions at once |
 | `TASKGENIE_MAX_SESSIONS` | `3` | Sessions `--serve` runs at once (they share the model queue) |
 | `TASKGENIE_STREAM` | `true` | Stream replies (powers the live view); turn off if your server's streaming is broken |

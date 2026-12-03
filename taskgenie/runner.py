@@ -423,6 +423,18 @@ class SessionRunner:
             **detail,
         )
 
+    async def _save(self) -> None:
+        """Save the session. A failure (a full disk, a file held open) is
+        reported, not fatal: nothing is marked saved, so the next save
+        writes it all again."""
+        try:
+            await save_snapshot(self.session, self.ceo)
+        except OSError as e:
+            logger.warning("saving %s failed", self.session.session_id, exc_info=True)
+            self.notice(
+                f"Couldn't save the session ({e}); will retry at the next save.", "warn"
+            )
+
     def notice(self, text: str, level: str = "info") -> None:
         self._publish("session", notice=text, level=level)
         if not self.options.headless:
@@ -448,7 +460,7 @@ class SessionRunner:
                 self._err("interrupted")
             else:
                 self.console.print("[yellow]interrupted[/]")
-            await save_snapshot(self.session, self.ceo)
+            await self._save()
             self.phase("interrupted")
             if self.options.json_output:
                 emit_json_result("error", error="interrupted")
@@ -461,7 +473,7 @@ class SessionRunner:
             # cancel above, and anything done at the last prompt (a fire, a
             # message) happened after the turn's own save.
             try:
-                await save_snapshot(self.session, self.ceo)
+                await self._save()
             except Exception:
                 logger.warning("final session save failed", exc_info=True)
 
@@ -492,7 +504,7 @@ class SessionRunner:
                     return 0
                 last_followup = nxt
                 self.session.mark_followup(nxt)
-                await save_snapshot(self.session, self.ceo)
+                await self._save()
                 message = build_followup_message(nxt)
                 continue
 
@@ -504,7 +516,7 @@ class SessionRunner:
                         "context": result.context,
                     }
                 )
-                await save_snapshot(self.session, self.ceo)
+                await self._save()
                 if self.options.headless:
                     return await self._headless_needs_input(
                         f"CEO asked a question (not supported in headless mode): "
@@ -522,7 +534,7 @@ class SessionRunner:
                 if answer is None:
                     return await self._abandon(result.partial_progress)
                 self.session.mark_answer(answer)
-                await save_snapshot(self.session, self.ceo)
+                await self._save()
                 message = build_answer_message(answer)
                 continue
 
@@ -534,7 +546,7 @@ class SessionRunner:
                         "partial_progress": result.partial_progress,
                     }
                 )
-                await save_snapshot(self.session, self.ceo)
+                await self._save()
                 if self.options.headless:
                     return await self._headless_needs_input(
                         f"CEO is blocked: {result.reason or '(no reason)'} "
@@ -552,7 +564,7 @@ class SessionRunner:
                 if guidance is None:
                     return await self._abandon(result.partial_progress)
                 self.session.mark_unblock(guidance)
-                await save_snapshot(self.session, self.ceo)
+                await self._save()
                 message = build_unblock_message(
                     guidance, current_tool_diff(self.session)
                 )
@@ -561,7 +573,7 @@ class SessionRunner:
             # exhausted / error
             error = result.error or result.kind or "(unknown)"
             self.session.mark_error(error)
-            await save_snapshot(self.session, self.ceo)
+            await self._save()
             if self.options.json_output:
                 emit_json_result("error", error=error)
             if self.options.headless:
@@ -581,7 +593,7 @@ class SessionRunner:
                 return 1
             last_followup = nxt
             self.session.mark_followup(nxt)
-            await save_snapshot(self.session, self.ceo)
+            await self._save()
             message = build_followup_message(nxt)
 
     async def _run_ceo(self, message: str) -> RunResult:
@@ -604,7 +616,7 @@ class SessionRunner:
         report = result.report or ""
         self.last_report = report
         self.session.mark_done(report)
-        await save_snapshot(self.session, self.ceo)
+        await self._save()
         readme = write_project_readme(self.session, report)
         stats_dict = await self._stats_dict()
         paths: dict[str, Any] = {}
@@ -680,7 +692,7 @@ class SessionRunner:
                 return last_followup
             if text == "/reset":
                 fired = await reset_team(self.session, self.ceo)
-                await save_snapshot(self.session, self.ceo)
+                await self._save()
                 notice = (
                     f"/reset: fired {fired} subordinate agents. Workspace preserved."
                 )
@@ -735,7 +747,7 @@ class SessionRunner:
                 self.console.print("[yellow]Resume cancelled.[/]")
                 return None
             self.session.mark_answer(answer)
-            await save_snapshot(self.session, self.ceo)
+            await self._save()
             message = build_answer_message(answer)
         elif plan.kind == "followup":
             followup = await self._followup_loop(
@@ -747,7 +759,7 @@ class SessionRunner:
                 self.console.print("[dim]Nothing changed.[/]")
                 return None
             self.session.mark_followup(followup)
-            await save_snapshot(self.session, self.ceo)
+            await self._save()
             message = build_followup_message(followup)
         else:
             self.phase("blocked")
@@ -756,7 +768,7 @@ class SessionRunner:
                 self.console.print("[yellow]Resume cancelled.[/]")
                 return None
             self.session.mark_unblock(guidance)
-            await save_snapshot(self.session, self.ceo)
+            await self._save()
             message = build_unblock_message(guidance, plan.tool_diff)
 
         note = interrupted_resume_note(self.ceo)
@@ -768,7 +780,7 @@ class SessionRunner:
 
     async def _abandon(self, partial_progress: str) -> int:
         self.session.mark_abandoned()
-        await save_snapshot(self.session, self.ceo)
+        await self._save()
         self.phase("ended", outcome="abandoned")
         self.console.print("[yellow]Task abandoned (state saved).[/]")
         if partial_progress:
@@ -779,7 +791,7 @@ class SessionRunner:
     async def _headless_needs_input(self, error: str) -> int:
         self._err(error)
         self.session.mark_abandoned()
-        await save_snapshot(self.session, self.ceo)
+        await self._save()
         if self.options.json_output:
             emit_json_result("error", error=error)
         return 2
@@ -927,6 +939,8 @@ class SessionManager:
         """Resume `session_id` (latest when None). Raises FileNotFoundError /
         ValueError if it can't be loaded, RuntimeError if it's running."""
         if session_id:
+            # Before loading: a running session's files are being written.
+            self._check_capacity(session_id)
             session = Session.load(session_id)
         else:
             latest = Session.load_latest()

@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import shutil
 import sys
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,13 @@ from rich.text import Text
 from taskgenie import stats as stats_module
 from taskgenie import terminal
 from taskgenie.config import CONFIG, setup_logging
-from taskgenie.interaction import PromptBroker, TerminalInput, interpret_terminal_line
+from taskgenie.interaction import (
+    PromptBroker,
+    TerminalInput,
+    interpret_terminal_line,
+    pick_terminal_prompt,
+    session_tag,
+)
 from taskgenie.mcp_client import MCPClient
 from taskgenie.runner import RunOptions, SessionManager
 from taskgenie.session import Session
@@ -194,18 +201,34 @@ async def _start_web(
 
 
 def _wire_terminal(
-    console: Console, manager: SessionManager, broker: PromptBroker, urls: list[str]
-) -> None:
-    """Show prompts in the terminal and accept answers typed there."""
+    console: Console,
+    manager: SessionManager,
+    broker: PromptBroker,
+    urls: list[str],
+    *,
+    read_stdin: bool = True,
+) -> Callable[[str | None], None]:
+    """Show prompts in the terminal and accept answers typed there. Returns
+    the line handler (tests feed it lines; `read_stdin=False` skips the
+    stdin thread)."""
     url = urls[0].split("?", 1)[0] if urls else None
+
+    def label(prompt: Any) -> str | None:
+        """With several sessions running, say whose prompt this is."""
+        if len(manager.running()) <= 1:
+            return None
+        active = manager.get(prompt.session_id)
+        task = active.session.data.task if active is not None else ""
+        short = task if len(task) <= 50 else task[:49] + "…"
+        return f"{session_tag(prompt.session_id)} {short}".strip()
 
     def on_prompt(action: str, prompt: Any) -> None:
         if action == "open":
-            terminal.print_prompt(console, prompt, url)
+            terminal.print_prompt(console, prompt, url, session_label=label(prompt))
 
     def on_line(line: str | None) -> None:
-        pending = broker.pending
-        if pending is None:
+        prompts = broker.prompts()
+        if not prompts:
             if line is None or not line.strip():
                 return
             latest = manager.latest
@@ -220,14 +243,26 @@ def _wire_terminal(
                 )
             )
             return
-        resolves, reply = interpret_terminal_line(pending, line)
+        if line is None:
+            # stdin closed: with one prompt that's "abandon / end"; with
+            # several there's no telling which was meant.
+            if len(prompts) == 1:
+                broker.reply(prompts[0].id, None)
+            return
+        target, text, error = pick_terminal_prompt(prompts, line)
+        if target is None:
+            console.print(Text(error or "", style="yellow"))
+            return
+        resolves, reply = interpret_terminal_line(target, text)
         if not resolves:
             console.print(Text("(type an answer, or use the web UI)", style="dim"))
             return
-        broker.reply(pending.id, reply)
+        broker.reply(target.id, reply)
 
     broker.add_listener(on_prompt)
-    TerminalInput(on_line).start()
+    if read_stdin:
+        TerminalInput(on_line).start()
+    return on_line
 
 
 def _version() -> str:

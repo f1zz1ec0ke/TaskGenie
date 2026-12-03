@@ -100,7 +100,9 @@ Two storage zones per session:
   `events.SESSION_ID` context variable, which a session's task sets.
   Code that emits on a session's behalf from *another* task (e.g. a web
   command handler) must set `SESSION_ID` around the call (see
-  `WebHub._agent_command`), or its events are untagged.
+  `WebHub._agent_command`), or its events are untagged -- and an
+  untagged event belongs to no session: the session logs, the narrator
+  and the web hub all drop it.
 
 - **Agents belong to an org.** A session's agents live in its
   `org.Org` (`agent.org.agents`), never in a process-wide registry:
@@ -117,8 +119,10 @@ Two storage zones per session:
   the queue only works if it sees everything.
 
 - **Saving inside a running session is async.** Use
-  `runner.save_snapshot` (`Session.save_async`), not the blocking
-  `snapshot`: with hundreds of agents the writes take seconds.
+  `SessionRunner._save` (`Session.save_async`), not the blocking
+  `snapshot`: with hundreds of agents the writes take seconds. Agent
+  files are only ever written under new names; `state.json` is the
+  commit point. Don't write into `agents/` any other way.
 
 - **Never put tokens on the bus.** Streaming pieces go through
   `live.LIVE`; the bus is bounded and every bus event is written to

@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from taskgenie.event_logger import iter_events, parse_row
-from taskgenie.session import Session, _atomic_write_json
+from taskgenie.session import Session, _atomic_write_json, read_text_shared
 from taskgenie.viewmodel import ViewModel
 
 logger = logging.getLogger(__name__)
@@ -161,7 +161,7 @@ def _info(session: Session) -> dict[str, Any]:
 def _load_checkpoint(session: Session, idx: EventIndex) -> tuple[ViewModel, int] | None:
     """(view, row it covers up to) from view.json, if usable."""
     try:
-        raw = json.loads(session.view_path.read_text(encoding="utf-8"))
+        raw = json.loads(read_text_shared(session.view_path))
     except FileNotFoundError:
         return None
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):

@@ -115,6 +115,37 @@ way:
   in the new streaming reader; a complete JSON row is accepted, a
   half-written one waits.
 
+An independent review of the round then found (reproduced, except where
+noted; regression tests in `tests/test_review_web2.py`):
+
+- **W21. A cancelled `save_async` released its lock while its thread kept
+  writing**, so a Stop during a big save let the next save run alongside
+  it, and the older one could finish last and delete the newer one's
+  files. A cancelled save now waits for its write before re-raising, and
+  writes are ordered by generation (an older save never lands after a
+  newer one).
+- **W22. On Windows, replacing state.json while a web request read it
+  failed** ("Access is denied"), crashing the session (and 500-ing the
+  request). Replaces and reads retry briefly, readers share delete, and a
+  failed save is now a notice, not a crash.
+- **W23. Resuming a session again while its view was still rebuilding
+  lost events** (the first load took the second's held events). A load
+  only installs its view if it's still the newest one.
+- **W24. With several sessions waiting, the terminal answered whichever
+  prompt opened last**, and its panels didn't say whose they were. Panels
+  carry the session's tag; an ambiguous answer must start with it.
+- **W25. A crash mid-save could mix two saves** (agent files replaced in
+  place before state.json; reasoning only). Agent files now go to new
+  generation-named files and state.json is the commit point.
+- **W26. Loading could silently lose agents** (an unreadable agent file
+  was skipped, then deleted by the next save) and resuming a running
+  session read its files while they were being written (reasoning only).
+  Both now fail loudly / are refused first; saving a session loaded
+  without its agents is refused.
+- **W27. Untagged events were written into every running session's log**
+  (and the hub showed them in the newest session). An untagged event now
+  belongs to no session.
+
 **Round four (branch `fix/cancellation-compaction-resume`):** whole-
 system review focused on runtime semantics (cancellation, long runs,
 resume). Every item below was reproduced with a scripted LLM before

@@ -185,6 +185,7 @@ class WebHub:
         if event == "starting":
             vm = self.open_view(sid, _info(session))
             vm.phase = "running"
+            self._loading.pop(sid, None)  # an older load of it is now stale
             try:
                 size = session.events_path.stat().st_size
             except FileNotFoundError:
@@ -195,8 +196,9 @@ class WebHub:
                 # the log written so far -- in a thread, it can be big. Its
                 # new events are held until then; they're past `size`, so
                 # nothing is applied twice.
-                self._loading[sid] = []
-                self._spawn(self._load_view(session, size))
+                held: list[Event] = []
+                self._loading[sid] = held
+                self._spawn(self._load_view(session, size, held))
             for conn in self.conns:
                 if conn.session_id == sid or conn.follow_latest:
                     conn.session_id = sid
@@ -214,18 +216,24 @@ class WebHub:
         self._background.add(task)
         task.add_done_callback(self._background.discard)
 
-    async def _load_view(self, session: Session, size: int) -> None:
+    async def _load_view(self, session: Session, size: int, held: list[Event]) -> None:
+        """Rebuild a resumed session's view from its log (up to `size`),
+        then apply the live events `held` back meanwhile. If the session was
+        started again before this finished, a newer load owns the view and
+        this one's result is dropped."""
         sid = session.session_id
         try:
             vm, _rows = await asyncio.to_thread(build_view, session, end_offset=size)
         except Exception:
             logger.warning("could not rebuild the view of %s", sid, exc_info=True)
             vm = ViewModel(sid)
+        if self._loading.get(sid) is not held:
+            return  # superseded by a newer start of this session
+        del self._loading[sid]
         vm.info = _info(session)
         vm.restarted()
         vm.phase = "running"
         vm.prompt = None
-        held = self._loading.pop(sid, [])
         if self.views.get(sid) is None:
             return  # pruned meanwhile
         self.views[sid] = vm
@@ -280,10 +288,9 @@ class WebHub:
         assert self._queue is not None
         while True:
             event = await self._queue.get()
+            # Untagged events (emitted outside any session's task) belong to
+            # no session: they're dropped here, as the session logs do.
             vm = self.views.get(event.session_id) if event.session_id else None
-            if vm is None and event.session_id is None:
-                # Untagged (emitted outside any session's task): the newest.
-                vm = self.view(self.latest_session_id)
             if vm is None:
                 continue
             held = self._loading.get(vm.session_id or "")

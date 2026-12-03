@@ -547,6 +547,8 @@ async def test_events_are_tagged_with_their_session(tmp_path: Path) -> None:
     logger.start()
     BUS.publish(Event("narrate", "a", "A", data={"text": "mine"}, session_id="s1"))
     BUS.publish(Event("narrate", "a", "A", data={"text": "other"}, session_id="s0"))
+    # Untagged: nobody's. With several sessions it would land in every log.
+    BUS.publish(Event("narrate", "a", "A", data={"text": "nobody"}, session_id=None))
     await logger.drain()
     await logger.stop()
     rows = read_events(path)

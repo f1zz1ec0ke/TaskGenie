@@ -190,8 +190,11 @@ def print_banner(
     console.print(Panel(body, title=title, border_style="cyan", expand=False))
 
 
-def print_prompt(console: Console, prompt: Prompt, url: str | None) -> None:
-    """Show an open prompt and how to answer it."""
+def print_prompt(
+    console: Console, prompt: Prompt, url: str | None, session_label: str | None = None
+) -> None:
+    """Show an open prompt and how to answer it. `session_label` (several
+    sessions running) names the session the prompt belongs to."""
     data = prompt.data
     body = Text()
     if prompt.kind == "question":
@@ -229,6 +232,12 @@ def print_prompt(console: Console, prompt: Prompt, url: str | None) -> None:
         body.append("Type a follow-up task, or one of: ", style="dim")
         body.append(" ".join(c for c in data.get("commands", []) or []), style="cyan")
         hint = ""
+    if session_label:
+        title = f"{title} · {session_label}"
+        hint = (
+            f"{hint} Several sessions are running: start your answer with "
+            f"{session_label.split()[0]}."
+        ).strip()
     console.print(Rule(style=style))
     console.print(Panel(body, title=title, border_style=style))
     tail = f"Answer here or in the browser{f' ({url})' if url else ''}."

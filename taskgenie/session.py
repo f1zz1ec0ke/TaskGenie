@@ -31,11 +31,15 @@ import logging
 import os
 import re
 import secrets
+import sys
 import tempfile
+import threading
+import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from taskgenie.config import CONFIG
 from taskgenie.tools.registry import REGISTRY
@@ -49,6 +53,8 @@ VIEW_FILE = "view.json"
 STATE_FORMAT = 2
 PROJECTS_ROOT_ENV = "TASKGENIE_PROJECTS_DIR"
 DEFAULT_PROJECTS_ROOT = "TaskGenie"
+
+_T = TypeVar("_T")
 
 
 def make_session_id(task: str) -> str:
@@ -115,6 +121,7 @@ def _unique_project_dir(name: str) -> Path:
 class _PreparedSave:
     """A save serialized at one moment, ready to be written anywhere."""
 
+    generation: int
     files: list[tuple[str, str, Any]]  # (agents/ file name, json, fingerprint)
     ids: dict[str, str]  # agents/ file name -> agent id, for every agent
     state: str  # state.json
@@ -147,6 +154,8 @@ class SessionData:
     # agent id -> {file, name, role_type, status, parent_id, tokens}
     agent_index: dict[str, dict[str, Any]] = field(default_factory=dict)
     state_format: int = 1
+    # Bumped by every save; names the agent files that save wrote.
+    save_generation: int = 0
 
     def add_history(self, entry: HistoryEntry) -> None:
         self.history.append(asdict(entry))
@@ -165,6 +174,11 @@ class Session:
         self._saved_fingerprints: dict[str, Any] = {}
         self._fingerprints: dict[str, Any] | None = None
         self._save_lock = asyncio.Lock()
+        self._write_lock = threading.Lock()
+        self._written_generation = 0
+        # False for a session loaded without its agent files: saving it
+        # would write an empty agent index.
+        self._agents_loaded = True
 
     @property
     def session_id(self) -> str:
@@ -245,7 +259,7 @@ class Session:
         if not path.exists():
             raise FileNotFoundError(f"no session: {session_id}")
         try:
-            raw = json.loads(path.read_text())
+            raw = json.loads(_read_text(path))
         except json.JSONDecodeError as e:
             raise ValueError(
                 f"Session {session_id} has a corrupt state.json: {e}"
@@ -267,13 +281,21 @@ class Session:
         session = cls(data)
         if unknown:
             session._unknown_fields_on_load = unknown
+        session._written_generation = data.save_generation
         if data.state_format >= 2:
             data.agents = {}
+            session._agents_loaded = agents
             if agents:
                 for aid in data.agent_index:
                     loaded = session.load_agent(aid)
-                    if loaded is not None:
-                        data.agents[aid] = loaded
+                    if loaded is None:
+                        # Resuming without it would drop it for good (the
+                        # next save forgets it): refuse instead.
+                        raise ValueError(
+                            f"Session {session_id}: agent {aid} can't be read "
+                            f"from {AGENTS_DIR}/"
+                        )
+                    data.agents[aid] = loaded
         logger.info(
             f"Session {session.session_id} loaded ({len(data.agent_index or data.agents)} agents)"
         )
@@ -289,7 +311,7 @@ class Session:
             return None
         path = self.agents_dir / entry.get("file", "")
         try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
+            loaded = json.loads(_read_text(path))
         except (OSError, json.JSONDecodeError):
             logger.warning(
                 f"Session {self.session_id}: can't read {path}", exc_info=True
@@ -315,7 +337,7 @@ class Session:
             if not state.exists():
                 continue
             try:
-                d = json.loads(state.read_text())
+                d = json.loads(_read_text(state))
             except (json.JSONDecodeError, OSError):
                 continue
             # Format 2 keeps a summary per agent in the index; format 1 has
@@ -345,22 +367,47 @@ class Session:
 
     def save(self) -> None:
         """Write the agents that changed since the last save, then state.json
-        (with the agent index). An agent file that's missing is rewritten
-        regardless of its fingerprint; files of agents no longer in the
-        session (a /reset fires them) are removed."""
+        (with the agent index). Changed agents go to new files (named after
+        this save's generation), so state.json -- replaced last -- is the
+        commit point: a crash mid-save leaves the previous save whole.
+        Files no longer referenced are removed afterwards."""
         self._write(self._prepare())
 
     async def save_async(self) -> None:
         """`save`, with the disk writes (one fsync per changed agent: with
         hundreds of agents, seconds) in a thread. What's written is
         serialized here first, so it's this moment's state even if agents
-        keep working while it's written."""
+        keep working while it's written. Cancelling waits for the write in
+        flight to finish before re-raising: a half-cancelled save must not
+        overlap the next one."""
         prepared = self._prepare()
         async with self._save_lock:
-            await asyncio.to_thread(self._write, prepared)
+            write = asyncio.ensure_future(asyncio.to_thread(self._write, prepared))
+            cancelled = False
+            while not write.done():
+                try:
+                    await asyncio.shield(write)
+                except asyncio.CancelledError:
+                    cancelled = True
+                except Exception:  # noqa: BLE001 -- surfaced by write.result() below
+                    break
+            if cancelled:
+                if not write.cancelled() and write.exception() is not None:
+                    logger.warning(
+                        "save of %s failed", self.session_id, exc_info=write.exception()
+                    )
+                raise asyncio.CancelledError
+            write.result()
 
     def _prepare(self) -> _PreparedSave:
+        if not self._agents_loaded:
+            raise RuntimeError(
+                f"session {self.session_id} was loaded without its agents; "
+                "saving it would drop them"
+            )
         logger.debug(f"Saving session {self.session_id}")
+        self.data.save_generation += 1
+        generation = self.data.save_generation
         self.data.last_saved_at = _dt.datetime.now().isoformat(timespec="seconds")
         self.data.tool_signature = {
             "management": REGISTRY.signature("management"),
@@ -375,8 +422,7 @@ class Session:
         files: list[tuple[str, str, Any]] = []  # (file name, json, fingerprint)
         for aid, agent in self.data.agents.items():
             entry = {
-                "file": self.data.agent_index.get(aid, {}).get("file")
-                or agent_file_name(aid),
+                "file": self.data.agent_index.get(aid, {}).get("file"),
                 "name": agent.get("name", aid),
                 "role_type": agent.get("role_type", "?"),
                 "status": agent.get("status", "?"),
@@ -384,12 +430,16 @@ class Session:
                 "prompt_tokens": agent.get("prompt_tokens", 0),
                 "completion_tokens": agent.get("completion_tokens", 0),
             }
-            index[aid] = entry
             fp = fingerprints.get(aid)
             unchanged = fp is not None and self._saved_fingerprints.get(aid) == fp
-            if unchanged and (self.agents_dir / entry["file"]).exists():
-                continue
-            files.append((entry["file"], json.dumps(agent, default=str), fp))
+            if not (
+                unchanged
+                and entry["file"]
+                and (self.agents_dir / entry["file"]).exists()
+            ):
+                entry["file"] = agent_file_name(aid, generation)
+                files.append((entry["file"], json.dumps(agent, default=str), fp))
+            index[aid] = entry
         self.data.agent_index = index
         self.data.state_format = STATE_FORMAT
         state = {
@@ -399,41 +449,55 @@ class Session:
         }
         state["agents"] = {}
         return _PreparedSave(
+            generation=generation,
             files=files,
             ids={entry["file"]: aid for aid, entry in index.items()},
             state=json.dumps(state, indent=2, default=str),
         )
 
     def _write(self, prepared: _PreparedSave) -> None:
-        self.root_dir.mkdir(parents=True, exist_ok=True)
-        self.agents_dir.mkdir(parents=True, exist_ok=True)
+        # One write at a time, and never an older save after a newer one
+        # (a sync save() and a save_async thread, or a cancelled one).
+        with self._write_lock:
+            if prepared.generation <= self._written_generation:
+                return
+            self.root_dir.mkdir(parents=True, exist_ok=True)
+            self.agents_dir.mkdir(parents=True, exist_ok=True)
 
-        def write_one(item: tuple[str, str, Any]) -> None:
-            _atomic_write_text(self.agents_dir / item[0], item[1])
+            def write_one(item: tuple[str, str, Any]) -> None:
+                _atomic_write_text(self.agents_dir / item[0], item[1])
 
-        # In parallel: each write waits on its own fsync.
-        if len(prepared.files) > 1:
-            with ThreadPoolExecutor(max_workers=8, thread_name_prefix="save") as pool:
-                list(pool.map(write_one, prepared.files))
-        elif prepared.files:
-            write_one(prepared.files[0])
-        _atomic_write_text(self.state_path, prepared.state)
-        _fsync_dir(self.agents_dir)
-        _fsync_dir(self.root_dir)
-        for stale in self.agents_dir.glob("*.json"):
-            if stale.name not in prepared.ids:
-                try:
-                    stale.unlink()
-                except OSError:
-                    logger.warning(f"could not remove {stale}", exc_info=True)
-        saved = dict(self._saved_fingerprints)
-        for name, _text, fp in prepared.files:
-            aid = prepared.ids.get(name)
-            if aid is not None and fp is not None:
-                saved[aid] = fp
-        self._saved_fingerprints = {
-            aid: fp for aid, fp in saved.items() if aid in prepared.ids.values()
-        }
+            # In parallel: each write waits on its own fsync. New names
+            # only, so nothing a reader has open is replaced.
+            if len(prepared.files) > 1:
+                with ThreadPoolExecutor(
+                    max_workers=8, thread_name_prefix="save"
+                ) as pool:
+                    list(pool.map(write_one, prepared.files))
+            elif prepared.files:
+                write_one(prepared.files[0])
+            _fsync_dir(self.agents_dir)
+            # The commit point: until this lands, the previous state.json
+            # and the files it names are untouched.
+            _atomic_write_text(self.state_path, prepared.state)
+            _fsync_dir(self.root_dir)
+            self._written_generation = prepared.generation
+            for stale in self.agents_dir.glob("*.json"):
+                if stale.name not in prepared.ids:
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        # (Windows: a reader has it open.) The next save
+                        # tries again.
+                        logger.debug(f"could not remove {stale}", exc_info=True)
+            saved = dict(self._saved_fingerprints)
+            for name, _text, fp in prepared.files:
+                aid = prepared.ids.get(name)
+                if aid is not None and fp is not None:
+                    saved[aid] = fp
+            self._saved_fingerprints = {
+                aid: fp for aid, fp in saved.items() if aid in prepared.ids.values()
+            }
 
     def snapshot_agents(
         self,
@@ -547,13 +611,78 @@ class Session:
         return "\n".join(out)
 
 
-def agent_file_name(agent_id: str) -> str:
-    """A file name for an agent's state. Agent ids carry a name the model
-    chose (`hire`), so keep only safe characters and add a hash of the id
-    so two names that sanitize alike can't collide."""
+def agent_file_name(agent_id: str, generation: int) -> str:
+    """The file an agent's state is written to by save `generation`. Agent
+    ids carry a name the model chose (`hire`), so keep only safe characters
+    and add a hash of the id so two names that sanitize alike can't
+    collide."""
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", agent_id)[:60].strip("._") or "agent"
     digest = hashlib.sha256(agent_id.encode("utf-8")).hexdigest()[:8]
-    return f"{safe}-{digest}.json"
+    return f"{safe}-{digest}-g{generation}.json"
+
+
+# Windows refuses to replace (or briefly to open) a file another handle has
+# open -- a web request reading state.json while a save replaces it. Such a
+# clash lasts milliseconds; retry through it.
+_WINDOWS_RETRIES = 12
+_RETRY_ACCESS_DENIED = os.name == "nt"
+
+
+def _retry_on_windows(op: Callable[[], _T]) -> _T:
+    for attempt in range(_WINDOWS_RETRIES):
+        try:
+            return op()
+        except PermissionError:
+            if not _RETRY_ACCESS_DENIED or attempt == _WINDOWS_RETRIES - 1:
+                raise
+            time.sleep(0.005 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
+def read_text_shared(path: Path) -> str:
+    """Read a file that a save may replace at any moment. On Windows it's
+    opened with FILE_SHARE_DELETE, so it doesn't stop the replace (Python's
+    open() doesn't share delete: a reader would make os.replace fail)."""
+    return _retry_on_windows(lambda: _read_shared(path)).decode("utf-8")
+
+
+def _read_shared(path: Path) -> bytes:
+    if sys.platform != "win32":
+        return path.read_bytes()
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    create_file = ctypes.windll.kernel32.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+    generic_read = 0x80000000
+    share_all = 0x1 | 0x2 | 0x4  # read | write | delete
+    open_existing = 3
+    handle = create_file(
+        str(path), generic_read, share_all, None, open_existing, 0x80, None
+    )
+    if handle is None or handle == wintypes.HANDLE(-1).value:
+        code = ctypes.get_last_error() or ctypes.GetLastError()
+        if code in (2, 3):  # not found
+            raise FileNotFoundError(2, "No such file or directory", str(path))
+        if code == 5:
+            raise PermissionError(13, "Access is denied", str(path))
+        raise OSError(code, f"can't open {path}")
+    fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+    with os.fdopen(fd, "rb") as f:
+        return f.read()
+
+
+_read_text = read_text_shared
 
 
 def _atomic_write_json(path: Path, obj: Any, *, indent: int | None) -> None:
@@ -581,7 +710,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
             tmp.write(text)
             tmp.flush()
             os.fsync(tmp.fileno())
-        os.replace(tmp_path, path)
+        _retry_on_windows(lambda: os.replace(tmp_path, path))
         consumed = True
     finally:
         if tmp_path and not consumed:

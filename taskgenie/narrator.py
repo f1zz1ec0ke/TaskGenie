@@ -11,7 +11,7 @@ import asyncio
 import time
 from dataclasses import dataclass, field
 
-from taskgenie.events import BUS, Event, belongs_to
+from taskgenie.events import BUS, Event
 from taskgenie.llm import LLM
 
 NARRATOR_SYSTEM_PROMPT = (
@@ -150,8 +150,10 @@ class StoryNarrator:
             BUS.unsubscribe(queue)
 
     def _take(self, event: Event) -> None:
-        if event.kind == "story" or not belongs_to(event, self.session_id):
-            return  # our own output, or another session's events
+        if event.kind == "story":
+            return  # our own output
+        if self.session_id is not None and event.session_id != self.session_id:
+            return  # another session's (or nobody's) events
         self._buf.append(event)
 
     async def _generate(self, events: list[Event]) -> str:

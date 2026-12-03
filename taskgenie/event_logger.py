@@ -14,7 +14,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from taskgenie.events import BUS, Event, belongs_to
+from taskgenie.events import BUS, Event
 
 # Cap any individual string field in an event's `data` payload to keep the
 # log line size bounded. Large tool outputs are already dump-routed to
@@ -115,7 +115,13 @@ class JSONLEventLogger:
                 except TimeoutError:
                     continue
                 try:
-                    if not belongs_to(event, self.session_id):
+                    # Only this session's events. An untagged one (emitted
+                    # outside any session's task) belongs to no session:
+                    # with several running it would land in every log.
+                    if (
+                        self.session_id is not None
+                        and event.session_id != self.session_id
+                    ):
                         continue
                     row = asdict(event)
                     if isinstance(row.get("data"), dict):
