@@ -8,7 +8,10 @@ dependencies = [
     "rich>=13.7.0",
     "pydantic>=2.7.0",
     "python-dotenv>=1.0.0",
-    "mcp>=1.0.0",
+    # mcp 2.x renamed the model fields mcp_client.py reads (Tool.inputSchema,
+    # CallToolResult.isError -> snake_case) and changed call_tool's result
+    # types; under 2.x no MCP tool registers. Pinned until mcp_client is ported.
+    "mcp>=1.0.0,<2",
 ]
 
 [project.scripts]

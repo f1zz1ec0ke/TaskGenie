@@ -78,6 +78,11 @@ class Config:
     max_depth: int = _env_int("TASKGENIE_MAX_DEPTH", 8)
     max_turns_per_agent: int = _env_int("TASKGENIE_MAX_TURNS", 1000)
     max_concurrent_llm: int = _env_int("TASKGENIE_MAX_CONCURRENT_LLM", 2)
+    # Separate cap for harness-internal LLM calls (Archivist compaction,
+    # Story Mode narrator). They get their own lane so they never queue
+    # behind agent calls, but stay bounded so N agents compacting at once
+    # can't flood a single-GPU server.
+    max_concurrent_system_llm: int = _env_int("TASKGENIE_MAX_CONCURRENT_SYSTEM_LLM", 1)
     exec_timeout_seconds: int = _env_int("TASKGENIE_EXEC_TIMEOUT", 60)
     mcp_call_timeout_seconds: int = _env_int("TASKGENIE_MCP_CALL_TIMEOUT", 60)
     # Context-window management knobs (see taskgenie/context.py + archivist.py).
@@ -112,6 +117,10 @@ class Config:
         if self.max_concurrent_llm < 1:
             errors.append(
                 f"max_concurrent_llm must be >= 1, got {self.max_concurrent_llm}"
+            )
+        if self.max_concurrent_system_llm < 1:
+            errors.append(
+                f"max_concurrent_system_llm must be >= 1, got {self.max_concurrent_system_llm}"
             )
         if self.exec_timeout_seconds < 1:
             errors.append(

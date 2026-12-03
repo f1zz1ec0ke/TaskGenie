@@ -1015,6 +1015,10 @@ async def _run_subprocess(
             *argv,
             cwd=cwd,
             env=env,
+            # No stdin. Inheriting it would hand the snippet TaskGenie's own
+            # terminal: a deliverable that calls input() would steal
+            # keystrokes from the TUI's key reader (or hang to the timeout).
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=on_posix,
@@ -1035,6 +1039,12 @@ async def _run_subprocess(
             f"[{label} TIMEOUT after {CONFIG.exec_timeout_seconds}s] "
             "process killed. Consider shorter / chunked work."
         )
+    except asyncio.CancelledError:
+        # The calling agent was stopped (Ctrl+C, fired). Kill the snippet
+        # too, or a long-running deliverable (a server, a game loop) keeps
+        # running after the agent that started it is gone.
+        _kill_proc_tree(proc, on_posix)
+        raise
 
     def _decode(b: bytes) -> str:
         try:

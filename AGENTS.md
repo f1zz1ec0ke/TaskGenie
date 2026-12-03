@@ -68,6 +68,15 @@ Two storage zones per session:
   IMMEDIATELY after opening — if you defer until after `json.dump`,
   cleanup on serialization failure won't fire.
 
+- **Never swallow your own cancellation.** `await some_task` raises
+  `CancelledError` both when *that task* was cancelled and when the
+  *awaiting* task is being cancelled (Ctrl+C, a parent firing you).
+  If you catch it to report a cancelled child, re-raise when
+  `asyncio.current_task().cancelling()` is nonzero -- otherwise the
+  agent keeps running after it was told to stop (see
+  `_tool_await_results`). If a cancellation can land while tool calls
+  are unanswered, seal the batch before re-raising.
+
 - **Bus events tagged `replay=True` are for the live TUI only.**
   `bulk_load` re-emits spawn/state/blocked on resume so the TUI can
   paint the rehydrated tree, but `stats.compute` ignores them so

@@ -17,7 +17,7 @@ from taskgenie.config import CONFIG
 from taskgenie.context import count_tokens, dump_large_tool_result, should_compact
 from taskgenie.events import BUS, Event
 from taskgenie.llm import LLM
-from taskgenie.prompts import manager_prompt, worker_prompt
+from taskgenie.prompts import NO_TOOL_CALL_NUDGE, manager_prompt, worker_prompt
 from taskgenie.result import RunResult
 from taskgenie.tools import REGISTRY
 from taskgenie.tools.work import scratch_for
@@ -25,7 +25,26 @@ from taskgenie.tools.work import scratch_for
 logger = logging.getLogger(__name__)
 
 RoleType = Literal["ceo", "manager", "worker"]
-Status = Literal["idle", "working", "done", "blocked", "fired", "exhausted", "error"]
+# "interrupted": the agent's run was cancelled from outside (Ctrl+C, its
+# parent finished without awaiting it) rather than failing. Its history is
+# sealed and intact, so a parent can `assign` it again to continue.
+Status = Literal[
+    "idle", "working", "done", "blocked", "fired", "exhausted", "error", "interrupted"
+]
+
+
+def _interrupted_tool_note(tool_name: str) -> str:
+    """Tool reply recorded when a run is cancelled mid-tool-call."""
+    note = (
+        f"[interrupted: the run was stopped while `{tool_name}` was in "
+        "progress; its effects may be partial."
+    )
+    if tool_name == "await_results":
+        note += (
+            " Task handles issued before the interruption are no longer "
+            "live; check your subordinates and `assign` them again to continue."
+        )
+    return note + "]"
 
 
 # Match real provider error wordings tightly; substring matches on
@@ -133,6 +152,21 @@ class Agent:
         }
         self.prompt_tokens: int = 0
         self.completion_tokens: int = 0
+        # (len(messages) sent, provider-reported prompt_tokens) from the
+        # last successful LLM call. Lets _maybe_compact use the real token
+        # count instead of only the chars/3 heuristic. Reset whenever
+        # `messages` is replaced rather than appended to.
+        self._usage_anchor: tuple[int, int] | None = None
+        # How many entries of `follow_ups` have already ridden along on a
+        # RunResult. Each result carries only the new ones, so a child
+        # re-assigned several times doesn't re-deliver old suggestions.
+        self._follow_ups_delivered: int = 0
+        # Task handles whose result has been returned via await_results.
+        # Results of finished-but-unread handles are persisted in
+        # `to_dict` so an interrupted session doesn't lose them.
+        self._delivered_handles: set[str] = set()
+        # Undelivered results restored from a snapshot, keyed by handle.
+        self._restored_results: dict[str, dict[str, Any]] = {}
         self.scratch_dir = scratch_for(self.id, root=Agent.SCRATCH_ROOT)
         self.workspace_dir = Agent.WORKSPACE_ROOT
         Agent.REGISTRY[self.id] = self
@@ -166,12 +200,41 @@ class Agent:
             "blocker_reason": self.blocker_reason,
             "blocker_needs": self.blocker_needs,
             "follow_ups": self.follow_ups,
+            "follow_ups_delivered": self._follow_ups_delivered,
             "read_workspace_paths": sorted(self.read_workspace_paths),
             "compaction_floor": self._compaction_floor,
             "compaction_stats": dict(self.compaction_stats),
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
+            "task_targets": dict(self.task_targets),
+            "pending_results": self._undelivered_results(),
         }
+
+    def _undelivered_results(self) -> dict[str, dict[str, Any]]:
+        """Tool payloads of finished child tasks this agent hasn't read via
+        `await_results` yet. Persisted so a Ctrl+C or crash between a
+        child finishing and the parent awaiting it doesn't throw the
+        child's report away. Cancelled tasks are skipped: that child is
+        'interrupted' and gets re-assigned instead."""
+        out = {
+            h: p
+            for h, p in self._restored_results.items()
+            if h not in self._delivered_handles
+        }
+        for h, t in self.task_assignments.items():
+            if h in self._delivered_handles or not t.done() or t.cancelled():
+                continue
+            exc = t.exception()
+            if exc is not None:
+                out[h] = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+                continue
+            r = t.result()
+            out[h] = (
+                r.to_tool_payload()
+                if isinstance(r, RunResult)
+                else {"status": "done", "report": str(r)}
+            )
+        return out
 
     @classmethod
     def _rehydrate_one(cls, d: dict[str, Any]) -> "Agent":
@@ -186,10 +249,19 @@ class Agent:
         agent.messages = d["messages"]
         agent.status = d["status"]
         agent.task_assignments = {}
-        agent.task_targets = {}
+        # Pre-round-four snapshots don't persist handles or unread results.
+        agent.task_targets = dict(d.get("task_targets", {}) or {})
+        agent._restored_results = dict(d.get("pending_results", {}) or {})
+        agent._delivered_handles = set()
+        agent._usage_anchor = None
         agent.blocker_reason = d.get("blocker_reason", "")
         agent.blocker_needs = d.get("blocker_needs", "")
         agent.follow_ups = d.get("follow_ups", [])
+        # Old snapshots predate delivery tracking; treat everything buffered
+        # so far as delivered rather than re-sending it on the next result.
+        agent._follow_ups_delivered = d.get(
+            "follow_ups_delivered", len(agent.follow_ups)
+        )
         agent.read_workspace_paths = set(d.get("read_workspace_paths", []) or [])
         # Persisted across save/resume so the R9 repeat-compact guard
         # isn't silently reset every resume. Pre-round-three snapshots
@@ -310,6 +382,26 @@ class Agent:
         """
         return RunResult(compaction_stats=dict(self.compaction_stats), **kwargs)
 
+    def _take_follow_ups(self) -> list[dict[str, Any]]:
+        """Follow-ups buffered since the last RunResult, marking them
+        delivered. `self.follow_ups` itself stays cumulative (TUI and
+        artifacts show the full list)."""
+        fresh = list(self.follow_ups[self._follow_ups_delivered :])
+        self._follow_ups_delivered = len(self.follow_ups)
+        return fresh
+
+    def _known_prompt_tokens(self) -> int:
+        """Prompt size anchored on the provider's reported `prompt_tokens`
+        for the last call, plus a heuristic for messages appended since.
+        Includes tool schemas and the provider's real tokenizer, which the
+        chars/3 heuristic over `messages` alone misses. 0 if unknown."""
+        if self._usage_anchor is None:
+            return 0
+        sent_len, prompt_tokens = self._usage_anchor
+        if sent_len > len(self.messages):
+            return 0
+        return prompt_tokens + count_tokens(self.messages[sent_len:])
+
     async def _maybe_compact(self, force: bool = False) -> bool:
         """If the message history is approaching the context window,
         hand it to the Archivist and swap in the compacted version.
@@ -339,6 +431,8 @@ class Agent:
                 self.messages,
                 CONFIG.ctx_window_tokens,
                 CONFIG.compact_at_pct,
+                tools=self.tools,
+                known_tokens=self._known_prompt_tokens(),
             ):
                 return False
             # Repeat-compaction guard: if we compacted recently and only a
@@ -405,6 +499,7 @@ class Agent:
                 outcome = "skipped"
                 return False
             self.messages = new_messages
+            self._usage_anchor = None  # history replaced; old count is stale
             self._compaction_floor = len(self.messages)
             new_messages_len = len(new_messages)
             after_tokens = count_tokens(self.messages)
@@ -501,13 +596,22 @@ class Agent:
         except BaseException as exc:
             # Without this clause, an unhandled exception bubbling out
             # of _run_loop would leave self.status='working' permanently;
-            # the parent / TUI would see the agent stuck. Transition to
-            # 'error' BEFORE re-raising so observers get a terminal
-            # state. CancelledError is intentionally re-raised: the
-            # caller (typically _tool_await_results or _run_session)
-            # owns the cancellation semantics.
+            # the parent / TUI would see the agent stuck. Transition to a
+            # terminal state BEFORE re-raising so observers see it.
+            # CancelledError is intentionally re-raised: the caller
+            # (typically _tool_await_results or _run_session) owns the
+            # cancellation semantics.
             try:
-                self._set_status("error", error=f"{type(exc).__name__}: {exc}")
+                if isinstance(exc, asyncio.CancelledError):
+                    # Stopped from outside (Ctrl+C, parent finished without
+                    # awaiting us) -- not a failure. _run_loop sealed any
+                    # open tool calls, so the history is valid and a parent
+                    # can re-assign us. A 'fired' status set by _tool_fire
+                    # before it cancelled us is kept.
+                    if self.status != "fired":
+                        self._set_status("interrupted")
+                else:
+                    self._set_status("error", error=f"{type(exc).__name__}: {exc}")
             except Exception:
                 pass  # _set_status emit failure must not mask the original
             raise
@@ -597,6 +701,12 @@ class Agent:
                     )
 
             usage = response.get("usage") or {}
+            # Anchor the real prompt size to the history length that was
+            # sent (the assistant reply isn't appended yet).
+            reported_prompt = int(usage.get("prompt_tokens", 0) or 0)
+            self._usage_anchor = (
+                (len(self.messages), reported_prompt) if reported_prompt else None
+            )
             self._emit(
                 "llm_call",
                 prompt_tokens=usage.get("prompt_tokens", 0),
@@ -634,17 +744,12 @@ class Agent:
                 if empty_turn_count >= 2:
                     self._set_status("done", report=content)
                     self._emit("complete", report=content)
-                    return self._result(kind="done", report=content or "[no output]")
-                self.messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "You did not call a tool. Continue your work by calling a tool, "
-                            "or call `complete` with your final report if you are done. "
-                            "If you cannot make progress, call `report_blocker`."
-                        ),
-                    }
-                )
+                    return self._result(
+                        kind="done",
+                        report=content or "[no output]",
+                        follow_ups=self._take_follow_ups(),
+                    )
+                self.messages.append({"role": "user", "content": NO_TOOL_CALL_NUDGE})
                 continue
             empty_turn_count = 0
 
@@ -668,7 +773,7 @@ class Agent:
                     self._emit("complete", report=report)
                     self._seal_tool_batch(tool_calls, i, "Completed.")
                     return self._result(
-                        kind="done", report=report, follow_ups=list(self.follow_ups)
+                        kind="done", report=report, follow_ups=self._take_follow_ups()
                     )
 
                 if name == "report_blocker":
@@ -690,7 +795,7 @@ class Agent:
                         reason=reason,
                         needs=needs,
                         partial_progress=partial,
-                        follow_ups=list(self.follow_ups),
+                        follow_ups=self._take_follow_ups(),
                     )
 
                 if name == "ask_user":
@@ -710,7 +815,7 @@ class Agent:
                         question=question,
                         options=list(options),
                         context=qctx,
-                        follow_ups=list(self.follow_ups),
+                        follow_ups=self._take_follow_ups(),
                     )
 
                 if name == "suggest_follow_up":
@@ -745,6 +850,24 @@ class Agent:
                 try:
                     try:
                         result = await self._execute_tool(name, args)
+                    except asyncio.CancelledError:
+                        # Stopped mid-tool (Ctrl+C, fired, parent finished
+                        # without awaiting us). Seal this call and the rest
+                        # of the batch BEFORE propagating, so the saved
+                        # history has no dangling tool_call_id and a later
+                        # re-assign / resume doesn't 400. CancelledError is
+                        # a BaseException, so the pipeline `except
+                        # Exception` below doesn't intercept it.
+                        self._seal_tool_batch(
+                            tool_calls,
+                            i,
+                            _interrupted_tool_note(name),
+                            rest_content=(
+                                "[skipped: the run was stopped before this "
+                                "tool call ran]"
+                            ),
+                        )
+                        raise
                     except Exception as e:
                         result = f"[tool_error] {type(e).__name__}: {e}"
                         self._emit("error", message=str(result))
@@ -828,6 +951,7 @@ class Agent:
         tool_calls: list[dict[str, Any]],
         finishing_index: int,
         finishing_content: str,
+        rest_content: str | None = None,
     ) -> None:
         """Append tool-result stubs for every unanswered tool_call_id when
         the run loop is about to return early on `complete` / `report_blocker`
@@ -846,6 +970,8 @@ class Agent:
             tc = tool_calls[i]
             if i == finishing_index:
                 content = finishing_content
+            elif rest_content is not None:
+                content = rest_content
             else:
                 content = f"[skipped: agent returned after `{finishing_name}` in the same turn]"
             self.messages.append(
@@ -958,7 +1084,8 @@ class Agent:
         for h in task_handles:
             t = self.task_assignments.get(h)
             if not t:
-                results[h] = {"status": "error", "error": "unknown task_handle"}
+                results[h] = self._result_for_missing_handle(h)
+                self._delivered_handles.add(h)
                 continue
             try:
                 r = await t
@@ -971,10 +1098,46 @@ class Agent:
                     }
                 )
             except asyncio.CancelledError:
+                # `await t` raises CancelledError in two situations:
+                #   1. the CHILD task was cancelled (fired, /reset): report it.
+                #   2. THIS agent's own task is being cancelled (Ctrl+C, or
+                #      our parent fired us): MUST propagate. Swallowing it
+                #      here kept the agent running -- making LLM calls,
+                #      hiring, writing files -- after it was told to stop.
+                # Task.cancelling() (3.11+) is nonzero only in case 2.
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
                 results[h] = {"status": "cancelled"}
             except Exception as e:
                 results[h] = {"status": "error", "error": f"{type(e).__name__}: {e}"}
+            self._delivered_handles.add(h)
         return results
+
+    def _result_for_missing_handle(self, handle: str) -> dict[str, Any]:
+        """Payload for a handle with no live task in this process: either a
+        result persisted before an interruption, or a handle whose task was
+        lost when the session stopped (task objects don't survive a
+        restart). The latter gets an actionable message instead of a bare
+        'unknown task_handle', since the parent's own history still
+        references it."""
+        restored = self._restored_results.get(handle)
+        if restored is not None:
+            return restored
+        target_id = self.task_targets.get(handle)
+        if target_id is None:
+            return {"status": "error", "error": "unknown task_handle"}
+        child = Agent.REGISTRY.get(target_id)
+        name = child.name if child else target_id
+        status = child.status if child else "unknown"
+        return {
+            "status": "error",
+            "error": (
+                f"task_handle {handle} is no longer live: the session was "
+                f"interrupted after it was assigned. {name} is now '{status}' "
+                "with its history intact; `assign` it again to continue."
+            ),
+        }
 
     def _tool_review(self, task_handle: str, accepted: bool, feedback: str) -> str:
         target_id = self.task_targets.get(task_handle, "?")
@@ -992,13 +1155,35 @@ class Agent:
         child = self._lookup_child(agent_id)
         if isinstance(child, str):
             return f"[error] {child}"
+        # A live run reads and appends to `child.messages` every turn;
+        # swapping the list underneath it would splice the old run's turns
+        # into the new charter's history. Check the task too, not just the
+        # status: a just-fired child is 'fired' but may still be unwinding.
+        still_running = child.status == "working" or any(
+            not t.done()
+            for h, t in self.task_assignments.items()
+            if self.task_targets.get(h) == child.id
+        )
+        if still_running:
+            return (
+                f"[error] {child.name} is still running a task; rehiring now "
+                "would swap its history mid-run. Call `await_results` on its "
+                "task_handle first, or `fire` it and hire a replacement."
+            )
         if child.role_type == "manager":
             full_prompt = manager_prompt(child.name, self.name, new_role_prompt)
         else:
             full_prompt = worker_prompt(child.name, self.name, new_role_prompt)
         child.system_prompt = full_prompt
         child.messages = [{"role": "system", "content": full_prompt}]
-        child.status = "idle"
+        # State derived from the old history resets with it. A stale
+        # compaction floor would suppress compaction until the new history
+        # outgrew the old one; stale read paths would fire lost-update
+        # warnings for files the new charter never read.
+        child._compaction_floor = 0
+        child._usage_anchor = None
+        child.read_workspace_paths = set()
+        child._set_status("idle", reason="rehired")
         self._emit("rehire", agent_id=agent_id, new_role_prompt=new_role_prompt)
         return f"Rehired {child.name} with new charter."
 
@@ -1010,12 +1195,39 @@ class Agent:
         # transition event -- the TUI tree relies on `state` events to
         # re-colour the node; without the event it appeared stuck in the
         # previous status until the next emit on that agent.
+        #
+        # Mark the whole subtree fired BEFORE cancelling anything: run()'s
+        # cancellation handler keeps an existing 'fired' status instead of
+        # overwriting it with 'interrupted'.
         child._set_status("fired", reason=reason)
+        fired_below = child._fire_descendants(f"{child.name} was fired")
         for handle, t in list(self.task_assignments.items()):
             if self.task_targets.get(handle) == child.id and not t.done():
                 t.cancel()
         self._emit("fire", agent_id=agent_id, agent_name=child.name, reason=reason)
-        return f"Fired {child.name}. Reason: {reason}"
+        msg = f"Fired {child.name}. Reason: {reason}"
+        if fired_below:
+            msg += f" ({fired_below} subordinate(s) under them were fired too.)"
+        return msg
+
+    def _fire_descendants(self, reason: str) -> int:
+        """Fire every agent below this one and cancel any of their tasks
+        still running. Returns how many agents changed to 'fired'.
+
+        Cancelling this agent's own run is not enough on its own: a manager
+        that returned 'blocked' or 'question' leaves its children running
+        (pauses don't drain), so those tasks have to be cancelled directly.
+        """
+        count = 0
+        for sub in self.children:
+            if sub.status != "fired":
+                sub._set_status("fired", reason=reason)
+                count += 1
+            count += sub._fire_descendants(reason)
+        for t in self.task_assignments.values():
+            if not t.done():
+                t.cancel()
+        return count
 
     def _lookup_child(self, agent_id: str) -> "Agent | str":
         child = Agent.REGISTRY.get(agent_id)

@@ -24,6 +24,7 @@ window by default) so the slack absorbs heuristic error.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -64,11 +65,40 @@ def count_tokens(messages: list[dict[str, Any]]) -> int:
     return (total_chars + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
 
 
-def should_compact(messages: list[dict[str, Any]], ctx_window: int, pct: float) -> bool:
-    """True if the messages exceed `pct` (0..1) of the model's context window."""
+def count_tool_tokens(tools: list[dict[str, Any]] | None) -> int:
+    """Estimate the tokens the tool schemas add to every request.
+
+    Tool schemas ride along on every LLM call (several thousand tokens for
+    the built-in worker set alone, more with MCP servers) but aren't part
+    of `messages`, so `count_tokens` alone under-counts the real prompt.
+    """
+    if not tools:
+        return 0
+    chars = len(json.dumps(tools, separators=(",", ":")))
+    return (chars + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
+
+
+def should_compact(
+    messages: list[dict[str, Any]],
+    ctx_window: int,
+    pct: float,
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    known_tokens: int = 0,
+) -> bool:
+    """True if the next request would exceed `pct` (0..1) of the model's
+    context window.
+
+    The estimate is the larger of (a) the heuristic over `messages` plus
+    the `tools` schemas and (b) `known_tokens`, a caller-supplied figure
+    anchored on the provider's reported `prompt_tokens` from the previous
+    call. Taking the max keeps the heuristic's safe-upper-bound behaviour
+    while letting a real tokenizer count win when it's higher.
+    """
     if ctx_window <= 0 or pct <= 0:
         return False
-    return count_tokens(messages) >= int(ctx_window * pct)
+    estimate = max(count_tokens(messages) + count_tool_tokens(tools), known_tokens)
+    return estimate >= int(ctx_window * pct)
 
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")

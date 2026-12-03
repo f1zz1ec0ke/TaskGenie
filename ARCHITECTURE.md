@@ -41,6 +41,7 @@ Key details:
 - **Context-length recovery**: If the LLM returns a context-window error, the loop force-compacts and retries once.
 - **Seal-on-exit**: When `complete`/`report_blocker`/`ask_user` fires mid-batch, `_seal_tool_batch` appends stub tool replies for any remaining tool calls in that batch so the message history stays valid for the API.
 - **Drain on terminal exit**: `_drain_pending_assignments` cancels in-flight child tasks when an agent reaches a terminal state (done/error/exhausted), bounded by a 2-second timeout.
+- **Cancellation**: a cancelled agent (Ctrl+C, parent finished without awaiting it) seals any open tool calls with an `[interrupted]` reply and moves to status `interrupted`, so its history stays valid and a parent can `assign` it again. `await_results` reports a cancelled *child* as `{"status": "cancelled"}` but re-raises when the awaiting agent *itself* is being cancelled (`Task.cancelling()`). `fire` marks the whole subtree `fired` and cancels every task in it.
 
 ## Event system
 
@@ -64,7 +65,7 @@ Two mechanisms keep agents from blowing the context window (`context.py` + `arch
 **Large tool output dumping** -- `dump_large_tool_result` writes any tool response larger than `dump_tool_output_above_bytes` (default 128KB) to chunk files in the agent's scratch dir, replacing the in-memory message with a pointer string. The agent can retrieve the full text later via `read_file`.
 
 **Archivist compaction** -- When the threshold is crossed, `compact_messages` (`archivist.py`) splits the message history into three bands:
-1. **Head**: system prompt + original task (preserved verbatim)
+1. **Head**: system prompt + original task (preserved verbatim). If the most recent instruction (a later assignment, USER FOLLOW-UP / ANSWER / UNBLOCK) would fall in the middle band, it is kept verbatim inside the summary message.
 2. **Middle**: everything between head and recent (summarized)
 3. **Recent**: last `compact_keep_recent` messages (preserved verbatim, snapped forward to avoid orphaning tool_call_ids)
 
@@ -79,7 +80,7 @@ Each session lives at `.taskgenie/sessions/<id>/` with two files:
 - **`state.json`** -- Full snapshot: `SessionData` (task, status, history) + serialized agent tree (`Agent.to_dict()` for every agent in `REGISTRY`) + tool signature hashes. Written atomically via `tempfile` + `os.replace` + `fsync`.
 - **`events.jsonl`** -- Append-only event log written by `JSONLEventLogger`. Used for post-run stats computation, not for replay.
 
-Snapshots happen at quiescent points: after the CEO's `run()` returns (done, blocked, question, error). On resume (`--resume`), `Agent.bulk_load` rehydrates the agent tree and re-emits spawn/state events tagged `replay=True` so the TUI can paint the restored hierarchy while the event logger can ignore replays.
+Snapshots happen at quiescent points: after the CEO's `run()` returns (done, blocked, question, error), and on Ctrl+C. Running tasks don't survive a restart, so each agent persists its `task_targets` (handle -> child) and the payloads of finished-but-unread child results (`pending_results`). After resume, `await_results` returns a persisted result, or explains that a handle's task was lost and the child (now `interrupted`, history intact) should be re-assigned. The resumed CEO is told which direct reports were interrupted. On resume (`--resume`), `Agent.bulk_load` rehydrates the agent tree and re-emits spawn/state events tagged `replay=True` so the TUI can paint the restored hierarchy while the event logger can ignore replays.
 
 User-facing deliverables live separately at `./TaskGenie/<project>/`. The CEO's report is also written there as `README.md`.
 
@@ -113,7 +114,8 @@ The terminal UI (`tui.py`) is built on Rich's `Live` layout, refreshing at 8 fps
 
 `LLM` (`llm.py`) is a singleton `LMStudioClient` wrapping `AsyncOpenAI`. It talks to any OpenAI-compatible endpoint (LM Studio, Anthropic, OpenAI, etc.) configured via `TASKGENIE_BASE_URL` and `TASKGENIE_API_KEY`.
 
-- **Concurrency**: An `asyncio.Semaphore` (default 2) throttles concurrent agent LLM calls so fan-out from a manager hiring N workers doesn't overwhelm the model server. The Archivist and StoryNarrator bypass the semaphore (`bypass_semaphore=True`) so compaction never deadlocks against normal agent work.
+- **Concurrency**: Two lanes. An agent semaphore (`TASKGENIE_MAX_CONCURRENT_LLM`, default 2) throttles agent LLM calls so fan-out from a manager hiring N workers doesn't overwhelm the model server. The Archivist and StoryNarrator pass `bypass_semaphore=True`, which routes them through a separate system semaphore (`TASKGENIE_MAX_CONCURRENT_SYSTEM_LLM`, default 1): compaction never queues behind agent work, and many agents compacting at once stay bounded.
+- **Message shape**: adjacent plain-text `user` messages are merged at the API boundary (`coalesce_user_turns`) for chat templates that require strict user/assistant alternation. Stored history is unchanged.
 - **Retry**: Up to 3 retries with exponential backoff + jitter for transient errors (`APITimeoutError`, `APIConnectionError`, `InternalServerError`, `RateLimitError`).
 - **Multi-model**: Per-role model overrides via `TASKGENIE_CEO_MODEL`, `TASKGENIE_MANAGER_MODEL`, `TASKGENIE_WORKER_MODEL`. The agent passes `model_override` to `LLM.chat`; falls back to auto-detection (first model at the endpoint) if nothing is configured.
 

@@ -109,6 +109,17 @@ specific changes needed. Don't rubber-stamp.
 """
 
 
+# Injected as a `user` message when an agent's turn has no tool calls.
+# Shared with the Archivist so it can tell this harness nudge apart from
+# real instructions (task assignments, user follow-ups, answers) when
+# deciding which instruction to keep verbatim through compaction.
+NO_TOOL_CALL_NUDGE = (
+    "You did not call a tool. Continue your work by calling a tool, "
+    "or call `complete` with your final report if you are done. "
+    "If you cannot make progress, call `report_blocker`."
+)
+
+
 def manager_prompt(name: str, parent_name: str, role_prompt: str) -> str:
     return MANAGER_ROLE_PROMPT_TEMPLATE.format(
         name=name, parent_name=parent_name, role_prompt=role_prompt

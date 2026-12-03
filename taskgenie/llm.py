@@ -21,15 +21,52 @@ logger = logging.getLogger(__name__)
 _TRANSIENT = (APITimeoutError, APIConnectionError, InternalServerError, RateLimitError)
 
 
+def coalesce_user_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge runs of adjacent plain-text `user` messages into one.
+
+    The history legitimately produces back-to-back user turns: the
+    Archivist splices its summary right after the original task, and
+    `/reset` appends a notice that the next follow-up lands behind. Some
+    local chat templates enforce strict user/assistant alternation and
+    reject that shape outright. Merging is semantically lossless, so we do
+    it at the API boundary and leave the stored history untouched.
+
+    Only messages whose keys are exactly {role, content} with string
+    content are merged; anything richer (multi-part content, names) is
+    passed through as-is.
+    """
+    out: list[dict[str, Any]] = []
+    for msg in messages:
+        prev = out[-1] if out else None
+        if (
+            prev is not None
+            and msg.get("role") == "user"
+            and prev.get("role") == "user"
+            and set(msg) == {"role", "content"}
+            and set(prev) == {"role", "content"}
+            and isinstance(msg["content"], str)
+            and isinstance(prev["content"], str)
+        ):
+            out[-1] = {
+                "role": "user",
+                "content": f"{prev['content']}\n\n{msg['content']}",
+            }
+        else:
+            out.append(msg)
+    return out
+
+
 class LMStudioClient:
-    """Async wrapper around an OpenAI-compatible endpoint with retry + a
-    concurrency semaphore so a manager fanning out N children can't hammer
-    the model server."""
+    """Async wrapper around an OpenAI-compatible endpoint with retry and two
+    concurrency lanes: one for agent calls (so a manager fanning out N
+    children can't hammer the model server) and one for harness-internal
+    system calls (Archivist, narrator)."""
 
     def __init__(self) -> None:
         self._client = AsyncOpenAI(base_url=CONFIG.base_url, api_key=CONFIG.api_key)
         self._model: str | None = CONFIG.model or None
         self._sem = asyncio.Semaphore(CONFIG.max_concurrent_llm)
+        self._system_sem = asyncio.Semaphore(CONFIG.max_concurrent_system_llm)
 
     async def model_name(self) -> str:
         if self._model:
@@ -51,10 +88,12 @@ class LMStudioClient:
     ) -> dict[str, Any]:
         """Send a chat-completion request with retry-on-transient errors.
 
-        `bypass_semaphore=True` lets system calls (the Archivist) skip the
-        concurrency cap that exists to throttle agent fan-out. Without
-        this, two workers compacting at once would consume the entire
-        `max_concurrent_llm` budget and starve any real agent calls.
+        `bypass_semaphore=True` routes system calls (Archivist, narrator)
+        through their own lane, capped by `max_concurrent_system_llm`,
+        instead of the agent lane capped by `max_concurrent_llm`. Sharing
+        the agent lane would let two workers compacting at once starve real
+        agent calls; skipping caps entirely would let N agents compacting
+        at once flood the model server.
 
         `model_override` selects a specific model for this call. When None
         (the default), the client's configured or auto-detected model is
@@ -64,7 +103,7 @@ class LMStudioClient:
         model = model_override or await self.model_name()
         kwargs: dict[str, Any] = {
             "model": model,
-            "messages": messages,
+            "messages": coalesce_user_turns(messages),
             "temperature": CONFIG.temperature,
         }
         if tools:
@@ -75,13 +114,11 @@ class LMStudioClient:
 
         last_exc: Exception | None = None
         start = time.monotonic()
+        sem = self._system_sem if bypass_semaphore else self._sem
         for attempt in range(4):  # initial + 3 retries
             try:
-                if bypass_semaphore:
+                async with sem:
                     resp = await self._client.chat.completions.create(**kwargs)
-                else:
-                    async with self._sem:
-                        resp = await self._client.chat.completions.create(**kwargs)
                 break
             except _TRANSIENT as e:
                 last_exc = e

@@ -131,6 +131,7 @@ full list with comments. Key vars:
 | `TASKGENIE_MAX_DEPTH` | `8` | Max hierarchy depth |
 | `TASKGENIE_MAX_TURNS` | `1000` | Max LLM turns per agent |
 | `TASKGENIE_MAX_CONCURRENT_LLM` | `2` | Concurrent LLM calls cap |
+| `TASKGENIE_MAX_CONCURRENT_SYSTEM_LLM` | `1` | Separate cap for Archivist / narrator calls |
 
 ## Safety
 

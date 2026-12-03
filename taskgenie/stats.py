@@ -263,6 +263,7 @@ def render_panel(stats: RunStats):
         "fired": "red strike",
         "error": "red",
         "exhausted": "magenta",
+        "interrupted": "dark_orange",
     }
     for agent in sorted(stats.agents.values(), key=lambda a: (a.role_type, a.name)):
         style = status_style.get(agent.status, "white")

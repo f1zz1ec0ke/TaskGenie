@@ -13,11 +13,14 @@ Lifecycle:
   1. Preserve verbatim: system prompt, original user task, the last
      `keep_recent` messages (snapped FORWARD to avoid starting the
      recent band with a `tool` message whose matching assistant turn
-     would land in the about-to-be-summarised middle).
+     would land in the about-to-be-summarised middle), and the most
+     recent instruction (a later task assignment, user follow-up,
+     answer, or unblock) if it would otherwise fall in the middle.
   2. Hand the middle band to the LLM and ask for a dense paragraph
      summary.
-  3. Splice the summary in between the original task and the recent
-     band as a single `[archived summary]` user message.
+  3. Splice the summary (plus the pinned instruction, if any) in
+     between the original task and the recent band as a single
+     `[archived summary]` user message.
 
 If the LLM call fails or returns nothing useful, we return the original
 messages unchanged. Caller is responsible for not retrying forever
@@ -30,6 +33,12 @@ from typing import Any
 
 from taskgenie.config import CONFIG
 from taskgenie.llm import LLM
+from taskgenie.prompts import NO_TOOL_CALL_NUDGE
+
+ARCHIVED_SUMMARY_PREFIX = "[archived summary"
+PINNED_INSTRUCTION_MARKER = (
+    "\n\n[most recent instruction, kept verbatim from earlier in this conversation]:\n"
+)
 
 ARCHIVIST_SYSTEM_PROMPT = (
     "You are an Archivist. Your job: take an agent's message history and "
@@ -37,6 +46,9 @@ ARCHIVIST_SYSTEM_PROMPT = (
     "preserves what matters and drops what doesn't.\n\n"
     "PRESERVE:\n"
     "  - The task being worked on and current progress.\n"
+    "  - Every instruction the agent received from the user or its parent "
+    "(task assignments, follow-ups, answers, unblock guidance), keeping "
+    "their concrete constraints and choices intact.\n"
     "  - Key decisions made and WHY.\n"
     "  - Files created, modified, or read (mention paths).\n"
     "  - Blockers encountered and how they were resolved.\n"
@@ -95,6 +107,45 @@ def _safe_recent_keep(messages: list[dict[str, Any]], keep_recent: int) -> int:
     while keep_recent < n and messages[n - keep_recent].get("role") == "tool":
         keep_recent += 1
     return keep_recent
+
+
+def _is_instruction(msg: dict[str, Any]) -> bool:
+    """True for `user` messages that carry an instruction for the agent:
+    task assignments, USER FOLLOW-UP / ANSWER / UNBLOCK, /reset notices.
+
+    Excludes the harness's own `user`-role filler: the no-tool-call nudge
+    and earlier archived summaries.
+    """
+    if msg.get("role") != "user":
+        return False
+    content = msg.get("content")
+    if not isinstance(content, str):
+        return False
+    if content.startswith(ARCHIVED_SUMMARY_PREFIX):
+        return False
+    return content != NO_TOOL_CALL_NUDGE
+
+
+def _latest_instruction(middle: list[dict[str, Any]]) -> str | None:
+    """Text of the newest instruction in the about-to-be-summarised band.
+
+    Walks newest-first. A real instruction message wins; failing that, an
+    earlier archived summary may be carrying a pinned instruction from a
+    previous compaction -- carry it forward, or the second compaction
+    would summarise away what the first one preserved.
+    """
+    for msg in reversed(middle):
+        if _is_instruction(msg):
+            return str(msg["content"])
+        content = msg.get("content")
+        if (
+            msg.get("role") == "user"
+            and isinstance(content, str)
+            and content.startswith(ARCHIVED_SUMMARY_PREFIX)
+            and PINNED_INSTRUCTION_MARKER in content
+        ):
+            return content.split(PINNED_INSTRUCTION_MARKER, 1)[1]
+    return None
 
 
 def _format_messages_for_summary(messages: list[dict[str, Any]]) -> str:
@@ -186,13 +237,20 @@ async def compact_messages(
             f"middle band only {len(middle)} message(s) -- not worth a round-trip"
         )
 
+    # The most recent instruction is what the agent is working on NOW. If
+    # it isn't already in the verbatim recent band, it would otherwise be
+    # squeezed into the summary -- a CEO mid-follow-up could lose the
+    # user's actual request. Pin it verbatim alongside the summary. (A
+    # user message carries no tool_call_ids, so moving it is safe.)
+    pinned_text = (
+        None if any(_is_instruction(m) for m in recent) else _latest_instruction(middle)
+    )
+
     try:
-        # bypass_semaphore: archivist calls go through a dedicated
-        # semaphore inside LLM.chat (not the agent semaphore), so concurrent
-        # archivist fanout can't DOS the local model. Past comments in
-        # this module claimed the caller "already holds" the agent
-        # semaphore -- that was wrong; _maybe_compact runs BEFORE the
-        # agent's own LLM.chat.
+        # bypass_semaphore routes this through LLM.chat's system lane
+        # (capped by max_concurrent_system_llm), not the agent lane. The
+        # caller does NOT hold the agent semaphore here: _maybe_compact
+        # runs BEFORE the agent's own LLM.chat.
         response = await LLM.chat(
             messages=[
                 {"role": "system", "content": ARCHIVIST_SYSTEM_PROMPT},
@@ -220,8 +278,8 @@ async def compact_messages(
     if not summary:
         raise CompactionTransientFailure("archivist LLM returned empty content")
 
-    summary_msg = {
-        "role": "user",
-        "content": (f"[archived summary of {len(middle)} earlier messages]: {summary}"),
-    }
+    content = f"{ARCHIVED_SUMMARY_PREFIX} of {len(middle)} earlier messages]: {summary}"
+    if pinned_text is not None:
+        content += PINNED_INSTRUCTION_MARKER + pinned_text
+    summary_msg = {"role": "user", "content": content}
     return [system_msg, original_task, summary_msg, *recent]

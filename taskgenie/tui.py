@@ -30,6 +30,7 @@ STATUS_STYLE = {
     "fired": "red strike",
     "exhausted": "magenta",
     "error": "red",
+    "interrupted": "dark_orange",
 }
 
 SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -1076,6 +1077,8 @@ class TUI:
             parts.append((str(counts["exhausted"]) + "x", "magenta"))
         if counts.get("fired"):
             parts.append((str(counts["fired"]) + "f", "red"))
+        if counts.get("interrupted"):
+            parts.append((str(counts["interrupted"]) + "i", "dark_orange"))
         if parts:
             line.append(" (", style="dim")
             for i, (text, style) in enumerate(parts):

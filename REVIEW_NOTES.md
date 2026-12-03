@@ -25,6 +25,62 @@ incompletions found by two reviewers independently (compaction_floor
 not persisted across rehydrate; tool-args/event-log truncation
 doesn't recurse into nested dicts).
 
+**Round four (branch `fix/cancellation-compaction-resume`):** whole-
+system review focused on runtime semantics (cancellation, long runs,
+resume). Every item below was reproduced with a scripted LLM before
+fixing; regression tests in `tests/test_review_rt4.py` (each verified
+to fail with its fix reverted).
+
+---
+
+## Round-four findings — FIXED
+
+- **R91 (CRITICAL). Ctrl+C during `await_results` was swallowed.**
+  `except asyncio.CancelledError` couldn't tell "child cancelled" from
+  "I am being cancelled". The CEO recorded the child as cancelled, kept
+  calling the LLM and could finish the session as `done`; in TUI mode
+  the screen died while it kept spending tokens. Fix: re-raise when
+  `current_task().cancelling()`; seal the open tool batch with
+  `[interrupted]` replies first so the snapshot has no dangling ids.
+- **R92 (CRITICAL). `fire` couldn't stop a manager.** Same root cause:
+  a fired manager inside `await_results` swallowed the cancel, kept
+  working, and flipped `fired` -> `done`. `fire` also didn't cascade,
+  and couldn't reach workers of a manager paused on blocked/question.
+  Fix: R91 + `_fire_descendants` (marks the subtree fired, cancels
+  every task in it). `/reset` likewise now cancels every task in the
+  tree, not just the CEO's.
+- **R93 (HIGH). Compaction could drop the current instruction.** Only
+  the first user message was pinned; follow-ups, answers and re-assigned
+  tasks fell into the 200-word summary. Fix: the latest instruction is
+  kept verbatim inside the summary message; archivist prompt told to
+  preserve instructions. Adjacent `user` turns are merged at the API
+  boundary (`coalesce_user_turns`) for strict-alternation templates.
+- **R94 (HIGH). R46 was marked FIXED above but never landed.**
+  `bypass_semaphore=True` skipped every cap. Fix: a real system lane,
+  `TASKGENIE_MAX_CONCURRENT_SYSTEM_LLM` (default 1).
+- **R95 (HIGH). Resume after an interrupt orphaned the subtree.**
+  Cancelled agents became `error`; handles weren't persisted; finished-
+  but-unread child results were lost. Fix: new `interrupted` status;
+  persisted `task_targets` + `pending_results`; stale handles get an
+  actionable message; resumed CEO is told who was interrupted.
+  (Automatic continuation of interrupted agents is deferred to the v2
+  durable-execution work.)
+- **R96 (HIGH). `mcp>=1.0.0` resolved to 2.x, which breaks MCP
+  entirely** (`Tool.inputSchema` / `CallToolResult.isError` renamed;
+  no server registers). Pinned `mcp<2` until `mcp_client` is ported.
+- **R97. `rehire` mid-run** swapped `messages` under a live loop and set
+  status directly. Now refused while the child (or its task) is running;
+  uses `_set_status`; resets compaction floor, usage anchor, read paths.
+- **R98. Token estimate ignored tool schemas** (~4k tokens per worker
+  call before MCP) and the provider's reported `prompt_tokens`. Both now
+  feed `should_compact`.
+- **R99. Subprocesses inherited TaskGenie's stdin** (contending with
+  the TUI key reader) and **survived their agent's cancellation**. Now
+  `stdin=DEVNULL`; cancelled snippets are killed.
+- **R100. Follow-ups were re-delivered** on every later result from the
+  same agent (and dropped on the empty-turn auto-complete). Each result
+  now carries only new follow-ups.
+
 ---
 
 ## Round-three findings — FIXED in this PR

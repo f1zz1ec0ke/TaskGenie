@@ -328,7 +328,8 @@ async def _reset_team(session: Session, ceo: Agent, console: Console) -> int:
     that gap.
     """
     fired_count = 0
-    for agent in list(Agent.REGISTRY.values()):
+    all_agents = list(Agent.REGISTRY.values())
+    for agent in all_agents:
         if agent.id == ceo.id:
             continue
         if agent.status != "fired":
@@ -342,10 +343,14 @@ async def _reset_team(session: Session, ceo: Agent, console: Console) -> int:
         # state.json unbounded. The TUI's own self.agents view still
         # has them and renders the "fired" filter, so no visual loss.
         Agent.REGISTRY.pop(agent.id, None)
-    # Cancel + await CEO's pending children BEFORE wiping the dict.
-    # Otherwise the task references survive only in the event loop,
-    # untracked anywhere, and asyncio warns at process exit.
-    pending = [t for t in ceo.task_assignments.values() if not t.done()]
+    # Cancel + await every in-flight task in the tree BEFORE wiping the
+    # dicts -- not just the CEO's. A manager that paused on 'blocked' or
+    # 'question' leaves its own workers running (pauses don't drain), and
+    # those would keep making LLM calls after the team was disbanded.
+    # Untracked task references also make asyncio warn at process exit.
+    pending = [
+        t for a in all_agents for t in a.task_assignments.values() if not t.done()
+    ]
     for t in pending:
         t.cancel()
     if pending:
@@ -417,6 +422,40 @@ def _build_unblock_message(user_response: str, tool_diff: str | None) -> str:
         "the new context. Call `complete` when you have the final answer."
     )
     return "\n".join(parts)
+
+
+def _interrupted_resume_note(ceo: Agent) -> str | None:
+    """Tell a resumed CEO which subordinates were stopped mid-task.
+
+    Running tasks don't survive a restart, so anything that was 'working'
+    when the session stopped is now 'interrupted' and its task handle is
+    dead. The CEO only acts on its direct reports; deeper interrupted
+    agents are counted so the CEO knows the re-assigned managers have
+    their own teams to restart.
+    """
+    direct = [c for c in ceo.children if c.status == "interrupted"]
+    deeper = sum(
+        1
+        for a in Agent.REGISTRY.values()
+        if a.status == "interrupted" and a is not ceo and a.parent is not ceo
+    )
+    if not direct and not deeper:
+        return None
+    lines = ["NOTE: the previous run was interrupted before it finished."]
+    if direct:
+        names = ", ".join(f"{c.name} ({c.role_type}, id {c.id})" for c in direct)
+        lines.append(
+            f"These direct subordinates were stopped mid-task and are now "
+            f"'interrupted': {names}. Their history is intact; `assign` them "
+            "again to continue. Task handles from before the interruption "
+            "are no longer live."
+        )
+    if deeper:
+        lines.append(
+            f"{deeper} agent(s) further down the hierarchy were interrupted "
+            "too; their managers will see this when re-assigned."
+        )
+    return " ".join(lines)
 
 
 def _build_answer_message(user_answer: str) -> str:
@@ -1003,6 +1042,10 @@ async def _run_resume(
             session.mark_unblock(user_response)
             _snapshot(session, ceo)
             message = _build_unblock_message(user_response, tool_diff)
+
+        interrupted_note = _interrupted_resume_note(ceo)
+        if interrupted_note:
+            message = f"{message}\n\n{interrupted_note}"
 
         tui: TUI | None = None if headless else TUI(task=session.data.task)
         return await _drive_session(
