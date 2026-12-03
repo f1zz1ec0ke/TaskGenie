@@ -10,25 +10,23 @@ Run with: python -m tests.test_interactivity
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import os
 import sys
 import tempfile
 from pathlib import Path
-from typing import ClassVar
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from rich.console import Console
-
-from taskgenie import __main__ as cli_module
 from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
 from taskgenie.artifacts import write_final
 from taskgenie.config import CONFIG
+from taskgenie.interaction import PromptBroker
 from taskgenie.prompts import CEO_ROLE_PROMPT
+from taskgenie.runner import RunOptions, SessionRunner
 from taskgenie.session import PROJECTS_ROOT_ENV, Session
+from tests.helpers import auto_answer, quiet_console
 from tests.test_loop import ScriptedLLM, tc
 
 
@@ -76,7 +74,7 @@ def _reset(mock_llm) -> None:
 
 
 async def test_ask_user_round_trip(tmp_path: Path) -> None:
-    """Drive _drive_session with a scripted user answer; verify pause->ask->resume->done."""
+    """Drive a session with a scripted user answer; verify pause->ask->resume->done."""
     _reset(AskUserLLM())
 
     # Point session/artifact files at a temp dir.
@@ -88,57 +86,25 @@ async def test_ask_user_round_trip(tmp_path: Path) -> None:
     Agent.SCRATCH_ROOT = str(session.scratch_root)
     ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
 
-    # Capture console output silently; feed the answer via stdin.
-    console = Console(file=io.StringIO(), force_terminal=False)
-    answers_io = io.StringIO("markdown report\n")
-    cli_module.Console = lambda *a, **kw: console  # type: ignore[assignment]
-
-    # Patch _read_answer_input to consume from answers_io rather than blocking.
-    real_read_answer = cli_module._read_answer_input
-
-    def fake_read_answer(_console, _options):
-        return answers_io.readline().strip() or None
-
-    cli_module._read_answer_input = fake_read_answer  # type: ignore[assignment]
-
-    # After the CEO completes, _drive_session drops into the follow-up
-    # loop and prompts for the next task on stdin. Simulate the user
-    # ending the session (EOF/None) so it returns rc=0 instead of
-    # blocking on a captured stdin under pytest.
-    real_read_followup = cli_module._read_followup_input
-
-    def fake_read_followup(_console):
-        return None
-
-    cli_module._read_followup_input = fake_read_followup  # type: ignore[assignment]
-
-    # Stub MCP client + logger to no-ops.
-    class _NoopMCP:
-        registered_tools: ClassVar[list[str]] = []
-        connect_errors: ClassVar[dict[str, str]] = {}
-
-        async def close(self) -> None:
-            return None
-
+    # Answer the CEO's question, then end the session at the follow-up
+    # prompt -- the same broker the web UI and the terminal answer through.
+    broker = PromptBroker()
+    prompts = auto_answer(broker, ["markdown report", None])
     extra_output = tmp_path / "report-copy.html"
+    runner = SessionRunner(
+        session,
+        ceo,
+        broker=broker,
+        console=quiet_console(),
+        event_logger=None,
+        options=RunOptions(extra_output=extra_output),
+    )
+    rc = await runner.run(session.data.task)
 
-    from taskgenie.tui import TUI
-
-    try:
-        rc = await cli_module._drive_session(
-            console=console,
-            session=session,
-            mcp=_NoopMCP(),
-            ceo=ceo,
-            tui=TUI(task=session.data.task),
-            first_message=session.data.task,
-            logger=None,
-            extra_output=extra_output,
-        )
-    finally:
-        cli_module._read_answer_input = real_read_answer  # type: ignore[assignment]
-        cli_module._read_followup_input = real_read_followup  # type: ignore[assignment]
-
+    # The question reached the user with its options and context.
+    assert [p.kind for p in prompts] == ["question", "followup"]
+    assert prompts[0].data["options"] == ["markdown report", "structured JSON"]
+    assert "output format" in prompts[0].data["context"]
     assert rc == 0
     # Session ends marked done.
     assert session.data.status == "done"

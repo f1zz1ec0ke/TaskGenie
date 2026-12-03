@@ -24,7 +24,7 @@ from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
-from taskgenie.tui import TUI
+from tests.helpers import BusRecorder
 
 
 def tc(call_id: str, tool_name: str, **args):
@@ -395,32 +395,40 @@ def _reset_state(mock_llm):
 
 async def test_happy_path() -> None:
     _reset_state(HappyPathLLM())
-    ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
-    task = "Research coding agents and tell me the pros and cons of each."
-    ceo_task = asyncio.create_task(ceo.run(task))
-    tui_task = asyncio.create_task(TUI(task=task).run(stop_when=ceo_task))
-    result = await ceo_task
-    await tui_task
+    # A UI consumer (the web view model) watches the whole run, as it would
+    # in production.
+    rec = BusRecorder()
+    try:
+        ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
+        task = "Research coding agents and tell me the pros and cons of each."
+        result = await ceo.run(task)
+    finally:
+        rec.close()
 
     assert isinstance(result, RunResult), result
     assert result.kind == "done", result
     assert "Claude Code" in result.report and "Aider" in result.report, result.report
     names = {a.name for a in Agent.REGISTRY.values()}
     assert names == {"CEO", "ResearchMgr", "Alice", "Bob"}, names
+    vm = rec.projection()
+    assert {v.name for v in vm.agents.values()} == names
+    root = vm.agents[vm.root_id]
+    assert root.name == "CEO" and root.status == "done"
+    mgr = vm.agents[root.children_ids[0]]
+    assert mgr.name == "ResearchMgr"
+    assert {vm.agents[c].name for c in mgr.children_ids} == {"Alice", "Bob"}
+    assert vm.llm_calls > 0 and vm.tool_calls_total > 0
     print("[happy_path] OK")
 
 
 async def test_escalation_with_user_unblock() -> None:
     _reset_state(EscalationLLM())
+    rec = BusRecorder()
     ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
-    tui = TUI(task="Analyze something needing code execution.")
 
     # First session: should end in CEO blocked.
     task = "Analyze something needing code execution."
-    ceo_task = asyncio.create_task(ceo.run(task))
-    tui_task = asyncio.create_task(tui.run(stop_when=ceo_task))
-    result = await ceo_task
-    await tui_task
+    result = await ceo.run(task)
 
     assert result.kind == "blocked", f"expected blocked, got {result}"
     assert "code execution" in result.needs.lower(), result.needs
@@ -437,14 +445,20 @@ async def test_escalation_with_user_unblock() -> None:
         "USER UNBLOCK: skip the numeric analysis and just summarize what you have.\n\n"
         "Resume your work using your existing subordinates and memory."
     )
-    ceo_task2 = asyncio.create_task(ceo.run(user_guidance))
-    tui_task2 = asyncio.create_task(tui.run(stop_when=ceo_task2))
-    result2 = await ceo_task2
-    await tui_task2
+    try:
+        result2 = await ceo.run(user_guidance)
+    finally:
+        rec.close()
 
     assert result2.kind == "done", result2
     assert "FINAL ANSWER" in result2.report, result2.report
     assert by_name["CEO"].status == "done"
+    # The UI saw the blocker travel up and then clear.
+    vm = rec.projection()
+    quant = next(v for v in vm.agents.values() if v.name == "Quant")
+    assert quant.blocker_reason and "exec_code" in quant.blocker_reason
+    assert vm.agents[vm.root_id].status == "done"
+    assert any(e["kind"] == "blocked" for e in vm.log)
     print("[escalation_with_user_unblock] OK")
 
 

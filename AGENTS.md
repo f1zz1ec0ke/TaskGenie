@@ -37,8 +37,17 @@ Two storage zones per session:
 | `taskgenie/stats.py` | Deterministic post-run aggregation over `events.jsonl`. Skips replay events (`data["replay"] is True`). |
 | `taskgenie/mcp_client.py` | MCP server subprocess management; per-call `wait_for` timeout. |
 | `taskgenie/artifacts.py` | `final.{md,html,json}` writer; project-dir `README.md` copy. |
-| `taskgenie/tui.py` | Rich-based live UI. Two screens, column-overflow tree, per-agent activity log, compaction summary line. |
-| `taskgenie/__main__.py` | CLI entry. New / resume / list. Follow-up loop. Slash commands. |
+| `taskgenie/__main__.py` | CLI entry: argument parsing, `--list/--stats/--tree/--delete`, and `_main` wiring the session manager, prompt broker, web server and terminal together. |
+| `taskgenie/runner.py` | `SessionRunner` (one session's turn loop: CEO turn -> prompt -> artifacts -> snapshot), `SessionManager` (one session at a time, run mode and `--serve`), resume planning, `/reset`. |
+| `taskgenie/interaction.py` | `PromptBroker` (the single open question/blocker/follow-up prompt, answered by browser or terminal) and `TerminalInput` (stdin reader thread). |
+| `taskgenie/terminal.py` | Terminal output: event lines, prompt panels, end-of-turn panels. Agent text is printed as plain `Text`, never Rich markup. |
+| `taskgenie/live.py` | `LIVE`: each agent's in-progress streamed reply (tokens never go on the bus). |
+| `taskgenie/viewmodel.py` | `ViewModel`: server-side projection of a session from bus events (tree, activity, counters, log, file attribution, phase, prompt, report, story); also replays `events.jsonl`. |
+| `taskgenie/web/server.py` | aiohttp app: auth middleware, REST endpoints, static frontend, WebSocket endpoint, port fallback, LAN addresses. |
+| `taskgenie/web/hub.py` | `WebHub`: applies bus events to the ViewModel, pushes batched patches / live tokens to browsers, executes browser commands. |
+| `taskgenie/web/security.py` | Token, network allowlist, origin check, session-id validation, security headers. |
+| `taskgenie/web/static/` | No-build frontend: `index.html`, `style.css`, `js/{app,store,graph,util}.js`, `vendor/` (Preact+htm, Cytoscape, qrcode-generator, with licenses). |
+| `scripts/demo_llm.py` | Scripted OpenAI-compatible server (streams, reasoning, a small company) for demos and end-to-end tests without a model. |
 | `taskgenie/tools/work.py` | Worker tool schemas + dispatchers (read/write/edit/exec on scratch + workspace). |
 | `taskgenie/tools/management.py` | Manager + CEO tool schemas (hire/assign/await/review/rehire/fire/ask_user/complete/...). Dispatched directly by `Agent._execute_tool`. |
 | `taskgenie/tools/registry.py` | Tool registration, signature hashing for resume-time diff. |
@@ -77,11 +86,29 @@ Two storage zones per session:
   `_tool_await_results`). If a cancellation can land while tool calls
   are unanswered, seal the batch before re-raising.
 
-- **Bus events tagged `replay=True` are for the live TUI only.**
-  `bulk_load` re-emits spawn/state/blocked on resume so the TUI can
-  paint the rehydrated tree, but `stats.compute` ignores them so
-  counters don't double on every resume. If you add a new event type
-  that gets replayed, tag it.
+- **Bus events tagged `replay=True` are for live consumers only.**
+  `bulk_load` re-emits spawn/state/blocked on resume so live views can
+  rebuild the tree, but `stats.compute` ignores them so counters don't
+  double on every resume. If you add a new event type that gets
+  replayed, tag it.
+
+- **Events belong to a session.** `Event.session_id` is filled from the
+  `events.SESSION_ID` context variable, which a session's task sets.
+  Code that emits on a session's behalf from *another* task (e.g. a web
+  command handler) must set `SESSION_ID` around the call (see
+  `WebHub._agent_command`), or its events are untagged.
+
+- **Never put tokens on the bus.** Streaming pieces go through
+  `live.LIVE`; the bus is bounded and every bus event is written to
+  `events.jsonl`.
+
+- **Agent-produced text is data, never markup.** In the browser it is
+  rendered as text (never `innerHTML`); reports go through
+  `artifacts.render_markdown` (raw HTML off) first. In the terminal it
+  is printed as `rich.text.Text`. Workspace files are only ever served
+  as downloads (attachment + sandbox CSP), never rendered on the UI's
+  origin -- an agent-written HTML file must not run script with the
+  UI's cookie.
 
 - **Tool descriptions are agent-facing prose.** They show up in the
   LLM's prompt. Be specific about failure modes and the recovery
@@ -91,7 +118,7 @@ Two storage zones per session:
 ## Conventions that aren't enforced but matter
 
 - **`_set_status` always, never `agent.status = ...`.** Direct mutation
-  skips the `state` event and the TUI never sees the transition.
+  skips the `state` event and the web UI never sees the transition.
   Round-three R11 fixed three sites; new code should follow.
 
 - **Prefer `_result()` over `RunResult(...)` in `Agent.run()`.** It
@@ -122,8 +149,9 @@ Two storage zones per session:
 
 1. Add the string literal to `taskgenie/events.py:EventKind`.
 2. Emit via `self._emit("kind_name", **data)` from the Agent.
-3. Handle in `taskgenie/tui.py:_handle_event` if it should surface
-   in the live UI.
+3. Add an `_on_<kind>` handler in `taskgenie/viewmodel.py:ViewModel`
+   if it should surface in the web UI (and `terminal.format_event` if
+   it deserves a terminal line).
 4. Handle in `taskgenie/stats.py:compute` if it should affect the
    post-run summary.
 5. The event will be persisted to `events.jsonl` automatically and
@@ -156,6 +184,13 @@ Two storage zones per session:
   tripped on this).
 - Mutating `CONFIG.data_dir` in a test: wrap in try/finally to
   restore. Otherwise within-process test pollution.
+- Tests never talk to a real model. Mock `agent_module.LLM`, and turn
+  the narrator off (`CONFIG.narrator`) in anything that starts a
+  session through `SessionManager` -- it calls the configured endpoint.
+  `tests/helpers.py` has `auto_answer` (scripted replies for the
+  `PromptBroker`), `BusRecorder` (events -> `ViewModel`) and
+  `quiet_console`. `tests/test_web_ui.py` shows how to drive the aiohttp
+  app and WebSocket with `aiohttp.test_utils`.
 
 ## How NOT to break the review chain
 
@@ -178,8 +213,11 @@ Two storage zones per session:
   reply. `_seal_tool_batch` is your friend.
 - **"Task was destroyed but pending":** an `asyncio.Task` was
   cancelled but never awaited. `_drain_pending_assignments` covers
-  the child-task case; `_run_session`'s finally covers the ceo/tui
-  case. Anything else is new territory.
+  the child-task case; `SessionRunner._run_ceo` and `cancel_tree_tasks`
+  cover the session's own tasks. Anything else is new territory.
+- **Web UI not updating:** check the event's `session_id` (an untagged
+  or other-session event is dropped by the hub's ViewModel), and
+  `BUS.dropped_count` for the hub's queue (a drop forces a resync).
 - **Stats panel showing wrong totals after resume:** check the
   `replay=True` skip in `stats.compute`. If a new event kind gets
   re-emitted by `bulk_load`, it needs the tag.

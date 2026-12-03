@@ -16,7 +16,7 @@ from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
-from taskgenie.tui import TUI
+from tests.helpers import BusRecorder
 from tests.test_loop import ScriptedLLM, _last_tool_results, tc
 
 
@@ -206,11 +206,12 @@ def _reset(mock_llm):
 
 async def test_follow_up_propagation() -> None:
     _reset(FollowUpLLM())
-    ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
-    ceo_task = asyncio.create_task(ceo.run("test task"))
-    tui_task = asyncio.create_task(TUI(task="test task").run(stop_when=ceo_task))
-    result = await ceo_task
-    await tui_task
+    rec = BusRecorder()
+    try:
+        ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
+        result = await ceo.run("test task")
+    finally:
+        rec.close()
 
     assert isinstance(result, RunResult)
     assert result.kind == "done", result
@@ -231,6 +232,10 @@ async def test_follow_up_propagation() -> None:
     # mentions it in the final report.
     assert "Follow-ups raised" in result.report
     assert "adjacent topic X" in result.report
+    # The web view shows the suggestion on Alpha's card.
+    vm = rec.projection()
+    alpha_view = next(v for v in vm.agents.values() if v.name == "Alpha")
+    assert [f["what"] for f in alpha_view.follow_ups] == [alpha.follow_ups[0]["what"]]
     print("[follow_up_propagation] OK")
 
 

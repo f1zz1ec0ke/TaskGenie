@@ -167,7 +167,7 @@ class MCPClient:
             # Best-effort shutdown -- child processes may already be dying.
             # But log so a genuinely hung shutdown is visible. Stderr instead
             # of the Rich console so it doesn't get swallowed by an alt-screen
-            # TUI that's already torn down.
+            # UI that's already torn down.
             print(
                 f"[mcp_client] cleanup error in close(): {type(e).__name__}: {e}",
                 file=sys.stderr,

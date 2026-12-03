@@ -51,8 +51,36 @@ def _project_slug(task: str) -> str:
     return slug or "project"
 
 
+def _check_project_name(name: str) -> str:
+    """A project is one folder under the projects root. The name can come
+    from a browser, so refuse anything that would point somewhere else
+    (separators, '..', a drive, control characters)."""
+    name = name.strip()
+    if (
+        not name
+        or name in (".", "..")
+        or any(c in name for c in ("/", "\\", ":"))
+        or any(ord(c) < 32 for c in name)
+    ):
+        raise ValueError(
+            f"The project must be a plain folder name (no slashes, drive or '..'): {name!r}"
+        )
+    return name
+
+
 def _projects_root() -> Path:
-    return Path(os.environ.get(PROJECTS_ROOT_ENV, DEFAULT_PROJECTS_ROOT)).resolve()
+    root = Path(os.environ.get(PROJECTS_ROOT_ENV, DEFAULT_PROJECTS_ROOT)).resolve()
+    # On case-insensitive filesystems (Windows, macOS) running from the repo
+    # root makes ./TaskGenie *the package directory* (./taskgenie), and
+    # deliverables would land among the source files. Use a sibling instead.
+    package_dir = Path(__file__).resolve().parent
+    try:
+        collides = root.exists() and os.path.samefile(root, package_dir)
+    except OSError:
+        collides = False
+    if collides:
+        root = root.parent / f"{DEFAULT_PROJECTS_ROOT}-projects"
+    return root
 
 
 def _unique_project_dir(name: str) -> Path:
@@ -147,7 +175,7 @@ class Session:
         """Create a new session with a unique ID derived from the task text."""
         session_id = make_session_id(task)
         now = _dt.datetime.now().isoformat(timespec="seconds")
-        slug = project or _project_slug(task)
+        slug = _check_project_name(project) if project else _project_slug(task)
         project_path = _unique_project_dir(slug)
         data = SessionData(
             session_id=session_id,

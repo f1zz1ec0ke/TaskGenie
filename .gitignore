@@ -12,3 +12,5 @@ build/
 .taskgenie/
 mcp.json
 *.log
+.playwright-mcp/
+TaskGenie-projects/

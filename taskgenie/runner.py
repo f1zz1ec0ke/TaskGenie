@@ -1,0 +1,971 @@
+"""Running a session: the CEO's turn loop, user prompts, artifacts, resume.
+
+`SessionRunner` drives one session (what `__main__._drive_session` used to
+do): run a CEO turn, react to the result (done / question / blocked /
+error), ask the user through the `PromptBroker` when input is needed, and
+snapshot state at every quiescent point.
+
+`SessionManager` owns the session lifecycle for both the one-shot CLI
+(`taskgenie "task"`) and the persistent server (`taskgenie --serve`). Agent
+state is process-global (Agent.REGISTRY and friends), so it runs one
+session at a time; each session runs in its own task with SESSION_ID set,
+so every event it produces is tagged with its id.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import shutil
+import sys
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from rich.console import Console
+from rich.text import Text
+
+from taskgenie import stats as stats_module
+from taskgenie import terminal
+from taskgenie.agent import Agent
+from taskgenie.artifacts import render_markdown, write_final
+from taskgenie.config import CONFIG
+from taskgenie.event_logger import JSONLEventLogger
+from taskgenie.events import BUS, SESSION_ID, Event
+from taskgenie.interaction import FOLLOWUP_COMMANDS, PromptBroker
+from taskgenie.live import LIVE
+from taskgenie.narrator import StoryNarrator
+from taskgenie.prompts import CEO_ROLE_PROMPT
+from taskgenie.result import RunResult
+from taskgenie.session import Session
+from taskgenie.tools.registry import REGISTRY
+
+logger = logging.getLogger(__name__)
+
+
+# -- messages the CEO receives ------------------------------------------------
+
+
+def build_followup_message(user_text: str) -> str:
+    # Kept terse on purpose: the CEO prompt's FOLLOW-UPS section already
+    # explains team persistence and workspace reuse.
+    return f"USER FOLLOW-UP: {user_text}\n\nCall `complete` when this follow-up is addressed."
+
+
+def build_unblock_message(user_response: str, tool_diff: str | None) -> str:
+    parts = ["USER UNBLOCK: " + user_response]
+    if tool_diff:
+        parts += ["", tool_diff]
+    parts += [
+        "",
+        (
+            "Resume your work using your existing subordinates and memory. "
+            "You may hire new agents, rehire existing ones, or re-assign with "
+            "the new context. Call `complete` when you have the final answer."
+        ),
+    ]
+    return "\n".join(parts)
+
+
+def build_answer_message(user_answer: str) -> str:
+    return (
+        f"USER ANSWER: {user_answer}\n\n"
+        "Apply this guidance and continue your work. Do not re-ask the same "
+        "question. Call `complete` when you have the final answer."
+    )
+
+
+def interrupted_resume_note(ceo: Agent) -> str | None:
+    """Tell a resumed CEO which subordinates were stopped mid-task.
+
+    Running tasks don't survive a restart, so anything that was 'working'
+    when the session stopped is now 'interrupted' and its task handle is
+    dead. The CEO only acts on its direct reports; deeper interrupted
+    agents are counted so it knows re-assigned managers have teams to
+    restart.
+    """
+    direct = [c for c in ceo.children if c.status == "interrupted"]
+    deeper = sum(
+        1
+        for a in Agent.REGISTRY.values()
+        if a.status == "interrupted" and a is not ceo and a.parent is not ceo
+    )
+    if not direct and not deeper:
+        return None
+    lines = ["NOTE: the previous run was interrupted before it finished."]
+    if direct:
+        names = ", ".join(f"{c.name} ({c.role_type}, id {c.id})" for c in direct)
+        lines.append(
+            f"These direct subordinates were stopped mid-task and are now "
+            f"'interrupted': {names}. Their history is intact; `assign` them "
+            "again to continue. Task handles from before the interruption "
+            "are no longer live."
+        )
+    if deeper:
+        lines.append(
+            f"{deeper} agent(s) further down the hierarchy were interrupted "
+            "too; their managers will see this when re-assigned."
+        )
+    return " ".join(lines)
+
+
+# -- session helpers ------------------------------------------------------------
+
+
+def snapshot(session: Session, ceo: Agent) -> None:
+    session.set_ceo(ceo.id)
+    session.snapshot_agents({aid: a.to_dict() for aid, a in Agent.REGISTRY.items()})
+    session.save()
+
+
+def workspace_file_list(session: Session) -> list[str]:
+    base = session.project_dir
+    if not base.exists():
+        return []
+    return sorted(str(p.relative_to(base)) for p in base.rglob("*") if p.is_file())
+
+
+def emit_json_result(
+    status: str,
+    session: Session | None = None,
+    report: str = "",
+    stats_dict: dict[str, Any] | None = None,
+    error: str = "",
+) -> None:
+    """Print the --json result object to stdout."""
+    if status == "done":
+        obj: dict[str, Any] = {
+            "status": "done",
+            "report": report,
+            "session_id": session.session_id if session else "",
+            "project_dir": str(session.project_dir) if session else "",
+            "stats": stats_dict or {},
+            "workspace_files": workspace_file_list(session) if session else [],
+        }
+    else:
+        obj = {"status": "error", "error": error}
+    print(json.dumps(obj, indent=2, default=str), file=sys.stdout)
+
+
+def write_project_readme(session: Session, report: str) -> Path | None:
+    """Copy the CEO's report into the project dir as README.md so the user
+    sees the narrative right next to the deliverables."""
+    if not report:
+        return None
+    base = session.project_dir
+    if not base.exists():
+        return None
+    readme = base / "README.md"
+    readme.write_text(
+        f"# {session.data.task}\n\n"
+        f"_Generated by TaskGenie session `{session.session_id}` on "
+        f"{session.data.last_saved_at}_\n\n---\n\n{report}\n",
+        encoding="utf-8",
+    )
+    return readme
+
+
+def export_project(session: Session) -> Path:
+    """Zip the project directory next to it; returns the archive path."""
+    project_dir = session.project_dir
+    if not project_dir.exists() or not any(project_dir.iterdir()):
+        raise FileNotFoundError("the project directory is empty, nothing to export")
+    return Path(
+        shutil.make_archive(
+            str(project_dir),
+            "zip",
+            root_dir=str(project_dir.parent),
+            base_dir=project_dir.name,
+        )
+    )
+
+
+async def cancel_tree_tasks(timeout: float = 2.0) -> None:
+    """Cancel and await every in-flight task in the agent tree. A session can
+    end at a question/blocker pause while subordinates are still running
+    (pauses don't drain); they must not outlive it."""
+    pending = [
+        t
+        for a in list(Agent.REGISTRY.values())
+        for t in a.task_assignments.values()
+        if not t.done()
+    ]
+    for t in pending:
+        t.cancel()
+    if pending:
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*pending, return_exceptions=True), timeout=timeout
+            )
+        except TimeoutError:
+            pass  # best-effort; a stuck child must not hang shutdown
+
+
+async def reset_team(session: Session, ceo: Agent) -> int:
+    """Fire every subordinate (recursively) but keep the CEO and the
+    workspace. Returns how many agents were fired.
+
+    Cancels and awaits every in-flight task in the tree first -- a manager
+    paused on blocked/question leaves its own workers running.
+    """
+    fired_count = 0
+    all_agents = list(Agent.REGISTRY.values())
+    for agent in all_agents:
+        if agent.id == ceo.id:
+            continue
+        if agent.status != "fired":
+            agent._set_status("fired", reason="user /reset")
+            fired_count += 1
+    await cancel_tree_tasks()
+    # GC from REGISTRY so successive resets don't grow state.json; the web
+    # view keeps showing them as fired.
+    for agent in all_agents:
+        if agent.id != ceo.id:
+            Agent.REGISTRY.pop(agent.id, None)
+    ceo.children = []
+    ceo.task_assignments = {}
+    ceo.task_targets = {}
+    ceo.messages.append(
+        {
+            "role": "user",
+            "content": (
+                "USER COMMAND: /reset. Your previous team has been disbanded. "
+                "The workspace files persist (call `list_workspace` to see). "
+                "Treat the next task as a fresh start, but the workspace is "
+                "available as context."
+            ),
+        }
+    )
+    session.mark_reset(fired_count)
+    return fired_count
+
+
+def activate(session: Session) -> None:
+    """Point the process-global agent state at `session` and tag every
+    event produced from here on (in this task and the tasks it creates)
+    with its id."""
+    Agent.SCRATCH_ROOT = str(session.scratch_root)
+    Agent.WORKSPACE_ROOT = str(session.project_dir)
+    session.project_dir.mkdir(parents=True, exist_ok=True)
+    LIVE.clear()
+    SESSION_ID.set(session.session_id)
+
+
+def current_tool_diff(session: Session) -> str | None:
+    return session.diff_tools_against(
+        REGISTRY.signature("management"),
+        REGISTRY.signature("work"),
+        REGISTRY.signature("ceo"),
+    )
+
+
+# -- resume planning ----------------------------------------------------------------
+
+
+@dataclass
+class ResumePlan:
+    """What a resumed session is waiting on.
+
+    kind:
+      question -- paused on a CEO question; ask it again.
+      blocker  -- paused on a blocker, or interrupted mid-run; ask for
+                  guidance to continue.
+      followup -- finished, abandoned or errored; offer a follow-up.
+    """
+
+    kind: str
+    data: dict[str, Any] = field(default_factory=dict)
+    tool_diff: str | None = None
+
+
+def plan_resume(session: Session) -> ResumePlan:
+    history = session.data.history
+    # Pauses before the most recent resolution (answer, unblock, done, ...)
+    # were already handled; only a pause after it is current.
+    resolved_idx = -1
+    for i, h in enumerate(history):
+        if h["kind"] in ("answer", "unblock", "done", "followup", "abandoned", "error"):
+            resolved_idx = i
+    last_pause = next(
+        (
+            h
+            for h in reversed(history[resolved_idx + 1 :])
+            if h["kind"] in ("blocker", "question")
+        ),
+        None,
+    )
+    tool_diff = current_tool_diff(session)
+    if last_pause and last_pause["kind"] == "question":
+        payload = last_pause.get("payload", {}) or {}
+        return ResumePlan(
+            "question",
+            {
+                "question": payload.get("question", ""),
+                "options": payload.get("options", []) or [],
+                "context": payload.get("context", ""),
+                "resumed": True,
+            },
+            tool_diff,
+        )
+    status = session.data.status
+    if status == "done":
+        last_done = next((h for h in reversed(history) if h["kind"] == "done"), None)
+        return ResumePlan(
+            "followup",
+            {
+                "title": "Session was completed",
+                "notice": "This session finished. Give a follow-up task to extend "
+                "or refine the work, or end it.",
+                "report": (last_done or {}).get("text", ""),
+                "resumed": True,
+            },
+            tool_diff,
+        )
+    if status in ("abandoned", "error"):
+        last_terminal = next(
+            (h for h in reversed(history) if h["kind"] in ("error", "abandoned")), None
+        )
+        detail = (last_terminal or {}).get("text", "")
+        return ResumePlan(
+            "followup",
+            {
+                "title": (
+                    "Session previously errored"
+                    if status == "error"
+                    else "Session was abandoned"
+                ),
+                "notice": "Give a follow-up task to pick the work back up, or end it.",
+                "error": detail if status == "error" else "",
+                "resumed": True,
+            },
+            tool_diff,
+        )
+    payload = (last_pause or {}).get("payload", {}) or {}
+    return ResumePlan(
+        "blocker",
+        {
+            "reason": payload.get("reason")
+            or "The session stopped before it finished (it was interrupted).",
+            "needs": payload.get("needs")
+            or "Guidance to resume (or just say continue).",
+            "partial_progress": payload.get("partial_progress", ""),
+            "resumed": True,
+        },
+        tool_diff,
+    )
+
+
+# -- the runner ------------------------------------------------------------------------
+
+
+@dataclass
+class RunOptions:
+    headless: bool = False
+    json_output: bool = False
+    extra_output: Path | None = None
+
+
+class SessionRunner:
+    def __init__(
+        self,
+        session: Session,
+        ceo: Agent,
+        *,
+        broker: PromptBroker | None,
+        console: Console,
+        event_logger: JSONLEventLogger | None,
+        options: RunOptions,
+    ) -> None:
+        self.session = session
+        self.ceo = ceo
+        self.broker = broker
+        self.console = console
+        self.event_logger = event_logger
+        self.options = options
+        self.last_report = ""
+
+    # -- publishing ----------------------------------------------------------
+
+    def _publish(self, kind: str, **data: Any) -> None:
+        BUS.publish(Event(kind, "session", "Session", data=data))  # type: ignore[arg-type]
+
+    def phase(self, phase: str, **detail: Any) -> None:
+        self._publish(
+            "session",
+            phase=phase,
+            session_id=self.session.session_id,
+            task=self.session.data.task,
+            project_dir=str(self.session.project_dir),
+            started_at=self.session.data.started_at,
+            **detail,
+        )
+
+    def notice(self, text: str, level: str = "info") -> None:
+        self._publish("session", notice=text, level=level)
+        if not self.options.headless:
+            self.console.print(Text(text, style="yellow" if level == "warn" else "dim"))
+
+    def _err(self, text: str) -> None:
+        print(text, file=sys.stderr)
+
+    # -- main loop -------------------------------------------------------------
+
+    async def run(
+        self, message: str | None = None, plan: ResumePlan | None = None
+    ) -> int:
+        """Drive the session until it ends. Returns the CLI exit code:
+        0 done / ended, 1 error, 2 abandoned / needs input in headless mode,
+        130 interrupted."""
+        try:
+            return await self._run(message, plan)
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            # On Python 3.11+ asyncio.Runner turns SIGINT into a cancel of
+            # the main task; either way, snapshot so --resume works.
+            if self.options.headless:
+                self._err("interrupted")
+            else:
+                self.console.print("[yellow]interrupted[/]")
+            snapshot(self.session, self.ceo)
+            self.phase("interrupted")
+            if self.options.json_output:
+                emit_json_result("error", error="interrupted")
+            return 130
+        finally:
+            await cancel_tree_tasks()
+            # Save once more now that nothing is running: subordinates that
+            # were still working under a question/blocker pause are only
+            # 'interrupted' (with their tool batches sealed) after the
+            # cancel above, and anything done at the last prompt (a fire, a
+            # message) happened after the turn's own save.
+            try:
+                snapshot(self.session, self.ceo)
+            except Exception:
+                logger.warning("final session save failed", exc_info=True)
+
+    async def _run(self, message: str | None, plan: ResumePlan | None) -> int:
+        last_followup: str | None = None
+        if plan is not None:
+            resolved = await self._resolve_resume(plan)
+            if resolved is None:
+                self.phase("ended", outcome="resume cancelled")
+                return 0
+            message = resolved
+        assert message is not None
+
+        while True:
+            result = await self._run_ceo(message)
+
+            if result.kind == "done":
+                code = await self._finish_done_turn(result)
+                if code is not None:
+                    return code
+                nxt = await self._followup_loop(
+                    {"report": result.report or "", "title": "Done: your turn"},
+                    last_followup,
+                )
+                if nxt is None:
+                    self.phase("ended", outcome="done")
+                    self._resume_hint()
+                    return 0
+                last_followup = nxt
+                self.session.mark_followup(nxt)
+                snapshot(self.session, self.ceo)
+                message = build_followup_message(nxt)
+                continue
+
+            if result.kind == "question":
+                self.session.mark_question(
+                    {
+                        "question": result.question,
+                        "options": result.options,
+                        "context": result.context,
+                    }
+                )
+                snapshot(self.session, self.ceo)
+                if self.options.headless:
+                    return self._headless_needs_input(
+                        f"CEO asked a question (not supported in headless mode): "
+                        f"{result.question}"
+                    )
+                self.phase("asking")
+                answer = await self._ask(
+                    "question",
+                    {
+                        "question": result.question,
+                        "options": list(result.options),
+                        "context": result.context,
+                    },
+                )
+                if answer is None:
+                    return self._abandon(result.partial_progress)
+                self.session.mark_answer(answer)
+                snapshot(self.session, self.ceo)
+                message = build_answer_message(answer)
+                continue
+
+            if result.kind == "blocked":
+                self.session.mark_blocked(
+                    {
+                        "reason": result.reason,
+                        "needs": result.needs,
+                        "partial_progress": result.partial_progress,
+                    }
+                )
+                snapshot(self.session, self.ceo)
+                if self.options.headless:
+                    return self._headless_needs_input(
+                        f"CEO is blocked: {result.reason or '(no reason)'} "
+                        f"| needs: {result.needs or '(none)'}"
+                    )
+                self.phase("blocked")
+                guidance = await self._ask(
+                    "blocker",
+                    {
+                        "reason": result.reason,
+                        "needs": result.needs,
+                        "partial_progress": result.partial_progress,
+                    },
+                )
+                if guidance is None:
+                    return self._abandon(result.partial_progress)
+                self.session.mark_unblock(guidance)
+                snapshot(self.session, self.ceo)
+                message = build_unblock_message(
+                    guidance, current_tool_diff(self.session)
+                )
+                continue
+
+            # exhausted / error
+            error = result.error or result.kind or "(unknown)"
+            self.session.mark_error(error)
+            snapshot(self.session, self.ceo)
+            if self.options.json_output:
+                emit_json_result("error", error=error)
+            if self.options.headless:
+                self._err(f"error: {result.kind}: {error}")
+                return 1
+            self.console.print(
+                Text(f"{result.kind.upper()}: {error}", style="red"),
+            )
+            nxt = await self._followup_loop(
+                {"error": error, "title": f"Run ended: {result.kind}"},
+                last_followup,
+                phase="error",
+            )
+            if nxt is None:
+                self.phase("ended", outcome="error")
+                self._resume_hint()
+                return 1
+            last_followup = nxt
+            self.session.mark_followup(nxt)
+            snapshot(self.session, self.ceo)
+            message = build_followup_message(nxt)
+
+    async def _run_ceo(self, message: str) -> RunResult:
+        self.phase("running")
+        ceo_task = asyncio.create_task(self.ceo.run(message), name="ceo")
+        try:
+            return await ceo_task
+        finally:
+            if not ceo_task.done():
+                ceo_task.cancel()
+                await asyncio.gather(ceo_task, return_exceptions=True)
+
+    async def _ask(self, kind: str, data: dict[str, Any]) -> str | None:
+        assert self.broker is not None, "interactive prompt without a broker"
+        return await self.broker.ask(kind, data)  # type: ignore[arg-type]
+
+    async def _finish_done_turn(self, result: RunResult) -> int | None:
+        """Record a finished turn. Returns an exit code when the run should
+        end here (headless / --json), else None to continue to follow-ups."""
+        report = result.report or ""
+        self.last_report = report
+        self.session.mark_done(report)
+        snapshot(self.session, self.ceo)
+        readme = write_project_readme(self.session, report)
+        stats_dict = await self._stats_dict()
+        paths: dict[str, Any] = {}
+        try:
+            paths = write_final(
+                self.session,
+                self.ceo,
+                report,
+                stats_dict,
+                extra_output=self.options.extra_output,
+            )
+        except Exception as e:  # noqa: BLE001 -- reported; writing artifacts must not fail a finished run
+            if self.options.headless:
+                self._err(f"warning: failed to write artifacts: {e}")
+            else:
+                self.console.print(Text(f"Failed to write artifacts: {e}", style="red"))
+        self._publish(
+            "report",
+            report=report,
+            report_html=render_markdown(report or "_(no answer)_"),
+            artifacts={k: str(v) for k, v in paths.items()},
+            readme=str(readme) if readme else None,
+            ts=time.time(),
+        )
+
+        if self.options.json_output:
+            emit_json_result(
+                "done", session=self.session, report=report, stats_dict=stats_dict
+            )
+            return 0
+        if self.options.headless:
+            self._err(f"done: session {self.session.session_id}")
+            print(report or "(no answer)", file=sys.stdout)
+            return 0
+
+        terminal.print_report(self.console, report)
+        await self._print_stats()
+        terminal.print_workspace(self.console, self.session.project_dir)
+        if paths:
+            terminal.print_artifacts(self.console, paths, readme)
+        self.console.print(
+            Text(f"Session saved as {self.session.session_id}", style="dim")
+        )
+        return None
+
+    async def _followup_loop(
+        self,
+        data: dict[str, Any],
+        last_followup: str | None,
+        phase: str = "awaiting_followup",
+    ) -> str | None:
+        """Ask for the next follow-up, handling session commands in place.
+        Returns the follow-up text, or None to end the session."""
+        notice = data.get("notice", "")
+        while True:
+            self.phase(phase)
+            reply = await self._ask(
+                "followup",
+                {**data, "notice": notice, "commands": list(FOLLOWUP_COMMANDS)},
+            )
+            notice = ""
+            if reply is None:
+                return None
+            text = reply.strip()
+            if text == "/done":
+                return None
+            if text == "/retry":
+                if last_followup is None:
+                    notice = "No previous follow-up to retry."
+                    self.notice(notice, "warn")
+                    continue
+                self.notice(f"/retry -- replaying: {last_followup}")
+                return last_followup
+            if text == "/reset":
+                fired = await reset_team(self.session, self.ceo)
+                snapshot(self.session, self.ceo)
+                notice = (
+                    f"/reset: fired {fired} subordinate agents. Workspace preserved."
+                )
+                self.notice(notice)
+                continue
+            if text == "/export":
+                try:
+                    notice = f"/export: created {export_project(self.session)}"
+                    self.notice(notice)
+                except (OSError, ValueError) as e:
+                    notice = f"/export failed: {e}"
+                    self.notice(notice, "warn")
+                continue
+            if text == "/status":
+                terminal.print_status_tree(self.console, self.ceo)
+                await self._print_stats()
+                continue
+            if text.startswith("/"):
+                notice = f"Unknown command {text}. Try {', '.join(FOLLOWUP_COMMANDS)}."
+                self.notice(notice, "warn")
+                continue
+            return text
+
+    async def _resolve_resume(self, plan: ResumePlan) -> str | None:
+        """Ask the question / guidance / follow-up a resumed session is waiting
+        on and build the CEO's next message. None = nothing to do."""
+        if self.options.headless:
+            status = self.session.data.status
+            if plan.kind == "question":
+                error = "Session paused on a question; cannot resume in headless mode without user input."
+            elif status == "done":
+                self._err("Session already completed; nothing to resume.")
+                if self.options.json_output:
+                    emit_json_result("error", error="Session already completed.")
+                return None
+            elif plan.kind == "followup":
+                error = f"Session status is '{status}'; cannot resume in headless mode without user input."
+            else:
+                error = "Session is blocked; cannot resume in headless mode without user input."
+            self._err(error)
+            if self.options.json_output:
+                emit_json_result("error", error=error)
+            raise _ExitCode(2)
+
+        if plan.tool_diff:
+            self.notice(plan.tool_diff)
+        message: str | None
+        if plan.kind == "question":
+            self.phase("asking")
+            answer = await self._ask("question", plan.data)
+            if answer is None:
+                self.console.print("[yellow]Resume cancelled.[/]")
+                return None
+            self.session.mark_answer(answer)
+            snapshot(self.session, self.ceo)
+            message = build_answer_message(answer)
+        elif plan.kind == "followup":
+            followup = await self._followup_loop(
+                plan.data,
+                None,
+                phase="error" if plan.data.get("error") else "awaiting_followup",
+            )
+            if followup is None:
+                self.console.print("[dim]Nothing changed.[/]")
+                return None
+            self.session.mark_followup(followup)
+            snapshot(self.session, self.ceo)
+            message = build_followup_message(followup)
+        else:
+            self.phase("blocked")
+            guidance = await self._ask("blocker", plan.data)
+            if guidance is None:
+                self.console.print("[yellow]Resume cancelled.[/]")
+                return None
+            self.session.mark_unblock(guidance)
+            snapshot(self.session, self.ceo)
+            message = build_unblock_message(guidance, plan.tool_diff)
+
+        note = interrupted_resume_note(self.ceo)
+        if note:
+            message = f"{message}\n\n{note}"
+        return message
+
+    # -- endings -------------------------------------------------------------
+
+    def _abandon(self, partial_progress: str) -> int:
+        self.session.mark_abandoned()
+        snapshot(self.session, self.ceo)
+        self.phase("ended", outcome="abandoned")
+        self.console.print("[yellow]Task abandoned (state saved).[/]")
+        if partial_progress:
+            self.console.print(Text(f"Partial progress: {partial_progress}"))
+        self._resume_hint()
+        return 2
+
+    def _headless_needs_input(self, error: str) -> int:
+        self._err(error)
+        self.session.mark_abandoned()
+        snapshot(self.session, self.ceo)
+        if self.options.json_output:
+            emit_json_result("error", error=error)
+        return 2
+
+    def _resume_hint(self) -> None:
+        self.console.print(
+            Text(
+                f"Resume any time with: taskgenie --resume {self.session.session_id}",
+                style="dim",
+            )
+        )
+
+    # -- stats -----------------------------------------------------------------
+
+    async def _stats(self) -> stats_module.RunStats | None:
+        if self.event_logger is not None:
+            await self.event_logger.drain()
+        try:
+            return stats_module.compute(self.session.events_path, ceo_id=self.ceo.id)
+        except Exception:
+            logger.warning("stats computation failed", exc_info=True)
+            return None
+
+    async def _stats_dict(self) -> dict[str, Any] | None:
+        stats = await self._stats()
+        return stats_module.to_dict(stats) if stats is not None else None
+
+    async def _print_stats(self) -> None:
+        stats = await self._stats()
+        if stats is not None:
+            self.console.print(stats_module.render_panel(stats))
+
+
+class _ExitCode(Exception):
+    def __init__(self, code: int) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+# -- the manager -----------------------------------------------------------------------
+
+
+SessionListener = Callable[[str, Session], None]  # (event, session): starting / ended
+
+
+class SessionManager:
+    """Starts, resumes and tracks the single active session."""
+
+    def __init__(
+        self,
+        *,
+        broker: PromptBroker | None,
+        console: Console,
+        options: RunOptions | None = None,
+    ) -> None:
+        self.broker = broker
+        self.console = console
+        self.options = options or RunOptions()
+        self.session: Session | None = None
+        self.ceo: Agent | None = None
+        self.task: asyncio.Task[int] | None = None
+        self._listeners: list[SessionListener] = []
+
+    @property
+    def busy(self) -> bool:
+        return self.task is not None and not self.task.done()
+
+    @property
+    def session_id(self) -> str | None:
+        return self.session.session_id if self.session is not None else None
+
+    def add_listener(self, listener: SessionListener) -> None:
+        self._listeners.append(listener)
+
+    def _notify(self, event: str, session: Session) -> None:
+        for listener in list(self._listeners):
+            try:
+                listener(event, session)
+            except Exception:
+                logger.warning("session listener raised", exc_info=True)
+
+    def start_new(self, task: str, project: str | None = None) -> asyncio.Task[int]:
+        if self.busy:
+            raise RuntimeError("a session is already running")
+        task = task.strip()
+        if not task:
+            raise ValueError("the task is empty")
+        session = Session.create(task, project=project)
+
+        async def open_session() -> tuple[Agent, str | None, ResumePlan | None]:
+            Agent.REGISTRY.clear()
+            ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
+            return ceo, task, None
+
+        return self._launch(session, open_session)
+
+    def resume(self, session_id: str | None) -> asyncio.Task[int]:
+        """Resume `session_id` (latest when None). Raises FileNotFoundError /
+        ValueError if it can't be loaded."""
+        if self.busy:
+            raise RuntimeError("a session is already running")
+        if session_id:
+            session = Session.load(session_id)
+        else:
+            latest = Session.load_latest()
+            if latest is None:
+                raise FileNotFoundError("no sessions to resume")
+            session = latest
+        if (
+            session.data.ceo_id is None
+            or session.data.ceo_id not in session.data.agents
+        ):
+            raise ValueError("session has no CEO recorded; cannot resume")
+
+        async def open_session() -> tuple[Agent, str | None, ResumePlan | None]:
+            Agent.bulk_load(session.data.agents)
+            ceo = Agent.REGISTRY[session.data.ceo_id]  # type: ignore[index]
+            return ceo, None, plan_resume(session)
+
+        return self._launch(session, open_session)
+
+    def _launch(
+        self,
+        session: Session,
+        open_session: Callable[
+            [], Awaitable[tuple[Agent, str | None, ResumePlan | None]]
+        ],
+    ) -> asyncio.Task[int]:
+        self.session = session
+        self.ceo = None
+
+        async def main() -> int:
+            activate(session)  # tags this task's (and its children's) events
+            self._notify("starting", session)
+            event_logger = JSONLEventLogger(
+                session.events_path, session_id=session.session_id
+            )
+            event_logger.start()
+            narrator: StoryNarrator | None = None
+            try:
+                ceo, message, plan = await open_session()
+                self.ceo = ceo
+                if not self.options.headless and CONFIG.narrator:
+                    narrator = StoryNarrator(session_id=session.session_id)
+                    await narrator.start()
+                runner = SessionRunner(
+                    session,
+                    ceo,
+                    broker=self.broker,
+                    console=self.console,
+                    event_logger=event_logger,
+                    options=self.options,
+                )
+                try:
+                    return await runner.run(message, plan)
+                except _ExitCode as e:
+                    return e.code
+            except Exception as exc:  # noqa: BLE001 -- a crash must end the session visibly, not kill the task silently
+                self._crashed(session, exc)
+                return 1
+            finally:
+                if narrator is not None:
+                    await narrator.stop()
+                await event_logger.stop()
+                LIVE.clear()
+                self._notify("ended", session)
+
+        self.task = asyncio.create_task(main(), name=f"session-{session.session_id}")
+        return self.task
+
+    def _crashed(self, session: Session, exc: Exception) -> None:
+        """An internal error escaped the session: say so everywhere instead
+        of leaving the web UI on 'running' with nobody at the wheel."""
+        logger.error("session %s crashed", session.session_id, exc_info=exc)
+        text = (
+            f"The session stopped on an internal error ({type(exc).__name__}: {exc}). "
+            f"Resume it to continue from its last save: taskgenie --resume {session.session_id}"
+        )
+
+        def publish(**data: Any) -> None:
+            BUS.publish(Event("session", "session", "Session", data=data))  # type: ignore[arg-type]
+
+        publish(
+            phase="ended",
+            outcome="crashed",
+            session_id=session.session_id,
+            task=session.data.task,
+            project_dir=str(session.project_dir),
+            started_at=session.data.started_at,
+        )
+        publish(notice=text, level="warn")
+        if self.options.headless:
+            print(text, file=sys.stderr)
+        else:
+            self.console.print(Text(text, style="red"))
+        if self.options.json_output:
+            emit_json_result("error", error=text)
+
+    async def shutdown(self) -> int | None:
+        """Stop the active session (snapshotting it). Returns its exit code."""
+        task = self.task
+        if task is None or task.done():
+            if task is None or task.cancelled() or task.exception() is not None:
+                return None
+            return task.result()
+        task.cancel()
+        results = await asyncio.gather(task, return_exceptions=True)
+        result = results[0]
+        return result if isinstance(result, int) else None

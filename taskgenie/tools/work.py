@@ -1017,7 +1017,7 @@ async def _run_subprocess(
             env=env,
             # No stdin. Inheriting it would hand the snippet TaskGenie's own
             # terminal: a deliverable that calls input() would steal
-            # keystrokes from the TUI's key reader (or hang to the timeout).
+            # keystrokes typed at TaskGenie's own prompts (or hang to the timeout).
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

@@ -43,12 +43,16 @@ hr  { border: none; border-top: 1px solid #ddd; margin: 2em 0; }
 """
 
 
-def _render_markdown(text: str) -> str:
-    """Markdown -> HTML body. markdown-it-py is a transitive dep via rich."""
+def render_markdown(text: str) -> str:
+    """Markdown -> HTML. Raw HTML in the source is escaped (`html: False`) and
+    markdown-it's link validation drops javascript:/vbscript:/data: URLs, so
+    the output is safe to show agent-written text in the web UI."""
     try:
         from markdown_it import MarkdownIt
 
-        md = MarkdownIt("commonmark", {"breaks": True, "html": False})
+        md = MarkdownIt("commonmark", {"breaks": True, "html": False}).enable(
+            ["table", "strikethrough"]
+        )
         return md.render(text)
     except Exception:  # noqa: BLE001 -- fall back to <pre>; never lose the report
         # Fall back to escaped <pre> so we never lose the report.
@@ -185,7 +189,7 @@ def write_final(
         "session": session.session_id,
         "completed": _dt.datetime.now().isoformat(timespec="seconds"),
     }
-    html_body = _render_markdown(report or "_(no answer)_")
+    html_body = render_markdown(report or "_(no answer)_")
     html_doc = _wrap_html(
         title=f"TaskGenie — {session.data.task[:60]}",
         body_html=html_body,

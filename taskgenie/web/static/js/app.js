@@ -1,0 +1,1085 @@
+// TaskGenie web UI. Preact + htm, no build step.
+
+import {
+  html, render, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+} from "../vendor/preact-htm-3.1.1.module.js";
+import { OrgGraph } from "./graph.js";
+import {
+  api, closeReplay, loadSessions, openReplay, selectAgent, sessionRunning, setPrefs, setView,
+  socket, store, subscribe, toast, update, view,
+} from "./store.js";
+import {
+  PHASE, ROLE_LABEL, STATUS, ago, clip, fmtBytes, fmtCount, fmtDateTime, fmtDuration, fmtTime,
+  isTyping, prettyArgs, statusLabel, storageSet,
+} from "./util.js";
+
+// Re-render on store changes. Subscribing happens after the first render, so
+// a change landing in between (the WebSocket snapshot often does) would be
+// missed and the component left stale until the next change -- which, for a
+// finished session, never comes. Catch up on subscribe.
+function useStore() {
+  const [, setVersion] = useState(0);
+  const rendered = useRef(store.version);
+  rendered.current = store.version;
+  useLayoutEffect(() => {
+    const unsubscribe = subscribe(setVersion);
+    if (store.version !== rendered.current) setVersion(store.version);
+    return unsubscribe;
+  }, []);
+  return store;
+}
+
+function useNow(intervalMs = 1000) {
+  const [now, setNow] = useState(Date.now() / 1000);
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now() / 1000), intervalMs);
+    return () => clearInterval(t);
+  }, [intervalMs]);
+  return now;
+}
+
+function useMedia(query) {
+  const [match, setMatch] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const mq = window.matchMedia(query);
+    const on = () => setMatch(mq.matches);
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, [query]);
+  return match;
+}
+
+const VIEWS = [
+  ["org", "Org chart", "1"],
+  ["log", "Log", "2"],
+  ["files", "Files", "3"],
+  ["story", "Story", "4"],
+  ["stats", "Stats", "5"],
+  ["report", "Report", "6"],
+  ["sessions", "Sessions", "7"],
+];
+
+// -- small pieces -----------------------------------------------------------------
+
+function StatusDot({ status }) {
+  return html`<span class="dot" style=${`background:${STATUS[status]?.color || "var(--st-idle)"}`} aria-hidden="true"></span>`;
+}
+
+function StatusChip({ status }) {
+  return html`<span class=${`chip st-${status}`}><${StatusDot} status=${status} />${statusLabel(status)}</span>`;
+}
+
+function PhaseChip({ phase, replay }) {
+  const p = PHASE[phase] || { label: phase || "…", tone: "muted" };
+  return html`<span class=${`chip phase tone-${p.tone}`}>${replay ? "Replay · " : ""}${p.label}</span>`;
+}
+
+function RoleBadge({ role }) {
+  return html`<span class=${`role role-${role}`}>${ROLE_LABEL[role] || role}</span>`;
+}
+
+function Icon({ name }) {
+  const paths = {
+    menu: "M3 6h18M3 12h18M3 18h18",
+    close: "M6 6l12 12M18 6L6 18",
+    fit: "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5",
+    send: "M4 12l16-8-6 16-2-7-8-1z",
+    pause: "M8 5v14M16 5v14",
+    play: "M7 5l12 7-12 7z",
+    fire: "M12 3c2 4 6 5 6 10a6 6 0 01-12 0c0-3 2-4 2-7 2 1 3 3 3 5 1-2 1-5 1-8z",
+    phone: "M8 3h8a1 1 0 011 1v16a1 1 0 01-1 1H8a1 1 0 01-1-1V4a1 1 0 011-1zM11 18h2",
+    help: "M12 18h.01M9.5 9a2.5 2.5 0 115 0c0 2-2.5 2-2.5 4M12 21a9 9 0 100-18 9 9 0 000 18z",
+    bell: "M6 16V11a6 6 0 1112 0v5l2 2H4l2-2zM10 20a2 2 0 004 0",
+    back: "M15 6l-6 6 6 6",
+    download: "M12 4v11M7 10l5 5 5-5M5 20h14",
+    eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 15a3 3 0 100-6 3 3 0 000 6z",
+    follow: "M12 2v4M12 18v4M2 12h4M18 12h4M12 16a4 4 0 100-8 4 4 0 000 8z",
+    collapse: "M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7",
+    expand: "M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7",
+    theme: "M12 3a9 9 0 100 18 7 7 0 010-18z",
+  };
+  return html`<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d=${paths[name] || ""} /></svg>`;
+}
+
+function Empty({ title, children }) {
+  return html`<div class="empty"><div class="empty-title">${title}</div>${children ? html`<div class="empty-body">${children}</div>` : null}</div>`;
+}
+
+// -- dialogs & toasts ----------------------------------------------------------------
+
+let dialogResolve = null;
+
+export function confirmDialog(opts) {
+  return new Promise((resolve) => {
+    dialogResolve = resolve;
+    update((s) => (s.dialog = { type: "confirm", ...opts }));
+  });
+}
+
+function closeDialog(value) {
+  const r = dialogResolve;
+  dialogResolve = null;
+  update((s) => (s.dialog = null));
+  if (r) r(value);
+}
+
+function Dialogs() {
+  const s = useStore();
+  const d = s.dialog;
+  if (!d) return null;
+  const close = () => closeDialog(null);
+  return html`<div class="overlay" onClick=${(e) => e.target === e.currentTarget && close()}>
+    <div class="dialog" role="dialog" aria-modal="true">
+      ${d.type === "confirm" && html`<${ConfirmBody} d=${d} />`}
+      ${d.type === "pair" && html`<${PairBody} />`}
+      ${d.type === "help" && html`<${HelpBody} />`}
+    </div>
+  </div>`;
+}
+
+function ConfirmBody({ d }) {
+  const [value, setValue] = useState(d.input?.value || "");
+  const ref = useRef();
+  useEffect(() => ref.current?.focus(), []);
+  const ok = () => closeDialog(d.input ? value : true);
+  return html`<h2>${d.title}</h2>
+    ${d.body && html`<p class="muted">${d.body}</p>`}
+    ${d.input &&
+    html`<textarea ref=${ref} rows="3" placeholder=${d.input.placeholder || ""} value=${value}
+      onInput=${(e) => setValue(e.target.value)}
+      onKeyDown=${(e) => e.key === "Enter" && (e.ctrlKey || e.metaKey) && ok()}></textarea>`}
+    <div class="row end">
+      <button class="btn" onClick=${() => closeDialog(null)}>Cancel</button>
+      <button ref=${d.input ? null : ref} class=${`btn ${d.danger ? "danger" : "primary"}`} onClick=${ok}>${d.confirm || "OK"}</button>
+    </div>`;
+}
+
+function PairBody() {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState(null);
+  useEffect(() => {
+    api("/api/pair").then(setData, (e) => setErr(e.message));
+  }, []);
+  const url = data?.urls?.[0];
+  const qr = useMemo(() => {
+    if (!url || !window.qrcode) return null;
+    const q = window.qrcode(0, "M");
+    q.addData(url);
+    q.make();
+    return q.createDataURL(5, 8);
+  }, [url]);
+  return html`<div class="row between"><h2>Open on your phone</h2><button class="icon-btn" aria-label="Close" onClick=${() => closeDialog(null)}><${Icon} name="close" /></button></div>
+    ${err && html`<p class="error">${err}</p>`}
+    ${data && !data.lan && html`<div class="callout warn">
+      <b>The server only listens on this computer.</b> To reach it from your phone (on the same network or VPN), set
+      <code>TASKGENIE_WEB_HOST=0.0.0.0</code> in <code>.env</code> (or pass <code>--host 0.0.0.0</code>) and restart. Access stays token-protected and limited to private networks.
+    </div>`}
+    ${qr && html`<div class="qr"><img src=${qr} alt="QR code with the sign-in link" /></div>`}
+    ${data?.urls?.map((u) => html`<input class="mono url" readonly value=${u} onFocus=${(e) => e.target.select()} />`)}
+    <p class="muted small">The link contains your access token: anyone who scans it can control this TaskGenie. Your phone stays signed in for a year.
+    ${!data?.secure && " Browsers only allow notifications on HTTPS pages; on your phone you'll get in-page alerts instead (see TASKGENIE_WEB_CERT)."}</p>`;
+}
+
+function HelpBody() {
+  const keys = [
+    ["1-7", "Switch views (org, log, files, story, stats, report, sessions)"],
+    ["j / k", "Next / previous agent"],
+    ["g", "Toggle follow mode (inspector follows the latest activity)"],
+    ["f", "Show / hide fired agents"],
+    [".", "Fit the org chart"],
+    ["m", "Message the selected agent"],
+    ["/", "Search the log"],
+    ["Esc", "Close dialog / inspector"],
+    ["?", "This help"],
+  ];
+  return html`<div class="row between"><h2>Help</h2><button class="icon-btn" aria-label="Close" onClick=${() => closeDialog(null)}><${Icon} name="close" /></button></div>
+    <h3>Keyboard</h3>
+    <table class="keys">${keys.map(([k, v]) => html`<tr><td><kbd>${k}</kbd></td><td>${v}</td></tr>`)}</table>
+    <h3>Org chart</h3>
+    <p class="small muted">Hexagon: CEO · rounded square: manager · circle: worker. Each manager's team is a box; double-click a team to collapse it.
+    A glowing ring means the agent is generating right now. Dashed border: paused by you. ✉: a message from you is waiting for its next turn.</p>
+    <div class="legend">${Object.keys(STATUS).map((st) => html`<${StatusChip} status=${st} />`)}</div>
+    <h3>Steering agents</h3>
+    <p class="small muted">Select an agent to see what it's generating, its activity, full message history and charter. You can message it
+    (delivered at its next turn), pause it at its next turn, or fire it (its manager is told).</p>`;
+}
+
+function Toasts() {
+  const s = useStore();
+  return html`<div class="toasts" aria-live="polite">${s.toasts.map((t) => html`<div class=${`toast ${t.level}`}>${t.text}</div>`)}</div>`;
+}
+
+function ConnectionBanner() {
+  const s = useStore();
+  if (s.conn === "open" || s.conn === "connecting") return null;
+  if (s.conn === "locked")
+    return html`<div class="banner error">Signed out. Open the link printed in the terminal (it carries the access token), or scan the pairing QR code.</div>`;
+  return html`<div class="banner warn">Lost connection to TaskGenie. Reconnecting… ${s.server?.mode === "run" ? "(if the session ended, the process exited)" : ""}</div>`;
+}
+
+// -- header ------------------------------------------------------------------------
+
+function Header() {
+  const s = useStore();
+  const v = view();
+  const now = useNow(1000);
+  const [menu, setMenu] = useState(false);
+  const sess = v.session;
+  const counters = sess?.counters || {};
+  const statuses = counters.statuses || {};
+  // The clock runs while the team works; it stops while waiting on you or
+  // once the session is over.
+  const working = sess?.phase === "running" && !v.replay;
+  const start = counters.start_time;
+  const end = working ? now : counters.last_event_ts || now;
+  const cost = s.server?.cost_per_million > 0
+    ? ((counters.prompt_tokens + counters.completion_tokens) / 1e6) * s.server.cost_per_million
+    : null;
+  const task = sess?.info?.task;
+  return html`<header class="topbar">
+    <div class="brand" title=${`TaskGenie ${s.server?.version || ""}`}><span class="logo" aria-hidden="true">◆</span><span class="brand-name">TaskGenie</span></div>
+    <div class="title">
+      <div class="task" title=${task || ""}>${task || (s.server?.mode === "serve" ? "No session yet: start one from Sessions" : "Starting…")}</div>
+      ${sess &&
+      html`<div class="meta">
+        <${PhaseChip} phase=${sess.phase} replay=${v.replay} />
+        <span class="stat" title="Agents by status">${counters.agents || 0} agents
+          ${Object.entries(statuses).map(([st, n]) => html`<span class="mini" title=${`${n} ${statusLabel(st)}`}><${StatusDot} status=${st} />${n}</span>`)}</span>
+        <span class="stat hide-sm" title="LLM calls">${fmtCount(counters.llm_calls)} calls</span>
+        <span class="stat hide-sm" title="Prompt / completion tokens">${fmtCount(counters.prompt_tokens)} / ${fmtCount(counters.completion_tokens)} tok</span>
+        ${cost !== null && html`<span class="stat hide-sm" title="Estimated cost">$${cost.toFixed(2)}</span>`}
+        <span class="stat hide-sm" title="Tool calls">${fmtCount(counters.tool_calls)} tools</span>
+        ${start && html`<span class="stat" title="Elapsed">${fmtDuration(end - start)}</span>`}
+      </div>`}
+    </div>
+    <div class="actions">
+      <span class=${`conn ${s.conn}`} title=${s.conn === "open" ? "Connected" : "Not connected"}></span>
+      <button class="icon-btn" aria-label="Pair phone" title="Open on your phone" onClick=${() => update((x) => (x.dialog = { type: "pair" }))}><${Icon} name="phone" /></button>
+      <button class="icon-btn" aria-label="Menu" onClick=${() => setMenu(!menu)}><${Icon} name="menu" /></button>
+      ${menu && html`<${Menu} close=${() => setMenu(false)} />`}
+    </div>
+  </header>`;
+}
+
+function Menu({ close }) {
+  const s = useStore();
+  const setTheme = (t) => {
+    update((x) => (x.theme = t));
+    storageSet("tg.theme", t);
+  };
+  const toggleDesktop = async () => {
+    if (!s.prefs.desktop && "Notification" in window) {
+      if (!window.isSecureContext) {
+        toast("Desktop notifications need HTTPS or localhost; you'll get in-page alerts and sound instead.", "warn");
+        return;
+      }
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") {
+        toast("Notifications were blocked by the browser.", "warn");
+        return;
+      }
+    }
+    setPrefs({ desktop: !s.prefs.desktop });
+  };
+  useEffect(() => {
+    const onDoc = (e) => !e.target.closest('.menu, [aria-label="Menu"]') && close();
+    document.addEventListener("click", onDoc);
+    return () => document.removeEventListener("click", onDoc);
+  }, []);
+  return html`<div class="menu" role="menu">
+    <button role="menuitem" onClick=${() => { setView("sessions"); close(); }}>Sessions</button>
+    <button role="menuitem" onClick=${() => { update((x) => (x.dialog = { type: "help" })); close(); }}>Help & shortcuts</button>
+    <div class="sep"></div>
+    <div class="menu-label">Theme</div>
+    <div class="seg">${["auto", "light", "dark"].map((t) => html`<button class=${s.theme === t ? "on" : ""} onClick=${() => setTheme(t)}>${t}</button>`)}</div>
+    <div class="sep"></div>
+    <label class="check"><input type="checkbox" checked=${s.prefs.sound} onChange=${() => setPrefs({ sound: !s.prefs.sound })} /> Sound when you're needed</label>
+    <label class="check"><input type="checkbox" checked=${s.prefs.desktop} onChange=${toggleDesktop} /> Desktop notifications</label>
+  </div>`;
+}
+
+function Tabs() {
+  const s = useStore();
+  const v = view();
+  const hasReport = !!(v.session?.report || s.replay?.finalReportHtml);
+  return html`<nav class="tabs" aria-label="Views">
+    ${VIEWS.map(([id, label]) => html`<button class=${`tab ${s.view === id ? "on" : ""}`} onClick=${() => setView(id)}>
+      ${label}${id === "report" && hasReport ? html`<span class="badge-dot"></span>` : null}
+    </button>`)}
+  </nav>`;
+}
+
+// -- org chart ------------------------------------------------------------------------
+
+function OrgView() {
+  const s = useStore();
+  const v = view();
+  const box = useRef();
+  const graph = useRef(null);
+  const [hover, setHover] = useState(null);
+
+  useEffect(() => {
+    graph.current = new OrgGraph(box.current, {
+      onSelect: (id) => selectAgent(id),
+      onHover: setHover,
+      onToggleCluster: (id) => update((x) => (x.collapsed.has(id) ? x.collapsed.delete(id) : x.collapsed.add(id))),
+    });
+    window.__tgGraph = graph.current;
+    return () => graph.current.destroy();
+  }, []);
+
+  useEffect(() => {
+    graph.current?.sync(v.agents, {
+      rootId: v.session?.root_id,
+      live: v.live,
+      selected: s.selected,
+      showFired: s.showFired,
+      collapsed: s.collapsed,
+    });
+  });
+
+  const managers = [...v.agents.values()].filter((a) => a.children?.length);
+  const hovered = hover && v.agents.get(hover.id);
+  return html`<div class="org">
+    <div class="graph" ref=${box}></div>
+    ${!v.agents.size && html`<div class="graph-empty"><${Empty} title=${v.session ? "Waiting for the CEO…" : "No session"}>
+      ${!v.session && html`<button class="btn primary" onClick=${() => setView("sessions")}>Start or open a session</button>`}</${Empty}></div>`}
+    <div class="graph-tools">
+      <button class="tool" title="Fit (.)" onClick=${() => graph.current.fit()}><${Icon} name="fit" /><span>Fit</span></button>
+      ${!v.replay && html`<button class=${`tool ${s.follow ? "on" : ""}`} title="Follow activity (g)" onClick=${() => update((x) => (x.follow = !x.follow))}><${Icon} name="follow" /><span>Follow</span></button>`}
+      <button class=${`tool ${s.showFired ? "" : "on"}`} title="Hide fired agents (f)" onClick=${toggleFired}><${Icon} name="eye" /><span>${s.showFired ? "Hide fired" : "Show fired"}</span></button>
+      ${managers.length > 1 && html`<button class="tool" title="Collapse every team" onClick=${() => update((x) => (x.collapsed = new Set(managers.filter((m) => m.role !== "ceo").map((m) => m.id))))}><${Icon} name="collapse" /><span>Collapse</span></button>`}
+      ${s.collapsed.size > 0 && html`<button class="tool" title="Expand every team" onClick=${() => update((x) => (x.collapsed = new Set()))}><${Icon} name="expand" /><span>Expand</span></button>`}
+    </div>
+    ${!s.selected && v.agents.size > 0 && html`<div class="graph-hint">Click an agent to watch it work</div>`}
+    ${hovered && html`<div class="tooltip" style=${`left:${hover.x}px;top:${hover.y}px`}>
+      <div class="row gap"><b>${hovered.name}</b><${RoleBadge} role=${hovered.role} /><${StatusChip} status=${hovered.status} /></div>
+      ${hovered.task && html`<div class="small">${clip(hovered.task, 160)}</div>`}
+      ${hovered.last_tool && html`<div class="small muted">last tool: ${hovered.last_tool}</div>`}
+      <div class="small muted">${fmtCount(hovered.prompt_tokens + hovered.completion_tokens)} tokens · ${hovered.llm_calls} calls</div>
+    </div>`}
+  </div>`;
+}
+
+function toggleFired() {
+  update((x) => (x.showFired = !x.showFired));
+  storageSet("tg.showFired", store.showFired);
+}
+
+// -- inspector ---------------------------------------------------------------------
+
+// Closing the inspector also stops follow mode, which would otherwise
+// reopen it on the next bit of activity.
+function closeInspector() {
+  update((x) => {
+    x.selected = null;
+    x.detail = null;
+    x.gen = null;
+    x.inspectorOpen = false;
+    x.follow = false;
+  });
+  socket.send({ t: "watch", agent_id: null });
+}
+
+function Inspector() {
+  const s = useStore();
+  const v = view();
+  const now = useNow(1000);
+  const [tab, setTab] = useState("live");
+  const agent = s.selected ? v.agents.get(s.selected) : null;
+  if (!agent) {
+    return html`<aside class="inspector empty-inspector">
+      <${Empty} title="Select an agent">Click any agent in the org chart to see what it's generating right now, its activity, history and charter, and to message, pause or fire it.</${Empty}>
+    </aside>`;
+  }
+  const parent = agent.parent_id ? v.agents.get(agent.parent_id) : null;
+  const live = v.live.has(agent.id);
+  const canControl = sessionRunning() && agent.status !== "fired";
+  const tabs = [["live", "Live"], ["activity", "Activity"], ["history", "History"], ["charter", "Charter"], ["details", "Details"]];
+  return html`<aside class="inspector">
+    <div class="insp-head">
+      <button class="icon-btn only-sm" aria-label="Back" onClick=${() => update((x) => (x.inspectorOpen = false))}><${Icon} name="back" /></button>
+      <div class="insp-title">
+        <div class="row gap wrap"><h2>${agent.name}</h2><${RoleBadge} role=${agent.role} /><${StatusChip} status=${agent.status} />
+          ${agent.paused && html`<span class="chip warn">Paused</span>`}
+          ${live && html`<span class="chip live-chip">Generating</span>`}</div>
+        <div class="small muted">
+          ${parent ? html`reports to <a href="#" onClick=${(e) => { e.preventDefault(); selectAgent(parent.id); }}>${parent.name}</a> · ` : ""}
+          ${agent.children?.length ? `${agent.children.length} direct reports · ` : ""}
+          active ${ago(agent.last_activity, now)} · ${fmtCount(agent.prompt_tokens + agent.completion_tokens)} tokens
+        </div>
+      </div>
+      ${!v.replay && html`<button class=${`icon-btn ${s.follow ? "on" : ""}`} title="Follow activity (g)" aria-label="Follow activity" onClick=${() => update((x) => (x.follow = !x.follow))}><${Icon} name="follow" /></button>`}
+      <button class="icon-btn hide-sm" title="Close (Esc)" aria-label="Close inspector" onClick=${closeInspector}><${Icon} name="close" /></button>
+    </div>
+    ${canControl && html`<${Controls} agent=${agent} />`}
+    <div class="subtabs" role="tablist">${tabs.map(([id, label]) => html`<button role="tab" class=${tab === id ? "on" : ""} onClick=${() => setTab(id)}>${label}</button>`)}</div>
+    <div class="insp-body">
+      ${tab === "live" && html`<${LivePane} agent=${agent} live=${live} />`}
+      ${tab === "activity" && html`<${ActivityPane} agent=${agent} />`}
+      ${tab === "history" && html`<${HistoryPane} agent=${agent} />`}
+      ${tab === "charter" && html`<${CharterPane} agent=${agent} />`}
+      ${tab === "details" && html`<${DetailsPane} agent=${agent} />`}
+    </div>
+    ${canControl && agent.role === "ceo" && s.session?.prompt
+      ? html`<div class="composer-hint small muted">The CEO is waiting on you: answer in the card on the left.</div>`
+      : canControl && html`<${Composer} agent=${agent} />`}
+  </aside>`;
+}
+
+function Controls({ agent }) {
+  const team = agent.children?.length > 0;
+  const act = async (t, extra = {}) => {
+    try {
+      const r = await socket.request({ t, agent_id: agent.id, ...extra });
+      return r;
+    } catch (e) {
+      toast(e.message, "error");
+      return null;
+    }
+  };
+  const pause = async (subtree) => {
+    const r = await act(agent.paused ? "agent_resume" : "agent_pause", { subtree });
+    if (r) toast(`${agent.paused ? "Resumed" : "Pausing at its next turn:"} ${subtree ? `${agent.name} and team (${r.count})` : agent.name}`);
+  };
+  const fire = async () => {
+    const reason = await confirmDialog({
+      title: `Fire ${agent.name}?`,
+      body: `${team ? "Their whole team is fired too. " : ""}Their work stops immediately and their manager is told you fired them.`,
+      input: { placeholder: "Reason (shown to their manager)" },
+      confirm: "Fire",
+      danger: true,
+    });
+    if (reason === null) return;
+    const r = await act("agent_fire", { reason });
+    if (r) toast(r.result || `Fired ${agent.name}`);
+  };
+  // Pausing only means something for an agent that's running (or one you
+  // already paused).
+  const pausable = agent.paused || agent.status === "working";
+  return html`<div class="controls">
+    ${pausable && html`<button class="btn small" onClick=${() => pause(false)}><${Icon} name=${agent.paused ? "play" : "pause"} />${agent.paused ? "Resume" : "Pause"}</button>`}
+    ${pausable && team && html`<button class="btn small" onClick=${() => pause(true)}>${agent.paused ? "Resume team" : "Pause team"}</button>`}
+    ${team && html`<button class="btn small" onClick=${() => update((x) => (x.collapsed.has(agent.id) ? x.collapsed.delete(agent.id) : x.collapsed.add(agent.id)))}>${store.collapsed.has(agent.id) ? "Expand team" : "Collapse team"}</button>`}
+    ${agent.role !== "ceo" && html`<button class="btn small danger-ghost" onClick=${fire}><${Icon} name="fire" />Fire</button>`}
+  </div>`;
+}
+
+function Composer({ agent }) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const send = async () => {
+    const t = text.trim();
+    if (!t || busy) return;
+    setBusy(true);
+    try {
+      const r = await socket.request({ t: "agent_message", agent_id: agent.id, text: t });
+      setText("");
+      toast(`Sent to ${agent.name}; delivered ${r.delivery}.`);
+    } catch (e) {
+      toast(e.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return html`<div class="composer">
+    <textarea id="composer" rows="2" placeholder=${`Message ${agent.name}… (delivered at its next turn)`} value=${text}
+      onInput=${(e) => setText(e.target.value)}
+      onKeyDown=${(e) => e.key === "Enter" && !e.shiftKey && (e.preventDefault(), send())}></textarea>
+    <button class="btn primary" disabled=${busy || !text.trim()} onClick=${send} aria-label="Send"><${Icon} name="send" /></button>
+  </div>`;
+}
+
+function LivePane({ agent, live }) {
+  const s = useStore();
+  const scroller = useRef();
+  const g = s.gen && s.gen.agent_id === agent.id ? s.gen : null;
+  useEffect(() => {
+    const el = scroller.current;
+    if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 80) el.scrollTop = el.scrollHeight;
+  });
+  if (s.replay) {
+    return html`<${Empty} title="Replay">Live generation isn't recorded. Use Activity and History to see what this agent did.</${Empty}>`;
+  }
+  if (!g && !live) {
+    return html`<div class="pane">
+      <p class="muted">${agent.status === "working" ? "Not generating right now (running a tool or waiting on its team)." : `Not running (${statusLabel(agent.status)}).`}</p>
+      ${agent.narration && html`<div class="label">Last said</div><div class="bubble assistant">${agent.narration}</div>`}
+      ${agent.last_tool && html`<div class="label">Last tool</div><div class="mono small">${agent.last_tool}(${agent.last_tool_args})</div>`}
+    </div>`;
+  }
+  return html`<div class="pane live" ref=${scroller}>
+    <div class="row between small muted"><span>${g?.active !== false && live ? html`<span class="pulse-dot"></span> Generating…` : "Last reply"}</span>
+      ${g?.started && html`<span>${fmtTime(g.started)}</span>`}</div>
+    ${g?.reasoning && html`<details class="thinking" open=${!g.content}><summary>Thinking</summary><div class="pre">${g.reasoning}</div></details>`}
+    ${g?.content && html`<div class="bubble assistant pre">${g.content}${g.active !== false && live ? html`<span class="caret"></span>` : null}</div>`}
+    ${g?.tool_calls?.map((tc) => html`<div class="toolcall"><div class="tc-name">${tc.name || "…"}</div><div class="pre mono small">${prettyArgs(tc.arguments)}</div></div>`)}
+    ${!g?.content && !g?.reasoning && !g?.tool_calls?.length && html`<p class="muted">Waiting for the first tokens…</p>`}
+  </div>`;
+}
+
+const ACT_LABEL = {
+  task: "task", narrate: "said", tool: "tool", result: "result", thinking: "thought", hire: "hired", assign: "assigned",
+  review: "review", fire: "fired", rehire: "rehired", complete: "done", follow_up: "follow-up", blocked: "blocked",
+  question: "asked", error: "error", compaction: "memory", user_message: "you", control: "you",
+};
+
+function ActivityPane({ agent }) {
+  const s = useStore();
+  const d = s.detail && s.detail.id === agent.id ? s.detail : null;
+  const scroller = useRef();
+  const opened = useRef(null);
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    // Start at the newest entry; afterwards stick to the bottom only while
+    // you're already there (so reading older entries isn't interrupted).
+    const first = opened.current !== agent.id;
+    if (first || el.scrollHeight - el.scrollTop - el.clientHeight < 120) el.scrollTop = el.scrollHeight;
+    opened.current = agent.id;
+  });
+  if (!d) return html`<p class="muted pane">Loading…</p>`;
+  if (!d.activity?.length) return html`<${Empty} title="No activity yet" />`;
+  return html`<div class="pane activity" ref=${scroller}>
+    ${d.activity.map((e) => html`<div class=${`act act-${e.kind} ${e.failed ? "failed" : ""}`}>
+      <span class="act-time">${fmtTime(e.ts)}</span>
+      <span class="act-kind">${ACT_LABEL[e.kind] || e.kind}</span>
+      <span class="act-text">${e.kind === "tool" ? html`<b>${e.text}</b> <span class="muted mono">${argsLine(e.tool_args)}</span>` : e.text}</span>
+    </div>`)}
+  </div>`;
+}
+
+function argsLine(args) {
+  if (!args) return "";
+  return Object.entries(args).map(([k, v]) => `${k}=${clip(typeof v === "string" ? v : JSON.stringify(v), 60)}`).join(", ");
+}
+
+function useAgentFull(agent, dep) {
+  const s = useStore();
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState(null);
+  const load = useCallback(() => {
+    const q = s.replay ? `?session=${encodeURIComponent(s.replay.sid)}` : "";
+    api(`/api/agents/${encodeURIComponent(agent.id)}${q}`).then((d) => { setData(d); setErr(null); }, (e) => setErr(e.message));
+  }, [agent.id, s.replay?.sid, s.replay?.until]);
+  useEffect(() => {
+    setData(null);
+    load();
+  }, [load, dep]);
+  return { data, err, load };
+}
+
+function HistoryPane({ agent }) {
+  const { data, err, load } = useAgentFull(agent);
+  if (err) return html`<p class="error pane">${err}</p>`;
+  if (!data) return html`<p class="muted pane">Loading…</p>`;
+  const msgs = data.messages || [];
+  return html`<div class="pane history">
+    <div class="row between small muted"><span>${msgs.length} messages${data.live ? "" : " (as saved at the end of the session)"}</span>
+      <button class="btn small" onClick=${load}>Refresh</button></div>
+    ${msgs.map((m, i) => html`<${Message} m=${m} i=${i} />`)}
+  </div>`;
+}
+
+function Message({ m, i }) {
+  const [open, setOpen] = useState(false);
+  const text = typeof m.content === "string" ? m.content : JSON.stringify(m.content);
+  const long = text.length > 900;
+  const label = { system: "Charter (system prompt)", user: "Instruction", assistant: "Agent", tool: "Tool result" }[m.role] || m.role;
+  return html`<div class=${`msg msg-${m.role}`}>
+    <div class="msg-head"><span>${label}</span><span class="muted">#${i}</span></div>
+    ${text && html`<div class="pre">${long && !open ? clip(text, 900) : text}</div>`}
+    ${long && html`<button class="link small" onClick=${() => setOpen(!open)}>${open ? "Show less" : `Show all (${fmtCount(text.length)} chars)`}</button>`}
+    ${m.tool_calls?.map((tc) => html`<div class="toolcall"><div class="tc-name">${tc.function?.name}</div><div class="pre mono small">${clip(prettyArgs(tc.function?.arguments || ""), 4000)}</div></div>`)}
+  </div>`;
+}
+
+function CharterPane({ agent }) {
+  const { data, err } = useAgentFull(agent);
+  if (err) return html`<p class="error pane">${err}</p>`;
+  if (!data) return html`<p class="muted pane">Loading…</p>`;
+  return html`<div class="pane"><div class="label">Model</div><div class="mono small">${data.model || "(default)"}</div>
+    <div class="label">System prompt</div><div class="pre charter">${data.system_prompt || ""}</div></div>`;
+}
+
+function DetailsPane({ agent }) {
+  const s = useStore();
+  const d = s.detail && s.detail.id === agent.id ? s.detail : agent;
+  const c = agent.compaction || {};
+  return html`<div class="pane details">
+    ${d.task && html`<div class="label">Current task</div><div class="pre">${d.task}</div>`}
+    ${agent.blocker && html`<div class="callout warn"><b>Blocked:</b> ${agent.blocker.reason}<br /><b>Needs:</b> ${agent.blocker.needs}
+      ${agent.blocker.partial && html`<br /><b>Partial:</b> ${agent.blocker.partial}`}</div>`}
+    ${agent.question && html`<div class="callout info"><b>Asked:</b> ${agent.question.question}</div>`}
+    ${agent.last_error && html`<div class="callout error"><b>Last error:</b> ${agent.last_error}</div>`}
+    ${d.report && html`<div class="label">Report</div><div class="pre">${d.report}</div>`}
+    ${d.follow_ups?.length > 0 && html`<div class="label">Suggested follow-ups</div>
+      <ul class="fu">${d.follow_ups.map((f) => html`<li><b>${f.what}</b>${f.rationale ? html` <span class="muted">${f.rationale}</span>` : ""}${f.who ? html` <i class="muted">(${f.who})</i>` : ""}</li>`)}</ul>`}
+    <div class="label">Usage</div>
+    <table class="kv">
+      <tr><td>LLM calls</td><td>${agent.llm_calls}</td></tr>
+      <tr><td>Tokens in / out</td><td>${fmtCount(agent.prompt_tokens)} / ${fmtCount(agent.completion_tokens)}</td></tr>
+      <tr><td>Tool calls</td><td>${agent.tool_calls}</td></tr>
+      <tr><td>Errors</td><td>${agent.errors}</td></tr>
+      <tr><td>Memory compactions</td><td>${c.count || 0} done${c.skipped ? `, ${c.skipped} skipped` : ""}${c.failed ? `, ${c.failed} failed` : ""}${c.tokens_saved ? ` · saved ${fmtCount(c.tokens_saved)} tokens` : ""}</td></tr>
+      ${agent.inbox_pending > 0 && html`<tr><td>Your messages waiting</td><td>${agent.inbox_pending}</td></tr>`}
+      <tr><td>Joined</td><td>${fmtTime(agent.spawn_ts)}</td></tr>
+      <tr><td>Agent id</td><td class="mono small">${agent.id}</td></tr>
+    </table>
+  </div>`;
+}
+
+// -- the prompt card (CEO question / blocker / follow-up) ---------------------------------
+
+function PromptCard() {
+  const s = useStore();
+  const p = !s.replay ? s.session?.prompt : null;
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [min, setMin] = useState(false);
+  const ref = useRef();
+  useEffect(() => {
+    setText("");
+    setMin(false);
+  }, [p?.id]);
+  if (!p) return null;
+  const send = async (value, kind = "reply") => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await socket.request(kind === "reply" ? { t: "reply", prompt_id: p.id, text: value } : { t: kind, prompt_id: p.id });
+      setText("");
+    } catch (e) {
+      toast(e.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const command = async (name, confirm) => {
+    if (confirm && !(await confirmDialog(confirm))) return;
+    setBusy(true);
+    try {
+      await socket.request({ t: "command", name });
+    } catch (e) {
+      toast(e.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const abandon = async () => {
+    if (await confirmDialog({ title: "Abandon this task?", body: "The session is saved; you can resume it later.", confirm: "Abandon", danger: true })) send(null, "abandon");
+  };
+  if (min) {
+    return html`<button class="prompt-pill" onClick=${() => setMin(false)}>● ${p.kind === "followup" ? "Your turn" : "The CEO needs you"}</button>`;
+  }
+  const runMode = s.server?.mode === "run";
+  const submit = (e) => e.key === "Enter" && (e.ctrlKey || e.metaKey) && text.trim() && send(text.trim());
+  // Header and action row stay put; only the middle scrolls, so the
+  // buttons can't slip out of view on a short window.
+  return html`<section class=${`prompt prompt-${p.kind}`} aria-live="assertive">
+    <div class="row between prompt-head">
+      <h2>${p.kind === "question" ? "The CEO has a question" : p.kind === "blocker" ? "The CEO is blocked" : p.title || "Your turn"}</h2>
+      <button class="icon-btn" aria-label="Minimize" title="Minimize" onClick=${() => setMin(true)}><${Icon} name="close" /></button>
+    </div>
+    <div class="prompt-body">
+    ${p.kind === "question" && html`<p class="q">${p.question}</p>${p.context && html`<p class="muted small">${p.context}</p>`}
+      ${p.options?.length > 0 && html`<div class="options">${p.options.map((o) => html`<button class="btn" disabled=${busy} onClick=${() => send(o)}>${o}</button>`)}</div>`}`}
+    ${p.kind === "blocker" && html`<p><b>Reason:</b> ${p.reason}</p><p><b>Needs from you:</b> ${p.needs}</p>${p.partial_progress && html`<p class="muted small"><b>Partial progress:</b> ${p.partial_progress}</p>`}`}
+    ${p.kind === "followup" && html`
+      ${p.error && html`<div class="callout error"><b>The run ended with an error:</b> ${p.error}</div>`}
+      ${p.notice && html`<p class="muted">${p.notice}</p>`}
+      ${(s.session?.report || p.report) && html`<p class="small">The final report is ready: <a href="#" onClick=${(e) => { e.preventDefault(); setView("report"); }}>read it</a>, or browse the <a href="#" onClick=${(e) => { e.preventDefault(); setView("files"); }}>files</a>.</p>`}`}
+    <textarea ref=${ref} rows="3" value=${text} onInput=${(e) => setText(e.target.value)} onKeyDown=${submit}
+      placeholder=${p.kind === "question" ? "Your answer…" : p.kind === "blocker" ? "Guidance to unblock the team…" : "A follow-up task for the team…"}></textarea>
+    </div>
+    <div class="row between wrap gap prompt-actions">
+      <div class="row gap wrap">
+        ${p.kind !== "followup" && html`<button class="btn danger-ghost" disabled=${busy} onClick=${abandon}>Abandon</button>`}
+        ${p.kind === "followup" && html`
+          <button class="btn small" disabled=${busy} onClick=${() => command("retry")} title="Replay your last follow-up">Retry last</button>
+          <button class="btn small" disabled=${busy} onClick=${() => command("reset", { title: "Reset the team?", body: "Every subordinate is fired; the CEO and the workspace stay. The next follow-up starts with a fresh team.", confirm: "Reset", danger: true })}>Reset team</button>
+          <a class="btn small" href=${`/api/export`} download>Export zip</a>
+          <button class="btn small danger-ghost" disabled=${busy} onClick=${() => command("done", { title: "End this session?", body: runMode ? "TaskGenie will exit (this page will disconnect). The session is saved; resume it any time with taskgenie --resume." : "The session is saved; you can resume it later from Sessions.", confirm: "End session" })}>End session</button>`}
+      </div>
+      <button class="btn primary" disabled=${busy || !text.trim()} onClick=${() => send(text.trim())}>${p.kind === "question" ? "Answer" : p.kind === "blocker" ? "Resume" : "Send follow-up"} <span class="kbd-hint">Ctrl+Enter</span></button>
+    </div>
+  </section>`;
+}
+
+// -- log ---------------------------------------------------------------------------------
+
+function LogView() {
+  const s = useStore();
+  const v = view();
+  const [q, setQ] = useState("");
+  const [level, setLevel] = useState("all");
+  const [mine, setMine] = useState(false);
+  const scroller = useRef();
+  const [stick, setStick] = useState(true);
+  const items = useMemo(() => {
+    const needle = q.toLowerCase();
+    return v.log.filter((e) =>
+      (level === "all" || (level === "problems" ? e.level === "error" || e.level === "warn" : e.level === level)) &&
+      (!mine || !s.selected || e.agent_id === s.selected) &&
+      (!needle || `${e.agent_name} ${e.text}`.toLowerCase().includes(needle))).slice(-800);
+  }, [v.log, v.log.length, q, level, mine, s.selected]);
+  useEffect(() => {
+    if (stick && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+  });
+  return html`<div class="logview">
+    <div class="filters">
+      <input id="log-search" type="search" placeholder="Search the log (/)" value=${q} onInput=${(e) => setQ(e.target.value)} />
+      <div class="seg">${[["all", "All"], ["problems", "Problems"], ["user", "You"], ["success", "Milestones"]].map(([id, label]) => html`<button class=${level === id ? "on" : ""} onClick=${() => setLevel(id)}>${label}</button>`)}</div>
+      ${s.selected && html`<label class="check small"><input type="checkbox" checked=${mine} onChange=${() => setMine(!mine)} /> Only ${v.agents.get(s.selected)?.name || "selected"}</label>`}
+    </div>
+    <div class="log" ref=${scroller} onScroll=${(e) => { const el = e.target; setStick(el.scrollHeight - el.scrollTop - el.clientHeight < 40); }}>
+      ${items.length === 0 && html`<${Empty} title="Nothing here yet" />`}
+      ${items.map((e) => html`<div class=${`logline lv-${e.level}`}>
+        <span class="lt">${fmtTime(e.ts)}</span>
+        <a href="#" class="la" onClick=${(ev) => { ev.preventDefault(); if (v.agents.has(e.agent_id)) selectAgent(e.agent_id); }}>${e.agent_name}</a>
+        <span class="lx">${e.text}</span></div>`)}
+    </div>
+    ${!stick && html`<button class="jump" onClick=${() => setStick(true)}>Jump to latest ↓</button>`}
+  </div>`;
+}
+
+// -- files ---------------------------------------------------------------------------------
+
+function FilesView() {
+  const s = useStore();
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState(null);
+  const [sel, setSel] = useState(null);
+  const [preview, setPreview] = useState(null);
+  const sid = s.replay?.sid;
+  const q = sid ? `session=${encodeURIComponent(sid)}` : "";
+  useEffect(() => {
+    let stop = false;
+    const load = () => api(`/api/workspace?${q}`).then((d) => !stop && (setData(d), setErr(null)), (e) => !stop && setErr(e.message));
+    load();
+    const t = sessionRunning() ? setInterval(load, 4000) : null;
+    return () => { stop = true; clearInterval(t); };
+  }, [q, s.server?.busy]);
+  useEffect(() => {
+    if (!sel) return setPreview(null);
+    setPreview({ loading: true });
+    api(`/api/workspace/file?path=${encodeURIComponent(sel)}&${q}`).then(setPreview, (e) => setPreview({ error: e.message }));
+  }, [sel, q, data?.files?.find((f) => f.path === sel)?.mtime]);
+  if (err) return html`<${Empty} title="No workspace">${err}</${Empty}>`;
+  if (!data) return html`<p class="muted pane">Loading…</p>`;
+  const file = data.files.find((f) => f.path === sel);
+  return html`<div class=${`files ${sel ? "has-sel" : ""}`}>
+    <div class="filelist">
+      <div class="row between files-head"><span class="small muted mono" title=${data.root}>${clip(data.root, 60)}</span>
+        <a class="btn small" href=${`/api/export?${q}`} download><${Icon} name="download" />Zip</a></div>
+      ${data.files.length === 0 && html`<${Empty} title="No files yet">Workers write deliverables here with write_workspace.</${Empty}>`}
+      ${data.files.map((f) => {
+        const last = f.writes?.[f.writes.length - 1];
+        return html`<button class=${`file ${sel === f.path ? "on" : ""}`} onClick=${() => setSel(f.path)}>
+          <span class="fpath mono">${f.path}</span>
+          <span class="fmeta small muted">${fmtBytes(f.size)}${last ? html` · <span class="writer">${last.agent_name}</span>` : f.symlink ? " · symlink" : ""}</span>
+        </button>`;
+      })}
+      ${data.truncated && html`<p class="small muted">Showing the first ${data.files.length} files.</p>`}
+    </div>
+    <div class="preview">
+      ${!sel && html`<${Empty} title="Pick a file">Every file shows which agent wrote it. Files written by running code (exec_workspace) have no writer recorded.</${Empty}>`}
+      ${sel && html`<div class="row between preview-head"><button class="icon-btn only-sm" aria-label="Back" onClick=${() => setSel(null)}><${Icon} name="back" /></button>
+        <span class="mono small">${sel}</span>
+        <a class="btn small" href=${`/api/workspace/download?path=${encodeURIComponent(sel)}&${q}`} download><${Icon} name="download" />Download</a></div>`}
+      ${file?.writes?.length > 0 && html`<div class="writes small">${file.writes.map((w) => html`<span class="write"><a href="#" onClick=${(e) => { e.preventDefault(); selectAgent(w.agent_id); }}>${w.agent_name}</a> ${w.tool}${w.mode ? ` (${w.mode})` : ""} · ${fmtTime(w.ts)}</span>`)}</div>`}
+      ${preview?.loading && html`<p class="muted">Loading…</p>`}
+      ${preview?.error && html`<p class="error">${preview.error}</p>`}
+      ${preview && !preview.loading && !preview.error && (preview.binary
+        ? html`<${Empty} title="Binary file">${fmtBytes(preview.size)}: download it to open.</${Empty}>`
+        : html`<pre class="code">${preview.text}</pre>${preview.truncated && html`<p class="small muted">Preview truncated; download for the full file.</p>`}`)}
+    </div>
+  </div>`;
+}
+
+// -- story / stats / report -------------------------------------------------------------------
+
+function StoryView() {
+  const s = useStore();
+  const v = view();
+  const story = v.session?.story || [];
+  if (!s.server?.narrator && !story.length) return html`<${Empty} title="Story Mode is off">Set TASKGENIE_NARRATOR=true to get running commentary.</${Empty}>`;
+  if (!story.length) return html`<${Empty} title="The narrator is warming up…">A dry, sarcastic take on the run appears here every minute or so.</${Empty}>`;
+  return html`<div class="story">${story.map((e) => html`<p><span class="muted small">${fmtTime(e.ts)}</span> ${e.text}</p>`)}</div>`;
+}
+
+function StatsView() {
+  const s = useStore();
+  const [stats, setStats] = useState(null);
+  const [err, setErr] = useState(null);
+  const [sort, setSort] = useState(["tokens", -1]);
+  const sid = s.replay?.sid || s.session?.session_id;
+  useEffect(() => {
+    if (!sid) return;
+    let stop = false;
+    const load = () => api(`/api/stats?session=${encodeURIComponent(sid)}`).then((d) => !stop && setStats(d), (e) => !stop && setErr(e.message));
+    load();
+    const t = sessionRunning() ? setInterval(load, 5000) : null;
+    return () => { stop = true; clearInterval(t); };
+  }, [sid, s.server?.busy]);
+  if (!sid) return html`<${Empty} title="No session" />`;
+  if (err) return html`<p class="error pane">${err}</p>`;
+  if (!stats) return html`<p class="muted pane">Loading…</p>`;
+  const rows = Object.entries(stats.agents).map(([id, a]) => ({ id, ...a, tokens: a.prompt_tokens + a.completion_tokens,
+    tools: Object.values(a.tool_calls).reduce((x, y) => x + y, 0) }));
+  const [key, dir] = sort;
+  rows.sort((a, b) => (a[key] > b[key] ? 1 : a[key] < b[key] ? -1 : 0) * dir);
+  const toolTotals = {};
+  for (const r of rows) for (const [t, n] of Object.entries(r.tool_calls)) toolTotals[t] = (toolTotals[t] || 0) + n;
+  const tools = Object.entries(toolTotals).sort((a, b) => b[1] - a[1]);
+  const maxTool = tools[0]?.[1] || 1;
+  const th = (k, label) => html`<th class=${key === k ? "sorted" : ""} onClick=${() => setSort([k, key === k ? -dir : -1])}>${label}${key === k ? (dir < 0 ? " ↓" : " ↑") : ""}</th>`;
+  const cards = [
+    ["Duration", stats.duration_seconds != null ? fmtDuration(stats.duration_seconds) : "–"],
+    ["LLM calls", fmtCount(stats.llm_calls_total)],
+    ["Tokens in", fmtCount(stats.prompt_tokens_total)],
+    ["Tokens out", fmtCount(stats.completion_tokens_total)],
+    ["Tool calls", fmtCount(stats.tool_call_total)],
+    ["Hires / fires", `${stats.hires} / ${stats.fires}`],
+    ["Reviews ✓ / ✗", `${stats.reviews_accepted} / ${stats.reviews_rejected}`],
+    ["Blockers", `${stats.blockers_total} (${stats.blockers_escalated_to_user} to you)`],
+    ["Questions to you", stats.questions_asked],
+    ["Follow-ups raised", stats.follow_ups_total],
+  ];
+  if (stats.estimated_cost) cards.push(["Est. cost", `$${stats.estimated_cost.toFixed(2)}`]);
+  return html`<div class="stats">
+    <div class="cards">${cards.map(([k, v]) => html`<div class="card"><div class="card-k">${k}</div><div class="card-v">${v}</div></div>`)}</div>
+    <div class="stats-grid">
+      <div class="tablewrap"><table class="table">
+        <thead><tr>${th("name", "Agent")}${th("role_type", "Role")}${th("status", "Status")}${th("llm_calls", "Calls")}${th("tokens", "Tokens")}${th("tools", "Tools")}${th("follow_ups_raised", "Follow-ups")}</tr></thead>
+        <tbody>${rows.map((r) => html`<tr onClick=${() => view().agents.has(r.id) && selectAgent(r.id)}>
+          <td>${r.name}</td><td><${RoleBadge} role=${r.role_type} /></td><td><${StatusChip} status=${r.status} /></td>
+          <td>${r.llm_calls}</td><td title=${`${r.prompt_tokens} in / ${r.completion_tokens} out`}>${fmtCount(r.tokens)}</td><td>${r.tools}</td><td>${r.follow_ups_raised}</td></tr>`)}</tbody>
+      </table></div>
+      <div class="toolbars"><h3>Tools used</h3>${tools.map(([t, n]) => html`<div class="bar"><span class="mono small">${t}</span><span class="bar-track"><span class="bar-fill" style=${`width:${(100 * n) / maxTool}%`}></span></span><span class="small">${n}</span></div>`)}</div>
+    </div>
+  </div>`;
+}
+
+function ReportView() {
+  const s = useStore();
+  const v = view();
+  const report = v.session?.report;
+  const htmlBody = report?.report_html || s.replay?.finalReportHtml;
+  if (!htmlBody) return html`<${Empty} title="No report yet">The CEO's final report appears here when a turn finishes.</${Empty}>`;
+  return html`<div class="report">
+    ${report?.artifacts && Object.keys(report.artifacts).length > 0 && html`<details class="artifacts small muted"><summary>Saved copies</summary>
+      ${[...Object.values(report.artifacts), report.readme].filter(Boolean).map((p) => html`<div class="mono">${p}</div>`)}</details>`}
+    <article class="markdown" dangerouslySetInnerHTML=${{ __html: htmlBody }}></article>
+  </div>`;
+}
+
+// -- sessions -------------------------------------------------------------------------------------
+
+function SessionsView() {
+  const s = useStore();
+  const [task, setTask] = useState("");
+  const [project, setProject] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    loadSessions();
+  }, []);
+  const serve = s.server?.mode === "serve";
+  const running = !!s.server?.busy;
+  const start = async () => {
+    setBusy(true);
+    try {
+      await socket.request({ t: "start_session", task: task.trim(), project: project.trim() || null });
+      setTask("");
+      setProject("");
+      closeReplay();
+      setView("org");
+    } catch (e) {
+      toast(e.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const resume = async (sid) => {
+    try {
+      await socket.request({ t: "resume_session", session_id: sid });
+      closeReplay();
+      setView("org");
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+  const stop = async () => {
+    if (!(await confirmDialog({ title: "Stop the running session?", body: "Work in progress is interrupted and saved; resume it later.", confirm: "Stop", danger: true }))) return;
+    try {
+      await socket.request({ t: "stop_session" });
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+  return html`<div class="sessions">
+    ${serve
+      ? html`<section class="newtask">
+        <h2>New task</h2>
+        ${running
+          ? html`<p class="muted">A session is running. <a href="#" onClick=${(e) => { e.preventDefault(); closeReplay(); setView("org"); }}>Open it</a> or <a href="#" onClick=${(e) => { e.preventDefault(); stop(); }}>stop it</a> to start another.</p>`
+          : html`<textarea rows="3" placeholder="What should the team do?" value=${task} onInput=${(e) => setTask(e.target.value)}
+              onKeyDown=${(e) => e.key === "Enter" && (e.ctrlKey || e.metaKey) && task.trim() && start()}></textarea>
+            <div class="row gap wrap"><input placeholder="Project folder name (optional)" value=${project} onInput=${(e) => setProject(e.target.value)} />
+            <button class="btn primary" disabled=${busy || !task.trim()} onClick=${start}>Start</button></div>`}
+      </section>`
+      : html`<p class="callout info small">This page belongs to a single run (<code>taskgenie "task"</code>). Run <code>taskgenie --serve</code> to start and resume sessions from the browser. Past sessions can still be replayed here.</p>`}
+    <h2>Sessions</h2>
+    ${!s.sessions && html`<p class="muted">Loading…</p>`}
+    ${s.sessions?.length === 0 && html`<${Empty} title="No sessions yet" />`}
+    <div class="session-list">
+      ${s.sessions?.map((r) => html`<div class=${`session ${r.active ? "active" : ""}`}>
+        <div class="session-main">
+          <div class="session-task">${r.task}</div>
+          <div class="small muted">${fmtDateTime(r.started_at)} · ${r.agent_count || 0} agents · ${fmtCount(r.total_tokens)} tokens · <span class="mono">${r.session_id}</span></div>
+        </div>
+        <div class="session-side">
+          ${r.active ? html`<span class="chip tone-working">Live</span>` : html`<${PhaseChip} phase=${r.status} />`}
+          <div class="row gap">
+            ${r.active
+              ? html`<button class="btn small primary" onClick=${() => { closeReplay(); setView("org"); }}>Open</button>`
+              : html`<button class="btn small" onClick=${() => openReplay(r.session_id)}>Replay</button>`}
+            ${serve && !running && !r.active && html`<button class="btn small" onClick=${() => resume(r.session_id)}>Resume</button>`}
+          </div>
+        </div>
+      </div>`)}
+    </div>
+  </div>`;
+}
+
+// -- replay bar -------------------------------------------------------------------------------------
+
+function ReplayBar() {
+  const s = useStore();
+  const r = s.replay;
+  const [pos, setPos] = useState(r?.until || 0);
+  const timer = useRef(null);
+  useEffect(() => setPos(r?.until || 0), [r?.until]);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  if (!r) return null;
+  const go = (n) => {
+    setPos(n);
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => openReplay(r.sid, n), 120);
+  };
+  const play = () => {
+    if (r.playing) return update((x) => (x.replay.playing = false));
+    update((x) => (x.replay.playing = true));
+    const step = Math.max(1, Math.round(r.total / 120));
+    const tick = async () => {
+      if (!store.replay?.playing) return;
+      const next = Math.min(store.replay.total, store.replay.until + step);
+      await openReplay(store.replay.sid, next);
+      if (next >= store.replay.total) return update((x) => x.replay && (x.replay.playing = false));
+      setTimeout(tick, 350);
+    };
+    if (r.until >= r.total) openReplay(r.sid, 0).then(() => setTimeout(tick, 350));
+    else tick();
+  };
+  const mark = r.marks?.reduce((best, m) => (m.i <= pos ? m : best), r.marks[0]);
+  const live = s.server?.busy && s.server.active_session === r.sid;
+  return html`<div class="replaybar">
+    <button class="icon-btn" aria-label=${r.playing ? "Pause replay" : "Play replay"} onClick=${play}><${Icon} name=${r.playing ? "pause" : "play"} /></button>
+    <input type="range" min="0" max=${r.total} value=${pos} onInput=${(e) => go(Number(e.target.value))} aria-label="Replay position" />
+    <span class="small muted nowrap">${pos}/${r.total}${mark?.ts ? ` · ${fmtTime(mark.ts)}` : ""}</span>
+    <button class="btn small" onClick=${() => { closeReplay(); if (!live) setView("sessions"); }}>${live ? "Back to live" : "Close"}</button>
+  </div>`;
+}
+
+// -- app -------------------------------------------------------------------------------------------------
+
+function MobileNav() {
+  const s = useStore();
+  const items = [["org", "Org"], ["log", "Log"], ["files", "Files"], ["report", "Report"], ["sessions", "More"]];
+  return html`<nav class="mobilenav">${items.map(([id, label]) => html`<button class=${s.view === id ? "on" : ""} onClick=${() => setView(id)}>${label}</button>`)}</nav>`;
+}
+
+function App() {
+  const s = useStore();
+  const small = useMedia("(max-width: 760px)");
+
+  useEffect(() => {
+    applyTheme(s.theme);
+    // The canvas can't read CSS variables: recolour it now that the theme
+    // attribute is in place (child effects run before this one).
+    window.__tgGraph?.restyle();
+  }, [s.theme]);
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        if (store.dialog) return closeDialog(null);
+        if (small) return update((x) => (x.inspectorOpen = false));
+        return closeInspector();
+      }
+      if (isTyping(e) || e.ctrlKey || e.metaKey || e.altKey) return;
+      const v = VIEWS.find(([, , k]) => k === e.key);
+      if (v) return setView(v[0]);
+      if (e.key === "?") return update((x) => (x.dialog = { type: "help" }));
+      if (e.key === "f") return toggleFired();
+      if (e.key === "g") return update((x) => (x.follow = !x.follow));
+      if (e.key === ".") return window.__tgGraph?.fit();
+      if (e.key === "/") {
+        e.preventDefault();
+        setView("log");
+        setTimeout(() => document.getElementById("log-search")?.focus(), 50);
+        return;
+      }
+      if (e.key === "m") {
+        e.preventDefault();
+        return document.getElementById("composer")?.focus();
+      }
+      if (e.key === "j" || e.key === "k") {
+        const ids = [...view().agents.keys()];
+        if (!ids.length) return;
+        const i = ids.indexOf(store.selected);
+        const next = ids[(i + (e.key === "j" ? 1 : -1) + ids.length) % ids.length];
+        selectAgent(next);
+        window.__tgGraph?.focus(next);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [small]);
+
+  // The inspector only takes room when there's an agent to show (follow
+  // mode picks one as soon as work starts); otherwise the view gets the
+  // full width.
+  const showInspector = !!view().session && !!s.selected && view().agents.has(s.selected);
+  const mainView = {
+    org: OrgView, log: LogView, files: FilesView, story: StoryView, stats: StatsView, report: ReportView, sessions: SessionsView,
+  }[s.view] || OrgView;
+  return html`<div class=${`app ${small ? "small" : ""} ${s.inspectorOpen ? "insp-open" : ""}`}>
+    <${Header} />
+    <${ConnectionBanner} />
+    ${!small && html`<${Tabs} />`}
+    <div class=${`body ${showInspector ? "with-inspector" : ""}`}>
+      <main class="main">
+        <${mainView} />
+        <${PromptCard} />
+      </main>
+      ${showInspector && html`<${Inspector} />`}
+    </div>
+    <${ReplayBar} />
+    ${small && html`<${MobileNav} />`}
+    <${Dialogs} />
+    <${Toasts} />
+  </div>`;
+}
+
+function applyTheme(theme) {
+  const root = document.documentElement;
+  if (theme === "auto") delete root.dataset.theme;
+  else root.dataset.theme = theme;
+}
+
+// Before the first render, so the org chart's canvas is built in the right
+// colours.
+applyTheme(store.theme);
+render(html`<${App} />`, document.getElementById("app"));
+socket.connect();

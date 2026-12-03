@@ -383,19 +383,19 @@ async def test_overwrite_after_read_warns(tmp_path: Path) -> None:
     print("[overwrite_after_read_warns] OK")
 
 
-async def test_tui_sees_ceo(tmp_path: Path) -> None:
-    """The CEO is created before tui.run() is scheduled, so its spawn
-    event fires before any TUI subscriber exists. Without the startup
-    snapshot, the CEO is invisible in the hierarchy panel and the first
-    manager becomes the de-facto root.
+async def test_ui_sees_ceo(tmp_path: Path) -> None:
+    """Agents can exist before the web UI's view model sees their spawn
+    events (e.g. a browser connects late, or the bus dropped events). The
+    snapshot path seeds them from Agent.REGISTRY; without it the CEO would
+    be invisible and the first manager would become the de-facto root.
     """
     object.__setattr__(CONFIG, "data_dir", str(tmp_path))
     CONFIG.sessions_dir.mkdir(parents=True, exist_ok=True)
     os.environ[PROJECTS_ROOT_ENV] = str(tmp_path / "projects-tui")
     Agent.REGISTRY.clear()
 
-    # Spin up a CEO + manager + worker, then construct the TUI
-    # AFTERWARDS to mimic the production order in __main__.py.
+    # Spin up a CEO + manager + worker, then build the view model
+    # AFTERWARDS, as when a browser connects late.
     session = Session.create("tui ceo task")
     Agent.SCRATCH_ROOT = str(session.scratch_root)
     Agent.WORKSPACE_ROOT = str(session.project_dir)
@@ -417,27 +417,26 @@ async def test_tui_sees_ceo(tmp_path: Path) -> None:
     )
     mgr.children.append(worker)
 
-    from taskgenie.tui import TUI
+    from taskgenie.viewmodel import ViewModel
 
-    tui = TUI(task="dummy")
-    # All spawn events fired BEFORE tui exists; they're lost to BUS.
-    assert tui.root_id is None
-    assert tui.agents == {}
+    vm = ViewModel(None)
+    # All spawn events fired BEFORE the view model existed.
+    assert vm.root_id is None
+    assert vm.agents == {}
 
-    # The snapshot call is what tui.run() runs first; verify it
-    # populates self.agents from REGISTRY and sets root to the CEO.
-    tui._snapshot_initial_agents()
-    assert tui.root_id == ceo.id
-    assert ceo.id in tui.agents
-    assert mgr.id in tui.agents
-    assert worker.id in tui.agents
-    assert tui.agents[ceo.id].children_ids == [mgr.id]
-    assert tui.agents[mgr.id].children_ids == [worker.id]
+    vm.seed_from_registry(Agent.REGISTRY)
+    assert vm.root_id == ceo.id
+    assert ceo.id in vm.agents
+    assert mgr.id in vm.agents
+    assert worker.id in vm.agents
+    assert vm.agents[ceo.id].children_ids == [mgr.id]
+    assert vm.agents[mgr.id].children_ids == [worker.id]
+    assert vm.agents[worker.id].parent_id == mgr.id
     # Idempotent on re-call -- doesn't double-link
-    tui._snapshot_initial_agents()
-    assert tui.agents[ceo.id].children_ids == [mgr.id]
+    vm.seed_from_registry(Agent.REGISTRY)
+    assert vm.agents[ceo.id].children_ids == [mgr.id]
 
-    print("[tui_sees_ceo] OK")
+    print("[ui_sees_ceo] OK")
 
 
 def test_safe_jsonable() -> None:
@@ -495,7 +494,7 @@ async def main() -> int:
     with tempfile.TemporaryDirectory() as d:
         await test_overwrite_after_read_warns(Path(d))
     with tempfile.TemporaryDirectory() as d:
-        await test_tui_sees_ceo(Path(d))
+        await test_ui_sees_ceo(Path(d))
     test_safe_jsonable()
     print("\nAll workspace tests passed.")
     return 0

@@ -4,7 +4,7 @@ the context window.
 Design choice: NOT a full Agent and NOT a bus event source. Pure async
 function that takes a message list and returns a compacted one. The
 calling Agent is responsible for emitting `compaction_start` /
-`compaction_end` events around the call so the TUI can show the
+`compaction_end` events around the call so the web UI can show the
 compaction on the TARGET agent's activity log (rather than as a spurious
 depth-99 tree node).
 
@@ -209,7 +209,7 @@ async def compact_messages(
     these so the repeat-compact floor only advances for genuine skips.
 
     Does NOT publish bus events; the caller (Agent) emits
-    `compaction_start` / `compaction_end` around the await so the TUI
+    `compaction_start` / `compaction_end` around the await so the web UI
     can route activity to the right target agent's display.
     """
     if keep_recent is None:

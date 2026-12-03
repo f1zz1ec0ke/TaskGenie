@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -24,10 +25,34 @@ EventKind = Literal[
     "follow_up_suggested",
     "compaction_start",
     "compaction_end",
+    # User interventions on a single agent: a message queued for / delivered
+    # into its history, and pause / resume / fire from the web UI.
+    "user_message",
+    "control",
+    # Session lifecycle (published by SessionRunner, agent_id "session"):
+    # `session` carries the phase (running / asking / blocked /
+    # awaiting_followup / ended ...), `prompt` opens or closes a request
+    # for user input, `report` carries a finished turn's report and
+    # artifact paths.
+    "session",
+    "prompt",
+    "report",
+    # Story Mode narration (agent_id "narrator").
+    "story",
 ]
 # Note: all kinds the agent emits via `_emit` should be in this Literal.
 # If you add a new emit call site, add the kind here too -- otherwise
 # the type checker requires `# type: ignore[arg-type]` at the call site.
+
+# The session whose code is running. Set at the top of a session's task;
+# asyncio copies the context into every task created from it, so each
+# agent's events are tagged with their session automatically -- including
+# stragglers that finish after the session ended. Consumers (web view
+# model, event logger, narrator) use the tag to ignore other sessions'
+# events in a long-running server.
+SESSION_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "taskgenie_session_id", default=None
+)
 
 
 @dataclass
@@ -37,6 +62,14 @@ class Event:
     agent_name: str
     ts: float = field(default_factory=time.time)
     data: dict[str, Any] = field(default_factory=dict)
+    session_id: str | None = field(default_factory=SESSION_ID.get)
+
+
+def belongs_to(event: Event, session_id: str | None) -> bool:
+    """True if `event` should be shown/recorded for `session_id`. Untagged
+    events (emitted outside any session context) are accepted, so code
+    paths and tests that never set SESSION_ID keep working."""
+    return event.session_id is None or event.session_id == session_id
 
 
 DEFAULT_QUEUE_MAXSIZE: int = 10_000

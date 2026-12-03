@@ -25,6 +25,67 @@ incompletions found by two reviewers independently (compaction_floor
 not persisted across rehydrate; tool-args/event-log truncation
 doesn't recurse into nested dicts).
 
+**v2 round 1 -- web UI (same branch):** the Rich TUI is retired in
+favour of a web UI (live org chart with nested team clusters, per-agent
+live generation, controls to message / pause / fire agents, files with
+attribution, replay, phone pairing) and a persistent `--serve` mode. See
+ARCHITECTURE.md (*Sessions, prompts and the terminal*, *Live generation*,
+*Web UI*). Fixed along the way:
+
+- **W1. `taskgenie --json` crashed whenever an agent used a tool.**
+  `dataclasses.asdict` rebuilds `Counter` fields by counting the
+  `(key, value)` pairs, producing tuple keys that `json.dumps` rejects.
+  `stats.to_dict` converts properly.
+- **W2. Deliverables could land inside the package.** On Windows/macOS
+  (case-insensitive filesystems) running from the repo root made
+  `./TaskGenie` the same directory as `./taskgenie`; projects now go to
+  `./TaskGenie-projects` in that case.
+- **W3. Terminal prompts blocked the event loop** (`console.input`), so
+  subordinates still running while the CEO waited on a question froze
+  until you answered. Prompts are async now (`PromptBroker`).
+- **W4. Reports' markdown tables rendered as raw pipes** (`commonmark`
+  preset); tables and strikethrough are enabled.
+
+An independent review of the web UI round then found the following
+(reproduced with scripted LLMs; regression tests in
+`tests/test_review_web1.py`, the lifecycle and sync ones verified to fail
+with their fix reverted):
+
+- **W5. Stop / Abandon / Ctrl+C at a CEO prompt saved still-running
+  subordinates as `working`.** The save ran before `cancel_tree_tasks`,
+  so a resumed CEO could neither re-assign them ("already running") nor
+  await them. `SessionRunner.run` saves again after cancelling, which
+  also persists anything done at the last prompt (a fire, a message).
+  A snapshot that still says `working` (the process died mid-turn) loads
+  as `interrupted`, with unanswered tool calls sealed
+  (`seal_unanswered_tool_calls`).
+- **W6. A browser connecting swallowed pending updates for every other
+  browser** (`snapshot_message` consumed the change set). The hub flushes
+  before a snapshot and no longer consumes changes there.
+- **W7. Selecting an agent duplicated its newest activity** (the detail
+  already held unflushed entries, then the patch repeated them). The hub
+  flushes before answering `watch`.
+- **W8. A pause replayed from `events.jsonl` survived a restart** and the
+  Resume button did nothing (pauses aren't saved). `ViewModel.restarted`
+  clears them after the replay.
+- **W9. A crash inside a `--serve` session left the UI on "Running"** and
+  made `shutdown()` re-raise. The session now ends with outcome `crashed`
+  and a notice; `shutdown()` doesn't re-raise.
+- **W10. Two servers on one host signed each other out** (cookies ignore
+  the port). The cookie name carries a short hash of the token.
+- **W11. Long reports were cut at 16 KB in the event log**, which replays
+  and resumed sessions show them from. Report events keep up to 1 MB.
+- **W12. The replay inspector received live activity** for the agent
+  last watched live. Entering a replay stops the live watch; live
+  messages are ignored while replaying.
+- **W13. The web "project" field accepted `../..` and absolute paths.**
+  A project must be one plain folder name (CLI too).
+- **W14. Every patch resent the whole report and story.** Patches carry
+  them only when they change; the client merges session patches.
+- **W15. A sign-in link opened from another site landed on "locked"**
+  (a cross-site 303 doesn't carry a SameSite=Strict cookie). The token
+  URL answers with a same-site refresh page instead.
+
 **Round four (branch `fix/cancellation-compaction-resume`):** whole-
 system review focused on runtime semantics (cancellation, long runs,
 resume). Every item below was reproduced with a scripted LLM before

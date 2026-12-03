@@ -15,7 +15,6 @@ Run with: python -m tests.test_review_rt4
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import re
 import sys
@@ -28,15 +27,9 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from rich.console import Console
 
 from taskgenie import agent as agent_module
 from taskgenie import archivist as archivist_module
-from taskgenie.__main__ import (
-    _interrupted_resume_note,
-    _reset_team,
-    _run_session_headless,
-)
 from taskgenie.agent import Agent
 from taskgenie.archivist import CompactionSkipped
 from taskgenie.config import CONFIG
@@ -45,6 +38,8 @@ from taskgenie.events import BUS
 from taskgenie.llm import LMStudioClient, coalesce_user_turns
 from taskgenie.prompts import CEO_ROLE_PROMPT, NO_TOOL_CALL_NUDGE
 from taskgenie.result import RunResult
+from taskgenie.runner import interrupted_resume_note as _interrupted_resume_note
+from taskgenie.runner import reset_team
 from taskgenie.tools import REGISTRY
 from taskgenie.tools import work as work_module
 
@@ -170,7 +165,12 @@ async def test_ctrl_c_during_await_results_propagates() -> None:
     restore = _install(llm)
     try:
         ceo_agent = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
-        main = asyncio.create_task(_run_session_headless(ceo_agent, "do it"))
+
+        async def session_main() -> RunResult:
+            # The session's top-level task awaiting the CEO, as in the runner.
+            return await asyncio.create_task(ceo_agent.run("do it"))
+
+        main = asyncio.create_task(session_main())
         await _wait_until(lambda: "CEO#2" in llm.calls and "Eng#0" in llm.calls)
         main.cancel()  # what asyncio.Runner does on SIGINT
         try:
@@ -355,8 +355,7 @@ async def test_reset_team_cancels_grandchild_tasks() -> None:
         await _wait_until(lambda: "wkr#0" in llm.calls)
 
         session = SimpleNamespace(mark_reset=lambda n: None)
-        console = Console(file=io.StringIO())
-        fired = await _reset_team(session, ceo, console)  # type: ignore[arg-type]
+        fired = await reset_team(session, ceo)  # type: ignore[arg-type]
         assert fired == 2, fired
         assert wt.done(), "/reset left a grandchild running"
     finally:

@@ -11,9 +11,9 @@ Targets coverage gaps surfaced by previous reviews but never filled:
 - MCP `_register_mcp_tool` name-collision auto-namespacing.
 - Resume of `status="asking"` (session quit mid-question).
 - Dedicated tests for round-two fixes that only have implicit
-  coverage today: R12 (Ctrl+C snapshot), R13 (ceo_task cleanup on
-  TUI raise), R22 (TUI tool_args truncation), R24 (Measurement
-  narrow-width clamp).
+  coverage today: R12 (Ctrl+C snapshot), R13 (no CEO task left behind),
+  R22 (activity-log tool_args truncation). (R24 tested the retired TUI's
+  column layout and went with it.)
 
 Run with: python -m tests.test_polish_coverage
 """
@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import io
 import os
 import sys
 import tempfile
@@ -31,19 +30,19 @@ from typing import Any, ClassVar
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from rich.console import Console
-from rich.tree import Tree
 
-from taskgenie import __main__ as cli_module
 from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
 from taskgenie.config import CONFIG
 from taskgenie.events import BUS, Event
+from taskgenie.interaction import PromptBroker
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
+from taskgenie.runner import RunOptions, SessionRunner, plan_resume
 from taskgenie.session import PROJECTS_ROOT_ENV, Session
 from taskgenie.tools.registry import REGISTRY
-from taskgenie.tui import TUI, _ColumnOverflowTree
+from taskgenie.viewmodel import ViewModel
+from tests.helpers import auto_answer, quiet_console
 
 
 def _new_ceo() -> Agent:
@@ -539,17 +538,27 @@ def test_mcp_register_records_error_on_double_collision() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _runner_for(session: Session, ceo: Agent, broker: PromptBroker) -> SessionRunner:
+    return SessionRunner(
+        session,
+        ceo,
+        broker=broker,
+        console=quiet_console(),
+        event_logger=None,
+        options=RunOptions(),
+    )
+
+
 def test_resume_of_asking_session_takes_question_branch(tmp_path: Path) -> None:
     """A session quit mid-question has status='asking' + an unresolved
-    `question` entry in history. Resume should take the question
-    branch (call _read_answer_input), not the blocker or follow-up
-    branches."""
+    `question` entry in history. Resume must ask that question again (not
+    the blocker or follow-up prompt); cancelling it ends the resume
+    cleanly with exit code 0."""
     with _isolated_data_paths(tmp_path):
         Agent.REGISTRY.clear()
         Agent.SCRATCH_ROOT = str(tmp_path)
         Agent.WORKSPACE_ROOT = str(tmp_path)
         session = Session.create("asking test")
-        # Plant a CEO + mark a question without answering it.
         ceo = Agent(name="CEO", role_type="ceo", system_prompt="...")
         session.set_ceo(ceo.id)
         session.mark_question(
@@ -559,172 +568,86 @@ def test_resume_of_asking_session_takes_question_branch(tmp_path: Path) -> None:
         session.save()
         assert session.data.status == "asking"
 
-        # Spy on which prompt was called.
-        called: dict[str, int] = {"answer": 0, "followup": 0, "unblock": 0}
-        real_answer = cli_module._read_answer_input
-        real_followup = cli_module._read_followup_input
-        real_unblock = cli_module._read_unblock_input
+        plan = plan_resume(session)
+        assert plan.kind == "question", plan
+        assert plan.data["question"] == "X or Y?"
+        assert plan.data["options"] == ["X", "Y"]
 
-        def spy_answer(*a, **kw):
-            called["answer"] += 1
-            # cancels the resume
+        broker = PromptBroker()
+        prompts = auto_answer(broker, [None])  # the user cancels
+        rc = asyncio.run(_runner_for(session, ceo, broker).run(plan=plan))
 
-        def spy_followup(*a, **kw):
-            called["followup"] += 1
-
-        def spy_unblock(*a, **kw):
-            called["unblock"] += 1
-
-        cli_module._read_answer_input = spy_answer  # type: ignore[assignment]
-        cli_module._read_followup_input = spy_followup  # type: ignore[assignment]
-        cli_module._read_unblock_input = spy_unblock  # type: ignore[assignment]
-        try:
-            rc = asyncio.run(cli_module._run_resume(session.session_id))
-        finally:
-            cli_module._read_answer_input = real_answer  # type: ignore[assignment]
-            cli_module._read_followup_input = real_followup  # type: ignore[assignment]
-            cli_module._read_unblock_input = real_unblock  # type: ignore[assignment]
-
-        # The resume cancelled cleanly because spy_answer returned None.
         assert rc == 0
-        assert called["answer"] == 1, called
-        assert called["followup"] == 0, called
-        assert called["unblock"] == 0, called
+        assert [p.kind for p in prompts] == ["question"]
     print("[resume_of_asking_session_takes_question_branch] OK")
 
 
 # ---------------------------------------------------------------------------
-# R12: Ctrl+C → snapshot (CancelledError catch path)
+# R12 + R13: Ctrl+C -> snapshot, exit 130, nothing left running
 # ---------------------------------------------------------------------------
 
 
-def test_drive_session_catches_cancelled_error_and_snapshots(tmp_path: Path) -> None:
-    """Python 3.11+'s asyncio.Runner converts SIGINT to CancelledError on
-    the running task. The catch must include CancelledError (not just
-    KeyboardInterrupt) for the snapshot promise to hold."""
+class _BlockingLLM:
+    """Never answers: the CEO is stuck mid-call when the cancel arrives."""
+
+    async def model_name(self) -> str:
+        return "blocking"
+
+    async def chat(self, *a, **kw):
+        await asyncio.Event().wait()
+        return {"content": "never", "tool_calls": []}
+
+
+def test_runner_snapshots_and_returns_130_when_cancelled(tmp_path: Path) -> None:
+    """Python 3.11+'s asyncio.Runner turns SIGINT into a cancel of the main
+    task. The runner must catch it, snapshot (so --resume works), return
+    130, and leave no CEO task running."""
     with _isolated_data_paths(tmp_path):
         Agent.REGISTRY.clear()
         Agent.SCRATCH_ROOT = str(tmp_path)
         Agent.WORKSPACE_ROOT = str(tmp_path)
         session = Session.create("ctrl-c test")
         ceo = Agent(name="CEO", role_type="ceo", system_prompt="...")
-        session.set_ceo(ceo.id)
 
-        # Replace _run_session with a stub that raises CancelledError.
-        real_run_session = cli_module._run_session
+        async def scenario() -> tuple[int, list[Any]]:
+            baseline = set(asyncio.all_tasks())
+            runner = _runner_for(session, ceo, PromptBroker())
+            task = asyncio.create_task(runner.run("msg"))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            rc = await task
+            leftover = [
+                t
+                for t in asyncio.all_tasks() - baseline
+                if not t.done() and t is not asyncio.current_task()
+            ]
+            return rc, leftover
 
-        async def fake_run_session(*a, **kw):
-            raise asyncio.CancelledError()
-
-        cli_module._run_session = fake_run_session  # type: ignore[assignment]
+        original = agent_module.LLM
+        agent_module.LLM = _BlockingLLM()  # type: ignore[assignment]
         try:
-            console = Console(file=io.StringIO(), force_terminal=False)
-            rc = asyncio.run(
-                cli_module._drive_session(
-                    console=console,
-                    session=session,
-                    mcp=_NoopMCP(),
-                    ceo=ceo,
-                    tui=TUI(task="t"),
-                    first_message="msg",
-                    logger=None,
-                    extra_output=None,
-                )
-            )
+            rc, leftover = asyncio.run(scenario())
         finally:
-            cli_module._run_session = real_run_session  # type: ignore[assignment]
+            agent_module.LLM = original
 
-        # Expected exit code 130 (Ctrl+C convention).
         assert rc == 130, rc
-        # The snapshot must have landed -- state.json exists with the
-        # CEO id recorded.
+        assert leftover == [], f"dangling tasks: {leftover}"
         loaded = Session.load(session.session_id)
         assert loaded.data.ceo_id == ceo.id
-    print("[drive_session_catches_cancelled_error_and_snapshots] OK")
+        assert loaded.data.agents[ceo.id]["status"] == "interrupted"
+    print("[runner_snapshots_and_returns_130_when_cancelled] OK")
 
 
 # ---------------------------------------------------------------------------
-# R13: ceo_task cleanup when TUI raises
+# R22: activity log trims large tool arguments
 # ---------------------------------------------------------------------------
 
 
-async def test_run_session_cleans_up_when_tui_raises(tmp_path: Path) -> None:
-    """If the TUI task raises mid-run, `_run_session` must (1) propagate
-    the TUI's exception promptly rather than hanging on the blocked
-    CEO, and (2) cancel-and-gather the ceo_task so no dangling task
-    remains.
-
-    The earlier version used `await ceo_task` alone which never
-    observed `tui_task` failures -- a TUI raise just left the CEO
-    blocked forever. Fixed in the same polish PR via FIRST_EXCEPTION
-    wait. This test verifies both contracts.
-    """
-    # Baseline of tasks NOT created by _run_session -- so when we
-    # filter for "what's left over", we don't mistakenly attribute
-    # something from the broader test runner.
-    baseline_tasks = {t for t in asyncio.all_tasks() if t is not asyncio.current_task()}
-
-    Agent.REGISTRY.clear()
-    Agent.SCRATCH_ROOT = str(tmp_path)
-    Agent.WORKSPACE_ROOT = str(tmp_path)
-    ceo = Agent(name="CEO", role_type="ceo", system_prompt="...")
-
-    class _RaisingTUI:
-        async def run(self, stop_when: asyncio.Task[Any]) -> None:
-            await asyncio.sleep(0.01)
-            raise RuntimeError("tui crashed")
-
-    class _BlockingLLM:
-        """Yields to the loop forever -- the CEO would never finish on
-        its own. This is the worst case the FIRST_EXCEPTION fix needs
-        to handle: TUI raises while CEO is blocked indefinitely; the
-        whole session must still terminate."""
-
-        async def model_name(self) -> str:
-            return "blocking"
-
-        async def chat(self, *a, **kw):
-            await asyncio.Event().wait()  # forever
-            return {"content": "never", "tool_calls": []}
-
-    original_llm = agent_module.LLM
-    agent_module.LLM = _BlockingLLM()
-    raised: BaseException | None = None
-    try:
-        try:
-            await cli_module._run_session(ceo, _RaisingTUI(), "do the thing")
-        except BaseException as exc:  # noqa: BLE001 -- the test asserts on whatever propagates
-            raised = exc
-
-        # Contract 1: the TUI's RuntimeError propagates promptly.
-        assert isinstance(raised, RuntimeError), (
-            f"expected TUI's RuntimeError to propagate; got {type(raised).__name__}: {raised}"
-        )
-        assert "tui crashed" in str(raised)
-
-        # Contract 2: no _run_session-created tasks left pending.
-        post_tasks = {t for t in asyncio.all_tasks() if t is not asyncio.current_task()}
-        new_pending = [t for t in (post_tasks - baseline_tasks) if not t.done()]
-        assert new_pending == [], (
-            f"dangling tasks created by _run_session: {new_pending}"
-        )
-    finally:
-        agent_module.LLM = original_llm
-    print("[run_session_cleans_up_when_tui_raises] OK")
-
-
-# ---------------------------------------------------------------------------
-# R22: TUI tool_args truncation explicit test
-# ---------------------------------------------------------------------------
-
-
-def test_tui_tool_call_truncates_large_string_arg_values() -> None:
-    tui = TUI(task="t")
-    tui._handle_event(
-        Event("spawn", "a1", "Worker", data={"role_type": "worker", "depth": 1})
-    )
+def test_view_model_tool_call_truncates_large_string_arg_values() -> None:
+    vm = ViewModel(None)
+    vm.apply(Event("spawn", "a1", "Worker", data={"role_type": "worker", "depth": 1}))
     big = "x" * 5000
-    tui._handle_event(
+    vm.apply(
         Event(
             "tool_call",
             "a1",
@@ -735,89 +658,30 @@ def test_tui_tool_call_truncates_large_string_arg_values() -> None:
             },
         )
     )
-    entry = tui.agents["a1"].activity_log[0]
+    entry = vm.agents["a1"].activity_log[0]
     stored = entry["tool_args"]["content"]
     assert len(stored) < len(big), f"content not truncated; stored {len(stored)} chars"
-    # The non-large arg passes through.
     assert entry["tool_args"]["path"] == "game.py"
-    print("[tui_tool_call_truncates_large_string_arg_values] OK")
+    print("[view_model_tool_call_truncates_large_string_arg_values] OK")
 
 
 # ---------------------------------------------------------------------------
-# R24: _ColumnOverflowTree narrow-width measurement
+# R27: resume snapshots after every mark_*
 # ---------------------------------------------------------------------------
 
 
-def test_column_overflow_tree_measure_clamps_at_narrow_widths() -> None:
-    """At terminal widths below MIN_COL_WIDTH (38), Measurement.minimum
-    must NOT exceed Measurement.maximum -- Rich crashes otherwise."""
-    cot = _ColumnOverflowTree(Tree("test"))
-    console = Console(file=io.StringIO(), width=20, force_terminal=False)
-    opts = console.options.update(width=20)
-    m = cot.__rich_measure__(console, opts)
-    assert m.minimum <= m.maximum, (m.minimum, m.maximum)
-    assert m.maximum == 20
-    # At a comfortable width, minimum == MIN_COL_WIDTH (38).
-    wide_opts = console.options.update(width=200)
-    wm = cot.__rich_measure__(console, wide_opts)
-    assert wm.minimum == _ColumnOverflowTree.MIN_COL_WIDTH
-    assert wm.maximum == 200
-    print("[column_overflow_tree_measure_clamps_at_narrow_widths] OK")
+class _CrashingLLM:
+    async def model_name(self) -> str:
+        return "crashing"
+
+    async def chat(self, *a, **kw):
+        raise RuntimeError("crashed during run")
 
 
-def test_column_overflow_tree_handles_label_between_term_width_and_floor() -> None:
-    """The wide-render floor (4096) must be high enough that very long
-    labels DON'T wrap during measurement -- otherwise the overflow
-    detection mis-counts lines for trees with long agent names.
-
-    Earlier version of this test used avail_w=50 and avail_h=4, which
-    short-circuited via `max_cols = 50 // 38 = 1` to the single-tree
-    fallback -- meaning the test passed under BOTH the old 200 floor
-    AND the new 4096 floor. Now we pick a width that allows multi-column
-    overflow AND enough nodes that the wide-render is actually invoked,
-    so a regression reverting the floor would surface as a mis-counted
-    line layout.
-    """
-    # Label that's longer than the OLD floor (200) but shorter than
-    # the new floor (4096). At the old floor it'd wrap during the
-    # wide-render; at 4096 it stays on one line.
-    long_label = "X" * 400
-    tree = Tree(long_label)
-    # Add enough children that the early-fits-check (which we just
-    # added in this same PR) doesn't short-circuit to the single-tree
-    # path -- we want to actually exercise the wide-render branch.
-    for i in range(50):
-        tree.add(f"node-{i}")
-    cot = _ColumnOverflowTree(tree)
-
-    # avail_w = 200 (enough for max_cols >= 5 since MIN_COL_WIDTH=38),
-    # avail_h = 6 -- small enough that the 50-child tree definitely
-    # overflows.
-    console = Console(file=io.StringIO(), width=200, force_terminal=False)
-    opts = console.options.update(width=200, height=6)
-    result = list(cot.__rich_console__(console, opts))
-    assert result, "expected at least one rendered piece"
-    # The result should be the multi-column Table.grid form (the
-    # overflow path), NOT a bare Tree. If the floor regressed to 200,
-    # the long_label would wrap during measurement and inflate the
-    # line count -- the test would still pass functionally, but we
-    # can at least assert that a non-Tree renderable came back.
-    from rich.table import Table as _Table
-
-    has_grid = any(isinstance(r, _Table) for r in result)
-    assert has_grid, f"expected multi-column Table.grid overflow path; got {result!r}"
-    print("[column_overflow_tree_handles_label_between_term_width_and_floor] OK")
-
-
-# ---------------------------------------------------------------------------
-# R27: _run_resume snapshots after every mark_*
-# ---------------------------------------------------------------------------
-
-
-def test_run_resume_snapshots_after_mark_answer(tmp_path: Path) -> None:
-    """After a user answers a paused question, the session state must
-    be flushed to disk -- otherwise a crash before _drive_session
-    completes would re-ask the same question on the next resume."""
+def test_resume_snapshots_after_mark_answer(tmp_path: Path) -> None:
+    """After the user answers a paused question, the session state must be
+    flushed to disk before the CEO's next turn -- otherwise a crash during
+    that turn would re-ask the same question on the next resume."""
     with _isolated_data_paths(tmp_path):
         Agent.REGISTRY.clear()
         Agent.SCRATCH_ROOT = str(tmp_path)
@@ -829,35 +693,25 @@ def test_run_resume_snapshots_after_mark_answer(tmp_path: Path) -> None:
         session.snapshot_agents({aid: a.to_dict() for aid, a in Agent.REGISTRY.items()})
         session.save()
 
-        # Stub the answer input to return a string, and stub
-        # _drive_session to raise BEFORE it saves anything -- this
-        # simulates a crash partway through the resume turn.
-        real_answer = cli_module._read_answer_input
-        real_drive = cli_module._drive_session
-
-        async def fake_drive(*a, **kw):
-            raise RuntimeError("crashed during run")
-
-        cli_module._read_answer_input = lambda *a, **kw: "the answer"  # type: ignore[assignment]
-        cli_module._drive_session = fake_drive  # type: ignore[assignment]
+        broker = PromptBroker()
+        auto_answer(broker, ["the answer", None])
+        original = agent_module.LLM
+        agent_module.LLM = _CrashingLLM()  # type: ignore[assignment]
         try:
-            try:
-                asyncio.run(cli_module._run_resume(session.session_id))
-            except RuntimeError:
-                pass
+            rc = asyncio.run(
+                _runner_for(session, ceo, broker).run(plan=plan_resume(session))
+            )
         finally:
-            cli_module._read_answer_input = real_answer  # type: ignore[assignment]
-            cli_module._drive_session = real_drive  # type: ignore[assignment]
+            agent_module.LLM = original
 
-        # Reload from disk; the answer entry must have been persisted.
+        assert rc == 1  # the crashed turn surfaced as an error; the user ended
         reloaded = Session.load(session.session_id)
         kinds = [h["kind"] for h in reloaded.data.history]
-        assert "answer" in kinds, (
-            f"R27 broken: mark_answer wasn't snapshotted; history kinds={kinds}"
-        )
+        assert "answer" in kinds, f"R27 broken: answer not snapshotted; kinds={kinds}"
+        assert kinds.index("answer") < kinds.index("error")
         ans = next(h for h in reloaded.data.history if h["kind"] == "answer")
         assert ans["text"] == "the answer"
-    print("[run_resume_snapshots_after_mark_answer] OK")
+    print("[resume_snapshots_after_mark_answer] OK")
 
 
 # ---------------------------------------------------------------------------
@@ -1240,7 +1094,6 @@ async def _async_tests(tmp_root: Path) -> None:
     ):
         (tmp_root / sub).mkdir(exist_ok=True)
     await test_tool_fire_cancels_pending_child_task()
-    await test_run_session_cleans_up_when_tui_raises(tmp_root / "r13")
     # Copy tools
     await test_copy_to_workspace_create_mode(tmp_root / "copy1")
     await test_copy_to_workspace_create_refuses_existing(tmp_root / "copy2")
@@ -1297,15 +1150,12 @@ def _sync_tests(tmp_root: Path) -> None:
     test_mcp_register_records_error_on_double_collision()
     # resume of asking
     test_resume_of_asking_session_takes_question_branch(tmp_root / "asking")
-    # R12
-    test_drive_session_catches_cancelled_error_and_snapshots(tmp_root / "ctrlc")
+    # R12 + R13
+    test_runner_snapshots_and_returns_130_when_cancelled(tmp_root / "ctrlc")
     # R22
-    test_tui_tool_call_truncates_large_string_arg_values()
-    # R24
-    test_column_overflow_tree_measure_clamps_at_narrow_widths()
-    test_column_overflow_tree_handles_label_between_term_width_and_floor()
+    test_view_model_tool_call_truncates_large_string_arg_values()
     # R27
-    test_run_resume_snapshots_after_mark_answer(tmp_root / "r27")
+    test_resume_snapshots_after_mark_answer(tmp_root / "r27")
     # Anchor + copy-tools registration
     test_ceo_prompt_still_carries_followup_anchor()
     test_copy_tools_registered_as_worker_only()

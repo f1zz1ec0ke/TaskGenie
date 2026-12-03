@@ -765,26 +765,24 @@ def test_event_logger_truncates_large_string_fields() -> None:
 
 
 def test_empty_narrate_does_not_touch_view() -> None:
-    from taskgenie.tui import TUI
+    from taskgenie.viewmodel import ViewModel
 
-    tui = TUI(task="t")
-    tui._handle_event(
-        Event("spawn", "a1", "Worker", data={"role_type": "worker", "depth": 1})
-    )
-    view = tui.agents["a1"]
+    vm = ViewModel(None)
+    vm.apply(Event("spawn", "a1", "Worker", data={"role_type": "worker", "depth": 1}))
+    view = vm.agents["a1"]
     # Manually set last_activity into the past so we can detect a reset.
     view.last_activity = time.time() - 100.0
     view.status = "working"
     old_activity = view.last_activity
 
-    tui._handle_event(Event("narrate", "a1", "Worker", data={"text": ""}))
+    vm.apply(Event("narrate", "a1", "Worker", data={"text": ""}))
     assert view.last_activity == old_activity, (
-        "empty narrate should NOT have called _touch (which resets last_activity); "
-        "the thinking-N-s indicator depends on this"
+        "empty narrate should NOT reset last_activity; the UI's "
+        "'active N ago' / quiet-agent indicators depend on this"
     )
     # And a non-empty narrate should still touch.
-    tui._handle_event(Event("narrate", "a1", "Worker", data={"text": "hello"}))
-    assert view.last_activity > old_activity, "non-empty narrate should _touch"
+    vm.apply(Event("narrate", "a1", "Worker", data={"text": "hello"}))
+    assert view.last_activity > old_activity, "non-empty narrate should touch"
     print("[empty_narrate_does_not_touch_view] OK")
 
 

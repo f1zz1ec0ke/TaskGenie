@@ -13,7 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from taskgenie.events import BUS, Event
+from taskgenie.events import BUS, Event, belongs_to
 
 # Cap any individual string field in an event's `data` payload to keep the
 # log line size bounded. Large tool outputs are already dump-routed to
@@ -24,28 +24,32 @@ from taskgenie.events import BUS, Event
 # missed the largest realistic offender (write_workspace's content arg
 # nested inside the args dict).
 _MAX_EVENT_FIELD_CHARS = 16 * 1024
+# The CEO's report is the deliverable, and replays (and a resumed session's
+# web view) show it from this log: keep it whole, within reason. One per
+# turn, so it can't blow the file up the way tool arguments can.
+_MAX_REPORT_FIELD_CHARS = 1024 * 1024
+_FIELD_LIMITS = {"report": _MAX_REPORT_FIELD_CHARS}
 
 
-def _truncate_for_log(data: dict[str, Any]) -> dict[str, Any]:
+def _truncate_for_log(
+    data: dict[str, Any], limit: int = _MAX_EVENT_FIELD_CHARS
+) -> dict[str, Any]:
     """Recursively cap every string leaf in `data`. Walks dicts and lists
     so nested content (notably `tool_call.args.content`) is truncated."""
 
     def trunc(v: Any) -> Any:
         if isinstance(v, str):
-            if len(v) > _MAX_EVENT_FIELD_CHARS:
-                return (
-                    v[:_MAX_EVENT_FIELD_CHARS]
-                    + f"…[truncated for log; original {len(v)} chars]"
-                )
+            if len(v) > limit:
+                return v[:limit] + f"…[truncated for log; original {len(v)} chars]"
             return v
         if isinstance(v, dict):
             return {k: trunc(x) for k, x in v.items()}
         if isinstance(v, (list, tuple)):
             return [trunc(x) for x in v]
         if isinstance(v, (bytes, bytearray)):
-            if len(v) > _MAX_EVENT_FIELD_CHARS:
+            if len(v) > limit:
                 return (
-                    repr(bytes(v[:_MAX_EVENT_FIELD_CHARS]))
+                    repr(bytes(v[:limit]))
                     + f"…[truncated for log; original {len(v)} bytes]"
                 )
             return repr(bytes(v))
@@ -55,8 +59,11 @@ def _truncate_for_log(data: dict[str, Any]) -> dict[str, Any]:
 
 
 class JSONLEventLogger:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, session_id: str | None = None) -> None:
         self.path = path
+        # Only this session's events are written (others -- e.g. stragglers
+        # from a previous session in a long-running server -- are skipped).
+        self.session_id = session_id
         self._task: asyncio.Task[None] | None = None
         self._queue: asyncio.Queue[Event] | None = None
         self._stop: asyncio.Event = asyncio.Event()
@@ -107,9 +114,14 @@ class JSONLEventLogger:
                 except TimeoutError:
                     continue
                 try:
+                    if not belongs_to(event, self.session_id):
+                        continue
                     row = asdict(event)
                     if isinstance(row.get("data"), dict):
-                        row["data"] = _truncate_for_log(row["data"])
+                        row["data"] = _truncate_for_log(
+                            row["data"],
+                            _FIELD_LIMITS.get(event.kind, _MAX_EVENT_FIELD_CHARS),
+                        )
                     f.write(json.dumps(row, default=str) + "\n")
                     f.flush()
                 finally:

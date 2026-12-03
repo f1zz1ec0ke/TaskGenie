@@ -10,10 +10,11 @@ A2. tools/work.py:_safe_path used `str.startswith` for containment, which
     accepts siblings whose name shares a prefix with the base dir
     (/tmp/scratch-evil vs /tmp/scratch). Now uses parents-containment.
 
-A3. tui.py:_build_log_panel ran the event log through Text.from_markup,
-    which would re-interpret any [red]...[/] (etc.) the LLM put into a
-    name, narration, or blocker reason. Agent-supplied fields are now
-    escaped at the _log() call sites.
+A3. The (since retired) TUI ran its event log through Text.from_markup,
+    which re-interpreted any [red]...[/] (etc.) the LLM put into a name,
+    narration or blocker reason. The same guarantee now applies to the web
+    view model (agent text stored verbatim, rendered as text) and the
+    terminal event lines (printed as plain Text).
 
 Run with: python -m tests.test_review_pra
 """
@@ -30,13 +31,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from rich.console import Console
+from rich.text import Text
 
 from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
 from taskgenie.events import Event
 from taskgenie.prompts import CEO_ROLE_PROMPT
+from taskgenie.terminal import format_event
 from taskgenie.tools.work import _safe_path
-from taskgenie.tui import TUI
+from taskgenie.viewmodel import ViewModel
 
 # ---------------------------------------------------------------------------
 # A1: tool_call_ids are sealed before early return
@@ -268,70 +271,66 @@ def test_safe_path_rejects_absolute_escape(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _render_log_panel(tui: TUI) -> str:
-    """Render the event log panel to a plain string with ANSI stripped."""
+def _terminal_line(event: Event) -> str:
+    """Render an event the way the terminal prints it (plain Text, never
+    parsed as Rich markup) and return what a user would see."""
+    line = format_event(event)
+    assert line is not None
     buf = Console(
         file=io.StringIO(),
         force_terminal=False,
-        width=200,
+        width=300,
         color_system=None,
         record=True,
     )
-    buf.print(tui._build_log_panel())
+    buf.print(Text(line))
     return buf.export_text()
 
 
 def test_agent_name_with_markup_is_escaped_in_log() -> None:
-    """An LLM that picks the agent name `[red]EVIL[/]` must NOT have those
-    brackets re-interpreted as Rich markup in the event log."""
-    tui = TUI(task="t")
-    tui._handle_event(
-        Event(
-            "spawn",
-            "a1",
-            "[red]EVIL[/]",
-            data={"role_type": "worker", "depth": 1},
-        )
+    """An LLM that picks the agent name `[red]EVIL[/]` must see exactly that
+    in the web UI's log (the browser renders it as text) and in the
+    terminal (printed as plain Text, never parsed as Rich markup)."""
+    vm = ViewModel(None)
+    vm.apply(
+        Event("spawn", "a1", "[red]EVIL[/]", data={"role_type": "worker", "depth": 1})
     )
-    out = _render_log_panel(tui)
-    # The literal brackets must survive; if Rich had re-parsed them, the
-    # output would just be "EVIL" with no brackets visible.
+    entry = vm.log[-1]
+    assert entry["agent_name"] == "[red]EVIL[/]"
+    assert "[red]EVIL[/]" in entry["text"]
+    out = _terminal_line(
+        Event("spawn", "a1", "[red]EVIL[/]", data={"role_type": "worker"})
+    )
     assert "[red]EVIL[/]" in out, out
     print("[agent_name_with_markup_is_escaped_in_log] OK")
 
 
 def test_blocker_reason_with_markup_is_escaped_in_log() -> None:
-    """A blocker reason containing Rich markup must not break out into
-    styling on the log screen."""
-    tui = TUI(task="t")
-    tui._handle_event(
-        Event("spawn", "a1", "Worker", data={"role_type": "worker", "depth": 1})
+    """A blocker reason containing markup must stay literal everywhere."""
+    vm = ViewModel(None)
+    vm.apply(Event("spawn", "a1", "Worker", data={"role_type": "worker", "depth": 1}))
+    blocked = Event(
+        "blocked",
+        "a1",
+        "Worker",
+        data={
+            "reason": "[link=file:///etc/passwd]click me[/link]",
+            "needs": "[bold]hack everything[/]",
+        },
     )
-    tui._handle_event(
-        Event(
-            "blocked",
-            "a1",
-            "Worker",
-            data={
-                "reason": "[link=file:///etc/passwd]click me[/link]",
-                "needs": "[bold]hack everything[/]",
-            },
-        )
-    )
-    out = _render_log_panel(tui)
-    # Brackets must be preserved verbatim.
+    vm.apply(blocked)
+    assert "[link=file:///etc/passwd]click me[/link]" in vm.log[-1]["text"]
+    assert vm.agents["a1"].blocker_needs == "[bold]hack everything[/]"
+    out = _terminal_line(blocked)
     assert "[link=file:///etc/passwd]click me[/link]" in out, out
-    assert "[bold]hack everything[/]" in out, out
     print("[blocker_reason_with_markup_is_escaped_in_log] OK")
 
 
 def test_tool_args_with_markup_is_escaped_in_log() -> None:
-    """Tool arguments are LLM-generated; markup in them must not escape."""
-    tui = TUI(task="t")
-    tui._handle_event(
-        Event("spawn", "a1", "Worker", data={"role_type": "worker", "depth": 1})
-    )
-    tui._handle_event(
+    """Tool arguments are LLM-generated; markup in them must stay literal."""
+    vm = ViewModel(None)
+    vm.apply(Event("spawn", "a1", "Worker", data={"role_type": "worker", "depth": 1}))
+    vm.apply(
         Event(
             "tool_call",
             "a1",
@@ -339,8 +338,8 @@ def test_tool_args_with_markup_is_escaped_in_log() -> None:
             data={"tool": "write", "args": {"content": "[red]boom[/]"}},
         )
     )
-    out = _render_log_panel(tui)
-    assert "[red]boom[/]" in out, out
+    assert "[red]boom[/]" in vm.log[-1]["text"], vm.log[-1]
+    assert vm.agents["a1"].activity_log[-1]["tool_args"]["content"] == "[red]boom[/]"
     print("[tool_args_with_markup_is_escaped_in_log] OK")
 
 

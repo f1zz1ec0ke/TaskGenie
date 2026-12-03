@@ -5,12 +5,16 @@ import logging
 import random
 import re
 import time
+import uuid
+from collections.abc import Callable
 from typing import Any
 
+import httpx
 from openai import (
     APIConnectionError,
     APITimeoutError,
     AsyncOpenAI,
+    BadRequestError,
     InternalServerError,
     RateLimitError,
 )
@@ -19,7 +23,16 @@ from taskgenie.config import CONFIG
 
 logger = logging.getLogger(__name__)
 
-_TRANSIENT = (APITimeoutError, APIConnectionError, InternalServerError, RateLimitError)
+# httpx.TransportError covers a connection dropping mid-stream: the openai
+# SDK only wraps errors raised while sending the request, not while
+# iterating a streamed response.
+_TRANSIENT = (
+    APITimeoutError,
+    APIConnectionError,
+    InternalServerError,
+    RateLimitError,
+    httpx.TransportError,
+)
 
 
 # Match real provider error wordings tightly; substring matches on
@@ -103,6 +116,156 @@ def coalesce_user_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+DeltaCallback = Callable[[dict[str, Any]], None]
+"""Receives streaming deltas, one dict per piece:
+  {"type": "reset"}                                -- (re)starting a request
+  {"type": "content", "text": str}                 -- visible reply text
+  {"type": "reasoning", "text": str}               -- model "thinking" text
+  {"type": "tool_name", "index": int, "name": str} -- a tool call begins
+  {"type": "tool_args", "index": int, "text": str} -- tool-call argument JSON
+"""
+
+
+def _new_call_id() -> str:
+    return f"call_{uuid.uuid4().hex[:24]}"
+
+
+def _reasoning_of(obj: Any) -> str | None:
+    """Reasoning text on a message or delta, if the server sends any.
+    LM Studio, vLLM and DeepSeek use `reasoning_content`; some llama.cpp
+    builds and OpenRouter use `reasoning`."""
+    for attr in ("reasoning_content", "reasoning"):
+        val = getattr(obj, attr, None)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
+class _StreamAccumulator:
+    """Rebuilds a complete chat response from streamed chunks, forwarding
+    each piece to `on_delta` as it arrives.
+
+    Tool calls arrive as fragments keyed by `index`: the id and name come
+    once (usually first), the JSON arguments in pieces. Some servers omit
+    `index` or the id; both are tolerated.
+    """
+
+    def __init__(self, on_delta: DeltaCallback) -> None:
+        self._on_delta = on_delta
+        self._warned = False
+        self.content: list[str] = []
+        self.reasoning: list[str] = []
+        self.calls: dict[int, dict[str, Any]] = {}
+        self.finish_reason: str | None = None
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+
+    def emit(self, delta: dict[str, Any]) -> None:
+        # A bug in a live-view consumer must never cost the agent its turn.
+        try:
+            self._on_delta(delta)
+        except Exception:
+            if not self._warned:
+                self._warned = True
+                logger.warning("live delta consumer raised", exc_info=True)
+
+    def feed(self, chunk: Any) -> None:
+        usage = getattr(chunk, "usage", None)
+        if usage is not None:
+            self.prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+            self.completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+        for choice in getattr(chunk, "choices", None) or []:
+            if getattr(choice, "index", 0) not in (0, None):
+                continue  # n>1 isn't used; ignore extra choices
+            delta = getattr(choice, "delta", None)
+            if delta is not None:
+                self._feed_delta(delta)
+            if getattr(choice, "finish_reason", None):
+                self.finish_reason = choice.finish_reason
+
+    def _feed_delta(self, delta: Any) -> None:
+        text = getattr(delta, "content", None)
+        if isinstance(text, str) and text:
+            self.content.append(text)
+            self.emit({"type": "content", "text": text})
+        reasoning = _reasoning_of(delta)
+        if reasoning:
+            self.reasoning.append(reasoning)
+            self.emit({"type": "reasoning", "text": reasoning})
+        for tc in getattr(delta, "tool_calls", None) or []:
+            index = getattr(tc, "index", None)
+            call_id = getattr(tc, "id", None)
+            if index is None:
+                known = {c["id"] for c in self.calls.values() if c["id"]}
+                if (call_id and call_id not in known) or not self.calls:
+                    index = len(self.calls)
+                else:
+                    index = max(self.calls)
+            slot = self.calls.setdefault(index, {"id": None, "name": "", "args": []})
+            if call_id and not slot["id"]:
+                slot["id"] = call_id
+            fn = getattr(tc, "function", None)
+            if fn is None:
+                continue
+            name = getattr(fn, "name", None)
+            if name and not slot["name"]:
+                slot["name"] = name
+                self.emit({"type": "tool_name", "index": index, "name": name})
+            args = getattr(fn, "arguments", None)
+            if args:
+                slot["args"].append(args)
+                self.emit({"type": "tool_args", "index": index, "text": args})
+
+    def result(self) -> dict[str, Any]:
+        tool_calls = []
+        for index in sorted(self.calls):
+            slot = self.calls[index]
+            if not slot["name"]:
+                logger.warning("dropping streamed tool call %s with no name", index)
+                continue
+            tool_calls.append(
+                {
+                    "id": slot["id"] or _new_call_id(),
+                    "name": slot["name"],
+                    "arguments": "".join(slot["args"]),
+                }
+            )
+        return {
+            "content": "".join(self.content),
+            "reasoning": "".join(self.reasoning),
+            "tool_calls": tool_calls,
+            "finish_reason": self.finish_reason,
+            "usage": {
+                "prompt_tokens": self.prompt_tokens,
+                "completion_tokens": self.completion_tokens,
+            },
+        }
+
+
+def _parse_completion(resp: Any) -> dict[str, Any]:
+    """Shape a non-streaming completion like `_StreamAccumulator.result`."""
+    choice = resp.choices[0]
+    msg = choice.message
+    usage = getattr(resp, "usage", None)
+    return {
+        "content": msg.content or "",
+        "reasoning": _reasoning_of(msg) or "",
+        "tool_calls": [
+            {
+                "id": tc.id or _new_call_id(),
+                "name": tc.function.name,
+                "arguments": tc.function.arguments,
+            }
+            for tc in (msg.tool_calls or [])
+        ],
+        "finish_reason": choice.finish_reason,
+        "usage": {
+            "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
+            "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+        },
+    }
+
+
 class LMStudioClient:
     """Async wrapper around an OpenAI-compatible endpoint with retry and two
     concurrency lanes: one for agent calls (so a manager fanning out N
@@ -114,6 +277,10 @@ class LMStudioClient:
         self._model: str | None = CONFIG.model or None
         self._sem = asyncio.Semaphore(CONFIG.max_concurrent_llm)
         self._system_sem = asyncio.Semaphore(CONFIG.max_concurrent_system_llm)
+        # Whether to ask for token usage on streamed replies
+        # (`stream_options.include_usage`). Flipped off the first time a
+        # server rejects the option.
+        self._stream_usage = True
 
     async def model_name(self) -> str:
         if self._model:
@@ -132,8 +299,12 @@ class LMStudioClient:
         *,
         bypass_semaphore: bool = False,
         model_override: str | None = None,
+        on_delta: DeltaCallback | None = None,
     ) -> dict[str, Any]:
         """Send a chat-completion request with retry-on-transient errors.
+
+        Returns {content, reasoning, tool_calls, finish_reason, usage,
+        duration_ms}.
 
         `bypass_semaphore=True` routes system calls (Archivist, narrator)
         through their own lane, capped by `max_concurrent_system_llm`,
@@ -146,6 +317,10 @@ class LMStudioClient:
         (the default), the client's configured or auto-detected model is
         used. This keeps the change backward-compatible for callers that
         don't pass it (e.g. the Archivist).
+
+        `on_delta`, when given (and `TASKGENIE_STREAM` is on), streams the
+        reply and reports each piece as it arrives -- this is what the web
+        UI's live view shows. The return value is the same either way.
         """
         model = model_override or await self.model_name()
         kwargs: dict[str, Any] = {
@@ -156,6 +331,7 @@ class LMStudioClient:
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
+        stream = on_delta is not None and CONFIG.stream
 
         logger.debug(f"LLM call: {len(messages)} messages, {len(tools or [])} tools")
 
@@ -165,7 +341,12 @@ class LMStudioClient:
         for attempt in range(4):  # initial + 3 retries
             try:
                 async with sem:
-                    resp = await self._client.chat.completions.create(**kwargs)
+                    if stream:
+                        assert on_delta is not None
+                        result = await self._stream(kwargs, on_delta)
+                    else:
+                        resp = await self._client.chat.completions.create(**kwargs)
+                        result = _parse_completion(resp)
                 break
             except _TRANSIENT as e:
                 last_exc = e
@@ -177,29 +358,42 @@ class LMStudioClient:
         else:  # never executed (loop breaks on success or raises on last attempt)
             raise last_exc  # type: ignore[misc]
 
-        duration_ms = (time.monotonic() - start) * 1000.0
-        choice = resp.choices[0]
-        msg = choice.message
-        usage = getattr(resp, "usage", None)
-        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-        completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-        return {
-            "content": msg.content or "",
-            "tool_calls": [
-                {
-                    "id": tc.id,
-                    "name": tc.function.name,
-                    "arguments": tc.function.arguments,
-                }
-                for tc in (msg.tool_calls or [])
-            ],
-            "finish_reason": choice.finish_reason,
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-            },
-            "duration_ms": duration_ms,
-        }
+        result["duration_ms"] = (time.monotonic() - start) * 1000.0
+        return result
+
+    async def _stream(
+        self, kwargs: dict[str, Any], on_delta: DeltaCallback
+    ) -> dict[str, Any]:
+        acc = _StreamAccumulator(on_delta)
+        # A retry after a mid-stream failure must not leave the previous
+        # attempt's partial text in the live view.
+        acc.emit({"type": "reset"})
+        request = dict(kwargs, stream=True)
+        if self._stream_usage:
+            request["stream_options"] = {"include_usage": True}
+        try:
+            stream = await self._client.chat.completions.create(**request)
+        except BadRequestError as e:
+            text = str(e).lower()
+            if "stream_options" not in request or (
+                "stream_options" not in text and "include_usage" not in text
+            ):
+                raise
+            # This server doesn't take stream_options; stream without usage.
+            self._stream_usage = False
+            request.pop("stream_options")
+            stream = await self._client.chat.completions.create(**request)
+        try:
+            async for chunk in stream:
+                acc.feed(chunk)
+        finally:
+            close = getattr(stream, "close", None)
+            if close is not None:
+                try:
+                    await close()
+                except Exception:  # noqa: BLE001, S110 -- releasing the HTTP response is best-effort
+                    pass
+        return acc.result()
 
 
 LLM = LMStudioClient()

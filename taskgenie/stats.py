@@ -8,7 +8,7 @@ final report.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -54,6 +54,26 @@ class RunStats:
     estimated_cost: float = 0.0  # Estimated cost in dollars
 
 
+def to_dict(stats: RunStats) -> dict[str, Any]:
+    """RunStats as a JSON-safe dict.
+
+    Not `dataclasses.asdict`: it rebuilds Counter fields by passing
+    (key, value) pairs to Counter(), which *counts the pairs* --
+    {"write_workspace": 2} came out as {("write_workspace", 2): 1}, whose
+    tuple keys made json.dumps (and `taskgenie --json`) crash.
+    """
+    out: dict[str, Any] = {f.name: getattr(stats, f.name) for f in fields(stats)}
+    out["agents"] = {
+        aid: {
+            **{f.name: getattr(agent, f.name) for f in fields(agent)},
+            "tool_calls": dict(agent.tool_calls),
+            "blocker": dict(agent.blocker) if agent.blocker else None,
+        }
+        for aid, agent in stats.agents.items()
+    }
+    return out
+
+
 def _parse_ts(ts: Any) -> datetime | None:
     if isinstance(ts, (int, float)):
         try:
@@ -95,7 +115,7 @@ def compute(events_path: Path, ceo_id: str | None = None) -> RunStats:
                 last_ts = ts
 
         # bulk_load re-emits spawn/state/blocked events tagged with
-        # `replay=True` on resume so the live TUI can rebuild its tree.
+        # `replay=True` on resume so live views can rebuild their tree.
         # Persistent counters must NOT see them as fresh events --
         # otherwise blockers_total/escalated_to_user double-count on
         # every resume, and the per-agent AgentSummary would have been

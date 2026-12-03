@@ -15,6 +15,7 @@ from taskgenie.archivist import (
 from taskgenie.config import CONFIG
 from taskgenie.context import count_tokens, dump_large_tool_result, should_compact
 from taskgenie.events import BUS, Event
+from taskgenie.live import LIVE
 from taskgenie.llm import LLM
 from taskgenie.llm import is_context_length_error as _is_context_length_error
 from taskgenie.prompts import NO_TOOL_CALL_NUDGE, manager_prompt, worker_prompt
@@ -45,6 +46,45 @@ def _interrupted_tool_note(tool_name: str) -> str:
             "live; check your subordinates and `assign` them again to continue."
         )
     return note + "]"
+
+
+def seal_unanswered_tool_calls(messages: list[dict[str, Any]]) -> int:
+    """Give every tool call in `messages` that has no `tool` reply one, in
+    place, right after its batch's replies. Returns how many were added.
+
+    A history saved while a turn was in flight can end with an assistant
+    message whose calls never got answered; sent as-is, the API 400s.
+    """
+    added = 0
+    i = 0
+    while i < len(messages):
+        msg = messages[i]
+        calls = msg.get("tool_calls") if msg.get("role") == "assistant" else None
+        i += 1
+        if not calls:
+            continue
+        answered = set()
+        while i < len(messages) and messages[i].get("role") == "tool":
+            answered.add(messages[i].get("tool_call_id"))
+            i += 1
+        for call in calls:
+            call_id = call.get("id")
+            if call_id in answered:
+                continue
+            name = (
+                (call.get("function") or {}).get("name") or call.get("name") or "tool"
+            )
+            messages.insert(
+                i,
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": _interrupted_tool_note(name),
+                },
+            )
+            i += 1
+            added += 1
+    return added
 
 
 class Agent:
@@ -124,6 +164,12 @@ class Agent:
         self._delivered_handles: set[str] = set()
         # Undelivered results restored from a snapshot, keyed by handle.
         self._restored_results: dict[str, dict[str, Any]] = {}
+        # Messages from the user (web UI) waiting to be delivered: appended
+        # to `messages` at the start of this agent's next turn.
+        self.inbox: list[dict[str, Any]] = []
+        # Set by the web UI; the run loop holds at its next turn boundary.
+        self.paused: bool = False
+        self._resume_event: asyncio.Event | None = None
         self.scratch_dir = scratch_for(self.id, root=Agent.SCRATCH_ROOT)
         self.workspace_dir = Agent.WORKSPACE_ROOT
         Agent.REGISTRY[self.id] = self
@@ -165,6 +211,7 @@ class Agent:
             "completion_tokens": self.completion_tokens,
             "task_targets": dict(self.task_targets),
             "pending_results": self._undelivered_results(),
+            "inbox": list(self.inbox),
         }
 
     def _undelivered_results(self) -> dict[str, dict[str, Any]]:
@@ -205,12 +252,21 @@ class Agent:
         agent.children = []  # patched by bulk_load
         agent.messages = d["messages"]
         agent.status = d["status"]
+        if agent.status == "working":
+            # Saved mid-run (the process died, or a save raced the
+            # cancellation). Nothing is running it now: it was interrupted,
+            # and its last turn may have tool calls that never got a reply.
+            agent.status = "interrupted"
+            seal_unanswered_tool_calls(agent.messages)
         agent.task_assignments = {}
         # Pre-round-four snapshots don't persist handles or unread results.
         agent.task_targets = dict(d.get("task_targets", {}) or {})
         agent._restored_results = dict(d.get("pending_results", {}) or {})
         agent._delivered_handles = set()
         agent._usage_anchor = None
+        agent.inbox = list(d.get("inbox", []) or [])
+        agent.paused = False
+        agent._resume_event = None
         agent.blocker_reason = d.get("blocker_reason", "")
         agent.blocker_needs = d.get("blocker_needs", "")
         agent.follow_ups = d.get("follow_ups", [])
@@ -251,7 +307,7 @@ class Agent:
         Resets REGISTRY first so a fresh process starts clean.
 
         Re-emits `spawn`/`state`/`blocked` events tagged `replay=True` so
-        the live TUI can paint the rehydrated tree while persistent
+        live views (the web UI) can rebuild the tree while persistent
         consumers (event_logger -> stats.compute) can ignore the
         replays for counter purposes.
         """
@@ -261,7 +317,7 @@ class Agent:
         for d in agents.values():
             cls._rehydrate_one(d)
         # Sort by depth ASC so re-emitted spawn events arrive parent-first.
-        # If a child's spawn arrived before its parent's, the TUI would
+        # If a child's spawn arrived before its parent's, a live view would
         # treat the child as root (or build an incomplete tree) until
         # the parent's spawn corrected things.
         ordered = sorted(agents.values(), key=lambda d: d.get("depth", 0))
@@ -341,7 +397,7 @@ class Agent:
 
     def _take_follow_ups(self) -> list[dict[str, Any]]:
         """Follow-ups buffered since the last RunResult, marking them
-        delivered. `self.follow_ups` itself stays cumulative (TUI and
+        delivered. `self.follow_ups` itself stays cumulative (web UI and
         artifacts show the full list)."""
         fresh = list(self.follow_ups[self._follow_ups_delivered :])
         self._follow_ups_delivered = len(self.follow_ups)
@@ -369,12 +425,12 @@ class Agent:
         Returns True if compaction actually shrank the history.
 
         Emits `compaction_start` / `compaction_end` events on BUS so the
-        TUI can surface compaction activity on THIS agent's row. The
+        web UI can surface compaction activity on THIS agent. The
         archivist function itself no longer publishes anything to the
         bus. We use try/finally so `compaction_end` ALWAYS lands once
         `compaction_start` has fired -- otherwise a CancelledError mid-
         compact (e.g. parent fires this agent via `_tool_fire` -> task
-        cancel) would leave the TUI showing "compacting..." forever.
+        cancel) would leave the UI showing "compacting..." forever.
 
         Floor advancement policy:
           - Genuine no-op (CompactionSkipped: history structure prevents
@@ -568,7 +624,7 @@ class Agent:
         except BaseException as exc:
             # Without this clause, an unhandled exception bubbling out
             # of _run_loop would leave self.status='working' permanently;
-            # the parent / TUI would see the agent stuck. Transition to a
+            # the parent / web UI would see the agent stuck. Transition to a
             # terminal state BEFORE re-raising so observers see it.
             # CancelledError is intentionally re-raised: the caller
             # (typically _tool_await_results or _run_session) owns the
@@ -595,6 +651,88 @@ class Agent:
             if result is None or result.kind in self._TERMINAL_KINDS:
                 await self._drain_pending_assignments()
 
+    async def _call_llm(self, model_override: str | None) -> dict[str, Any]:
+        """One LLM round-trip, streamed into the live hub so the web UI can
+        show the reply as it's generated."""
+        LIVE.begin(self.id, self.name)
+        try:
+            return await LLM.chat(
+                self.messages,
+                tools=self.tools,
+                model_override=model_override,
+                on_delta=self._on_live_delta,
+            )
+        finally:
+            LIVE.end(self.id)
+
+    def _on_live_delta(self, delta: dict[str, Any]) -> None:
+        LIVE.delta(self.id, delta)
+
+    # -- user controls (web UI) -------------------------------------------
+
+    def post_user_message(self, text: str) -> None:
+        """Queue a message from the user. It is added to this agent's
+        history at the start of its next turn -- immediately if it's
+        running, otherwise whenever it is next assigned work."""
+        self.inbox.append({"text": text, "ts": time.time()})
+        self._emit("user_message", text=text, delivered=False)
+
+    def pause(self) -> None:
+        """Hold this agent at its next turn boundary. An agent blocked in
+        `await_results` keeps waiting for its team first; its subordinates
+        are not paused."""
+        if self.paused:
+            return
+        self.paused = True
+        self._emit("control", action="pause")
+
+    def resume(self) -> None:
+        if not self.paused:
+            return
+        self.paused = False
+        if self._resume_event is not None:
+            self._resume_event.set()
+        self._emit("control", action="resume")
+
+    async def _checkpoint(self) -> None:
+        while self.paused:
+            if self._resume_event is None:
+                self._resume_event = asyncio.Event()
+            self._resume_event.clear()
+            if not self.paused:  # resumed between the check and the clear
+                break
+            await self._resume_event.wait()
+        if self.inbox:
+            pending, self.inbox = self.inbox, []
+            text = "\n\n".join(m["text"] for m in pending)
+            self.messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"[Message from the user, who is supervising this run]: {text}"
+                    ),
+                }
+            )
+            self._emit("user_message", text=text, delivered=True)
+
+    def fire_by_user(self, reason: str) -> str:
+        """Fire this agent on the user's behalf, through its parent (the
+        same path as a manager firing it), and tell the parent why."""
+        parent = self.parent
+        if parent is None:
+            raise ValueError("the CEO can't be fired")
+        if self.status == "fired":
+            return f"{self.name} is already fired."
+        why = reason.strip() or "no reason given"
+        result = parent._tool_fire(self.id, f"fired by the user: {why}")
+        self._emit("control", action="fire", reason=why)
+        parent.post_user_message(
+            f"I fired your subordinate {self.name} (id {self.id}). Reason: {why}. "
+            "Any task handle you hold for them now reports status 'cancelled'; "
+            "hire a replacement if their work is still needed."
+        )
+        return result
+
     def _model_override(self) -> str | None:
         """Return the role-based model override for this agent, or None."""
         if self.role_type == "ceo" and CONFIG.ceo_model:
@@ -609,6 +747,10 @@ class Agent:
         empty_turn_count = 0
         model_override = self._model_override()
         for _turn in range(CONFIG.max_turns_per_agent):
+            # Turn boundary: hold here while paused from the web UI, then
+            # deliver any messages the user queued for this agent.
+            await self._checkpoint()
+
             # Pre-call compaction: if we're approaching the context
             # window, summarise older messages via the Archivist BEFORE
             # the API call, so we don't blow the limit and so we burn
@@ -616,9 +758,7 @@ class Agent:
             await self._maybe_compact()
 
             try:
-                response = await LLM.chat(
-                    self.messages, tools=self.tools, model_override=model_override
-                )
+                response = await self._call_llm(model_override)
             except Exception as e:  # noqa: BLE001 -- any LLM failure becomes an error result (or a compaction retry)
                 # Reactive recovery: if the API said we exceeded the
                 # context window, force a compaction and retry ONCE. The
@@ -637,11 +777,7 @@ class Agent:
                     compacted = await self._maybe_compact(force=True)
                     if compacted:
                         try:
-                            response = await LLM.chat(
-                                self.messages,
-                                tools=self.tools,
-                                model_override=model_override,
-                            )
+                            response = await self._call_llm(model_override)
                         except Exception as e2:  # noqa: BLE001 -- any LLM failure after compaction becomes an error result
                             self._set_status("error", error=str(e2))
                             self._emit(
@@ -684,6 +820,8 @@ class Agent:
                 prompt_tokens=usage.get("prompt_tokens", 0),
                 completion_tokens=usage.get("completion_tokens", 0),
                 duration_ms=response.get("duration_ms", 0.0),
+                finish_reason=response.get("finish_reason"),
+                reasoning=response.get("reasoning", "") or "",
             )
 
             # Accumulate per-agent token usage (cumulative across run() calls).
@@ -1164,7 +1302,7 @@ class Agent:
         if isinstance(child, str):
             return f"[error] {child}"
         # Use _set_status (not direct assignment) so subscribers see the
-        # transition event -- the TUI tree relies on `state` events to
+        # transition event -- the web UI relies on `state` events to
         # re-colour the node; without the event it appeared stuck in the
         # previous status until the next emit on that agent.
         #

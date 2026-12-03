@@ -2,1068 +2,237 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import shutil
 import sys
-from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from rich.console import Console
-from rich.markdown import Markdown
 from rich.panel import Panel
-from rich.rule import Rule
 from rich.table import Table
+from rich.text import Text
 
 from taskgenie import stats as stats_module
-from taskgenie.agent import Agent
-from taskgenie.artifacts import write_final
+from taskgenie import terminal
 from taskgenie.config import CONFIG, setup_logging
-from taskgenie.event_logger import JSONLEventLogger
-from taskgenie.events import BUS, Event
+from taskgenie.interaction import PromptBroker, TerminalInput, interpret_terminal_line
 from taskgenie.mcp_client import MCPClient
-from taskgenie.prompts import CEO_ROLE_PROMPT
-from taskgenie.result import RunResult
+from taskgenie.runner import RunOptions, SessionManager
 from taskgenie.session import Session
-from taskgenie.tools.registry import REGISTRY
-from taskgenie.tui import TUI
 from taskgenie.utils import fmt_duration
 
-ABANDON_TOKENS = {"", "quit", "exit", "abandon", "stop"}
 
-
-def _print_banner(console: Console, session: Session, mcp: MCPClient) -> None:
-    lines = [
-        f"[bold]Project:[/] [green]{session.project_dir}[/]",
-        f"[bold]Session:[/] [dim]{session.session_id}[/]",
-        f"[bold]Endpoint:[/] {CONFIG.base_url}",
-        f"[bold]Model:[/] {CONFIG.model or '(auto-detect)'}",
-        f"[bold]Max depth:[/] {CONFIG.max_depth}",
-        f"[bold]Max turns/agent:[/] {CONFIG.max_turns_per_agent}",
-    ]
-    if mcp.registered_tools:
-        lines.append(f"[bold]MCP tools:[/] {', '.join(mcp.registered_tools)}")
-    else:
-        lines.append("[bold]MCP tools:[/] [dim]none (no servers connected)[/]")
-    if mcp.connect_errors:
-        for server, err in mcp.connect_errors.items():
-            lines.append(f"[bold red]MCP error[/] {server}: {err}")
-    console.print(Panel.fit("\n".join(lines), title="TaskGenie", border_style="cyan"))
-
-
-def _print_blocker(console: Console, result: RunResult) -> None:
-    body = (
-        f"[bold]Reason:[/] {result.reason or '(none)'}\n\n"
-        f"[bold]Needs from you:[/] {result.needs or '(none)'}\n\n"
-        f"[bold]Partial progress:[/] {result.partial_progress or '(none reported)'}"
-    )
-    console.print(Rule(style="yellow"))
-    console.print(
-        Panel(
-            body,
-            title="[bold yellow]CEO is blocked — needs your input[/]",
-            border_style="yellow",
-        )
-    )
-
-
-def _read_unblock_input(console: Console, prompt: str = "you > ") -> str | None:
-    console.print("[dim]Reply with guidance to resume, or empty/'abandon' to stop.[/]")
-    try:
-        response = console.input(f"[bold yellow]{prompt}[/] ").strip()
-    except EOFError:
-        return None
-    # KeyboardInterrupt is intentionally NOT caught -- let it bubble to
-    # _drive_session's Ctrl+C handler so the snapshot+rc=130 contract
-    # holds at the input prompt too (R75). Otherwise the only escape
-    # from the prompt was typing 'abandon', which violates the
-    # "Ctrl+C anywhere saves state and exits" promise.
-    if response.lower() in ABANDON_TOKENS:
-        return None
-    return response
-
-
-def _print_question(console: Console, result: RunResult) -> None:
-    parts = [f"[bold]Question:[/] {result.question}"]
-    if result.context:
-        parts.append("")
-        parts.append(f"[bold]Context:[/] {result.context}")
-    if result.options:
-        parts.append("")
-        parts.append("[bold]Suggested answers:[/]")
-        for i, opt in enumerate(result.options, 1):
-            parts.append(f"  {i}. {opt}")
-    console.print(Rule(style="cyan"))
-    console.print(
-        Panel(
-            "\n".join(parts),
-            title="[bold cyan]CEO has a question for you[/]",
-            border_style="cyan",
-        )
-    )
-
-
-def _read_answer_input(console: Console, options: list[str]) -> str | None:
-    hint = (
-        "[dim]Type your answer."
-        + (" Or type a number to pick a suggested option." if options else "")
-        + " Empty/'abandon' aborts the task.[/]"
-    )
-    console.print(hint)
-    try:
-        response = console.input("[bold cyan]answer > [/] ").strip()
-    except EOFError:
-        return None
-    # KeyboardInterrupt deliberately uncaught -- see _read_unblock_input.
-    if response.lower() in ABANDON_TOKENS:
-        return None
-    if options and response.isdigit():
-        idx = int(response) - 1
-        if 0 <= idx < len(options):
-            return options[idx]
-    return response
-
-
-def _snapshot(session: Session, ceo: Agent) -> None:
-    session.set_ceo(ceo.id)
-    session.snapshot_agents({aid: a.to_dict() for aid, a in Agent.REGISTRY.items()})
-    session.save()
-
-
-async def _render_stats_panel(
-    console: Console,
-    session: Session,
-    ceo: Agent,
-    logger: JSONLEventLogger | None,
-) -> None:
-    if logger is not None:
-        await logger.drain()
-    try:
-        stats = stats_module.compute(session.events_path, ceo_id=ceo.id)
-    except Exception:  # noqa: BLE001 -- the stats panel is cosmetic; never fail the run over it
-        return
-    console.print(stats_module.render_panel(stats))
-
-
-async def _run_session(ceo: Agent, tui: TUI, message: str) -> RunResult:
-    ceo_task = asyncio.create_task(ceo.run(message), name="ceo")
-    tui_task = asyncio.create_task(tui.run(stop_when=ceo_task), name="tui")
-    try:
-        # FIRST_EXCEPTION: if either task raises, return immediately so we
-        # can surface the failure (rather than hanging on a blocked CEO
-        # while the TUI has already died). If both complete without
-        # exceptions, this still waits for both -- equivalent to
-        # ALL_COMPLETED in the happy path.
-        done, _pending = await asyncio.wait(
-            {ceo_task, tui_task}, return_when=asyncio.FIRST_EXCEPTION
-        )
-        for t in done:
-            if t.cancelled():
-                continue
-            exc = t.exception()
-            if exc is not None:
-                # Propagate the failure. The finally below will cancel
-                # whichever task is still in flight.
-                raise exc
-        # All clean -- ceo_task carries the RunResult.
-        return ceo_task.result()
-    finally:
-        # If anything raised (CancelledError on Ctrl+C, an unrelated TUI
-        # exception, the CEO bubbling something up) we still need both
-        # tasks fully unwound -- otherwise asyncio prints "Task was
-        # destroyed but it is pending!" at shutdown and the TUI may leave
-        # the terminal in cbreak mode. gather() with return_exceptions
-        # so the cleanup never masks the original exception.
-        if not ceo_task.done():
-            ceo_task.cancel()
-        if not tui_task.done():
-            tui_task.cancel()
-        await asyncio.gather(ceo_task, tui_task, return_exceptions=True)
-
-
-_HEADLESS_EVENT_KINDS = frozenset(
-    {"spawn", "hire", "assign", "complete", "blocked", "error", "question"}
-)
-
-
-async def _headless_event_printer(stop_event: asyncio.Event) -> None:
-    """Background task that prints key BUS events to stderr in a simple
-    one-line-per-event format for headless/CI mode."""
-    queue = BUS.subscribe()
-    try:
-        while not stop_event.is_set():
-            try:
-                event: Event = await asyncio.wait_for(queue.get(), timeout=0.5)
-            except TimeoutError:
-                continue
-            if event.kind not in _HEADLESS_EVENT_KINDS:
-                continue
-            ts = datetime.fromtimestamp(event.ts, tz=UTC).strftime("%H:%M:%S")
-            detail_parts: list[str] = []
-            if event.kind == "hire" and "child_name" in event.data:
-                detail_parts.append(f"hired {event.data['child_name']}")
-            elif event.kind == "assign" and "task" in event.data:
-                task_text = event.data["task"]
-                if len(task_text) > 80:
-                    task_text = task_text[:77] + "..."
-                detail_parts.append(task_text)
-            elif event.kind == "complete" and "report" in event.data:
-                report_text = event.data["report"]
-                if len(report_text) > 80:
-                    report_text = report_text[:77] + "..."
-                detail_parts.append(report_text)
-            elif event.kind == "blocked" and "reason" in event.data:
-                detail_parts.append(event.data["reason"])
-            elif event.kind == "error" and "message" in event.data:
-                # Agent error events carry their detail under 'message'
-                # (see Agent._emit("error", message=...)).
-                detail_parts.append(event.data["message"])
-            elif event.kind == "question" and "question" in event.data:
-                detail_parts.append(event.data["question"])
-            elif event.kind == "spawn":
-                detail_parts.append(f"status: {event.data.get('status', 'working')}")
-            detail = " ".join(detail_parts) if detail_parts else event.kind
-            print(
-                f"[{ts}] {event.agent_name}: {event.kind} {detail}",
-                file=sys.stderr,
-            )
-    except asyncio.CancelledError:
-        pass
-    finally:
-        BUS.unsubscribe(queue)
-
-
-async def _run_session_headless(ceo: Agent, message: str) -> RunResult:
-    """Run the CEO without the Rich TUI. Prints key events to stderr."""
-    stop_event = asyncio.Event()
-    printer_task = asyncio.create_task(
-        _headless_event_printer(stop_event), name="headless-printer"
-    )
-    ceo_task = asyncio.create_task(ceo.run(message), name="ceo")
-    try:
-        result = await ceo_task
-        return result
-    finally:
-        stop_event.set()
-        if not printer_task.done():
-            printer_task.cancel()
-        if not ceo_task.done():
-            ceo_task.cancel()
-        await asyncio.gather(ceo_task, printer_task, return_exceptions=True)
-
-
-def _workspace_file_list(session: Session) -> list[str]:
-    """Return relative paths of all files in the project dir."""
-    base = session.project_dir
-    if not base.exists():
-        return []
-    return sorted(str(p.relative_to(base)) for p in base.rglob("*") if p.is_file())
-
-
-def _emit_json_result(
-    status: str,
-    session: Session | None = None,
-    report: str = "",
-    stats_dict: dict | None = None,
-    error: str = "",
-) -> None:
-    """Print a JSON result object to stdout for --json mode."""
-    if status == "done":
-        obj: dict[str, Any] = {
-            "status": "done",
-            "report": report,
-            "session_id": session.session_id if session else "",
-            "project_dir": str(session.project_dir) if session else "",
-            "stats": stats_dict or {},
-            "workspace_files": (_workspace_file_list(session) if session else []),
-        }
-    else:
-        obj = {"status": "error", "error": error}
-    print(json.dumps(obj, indent=2), file=sys.stdout)
-
-
-FOLLOWUP_COMMANDS = {"/done", "/status", "/retry", "/reset", "/export"}
-
-
-def _read_followup_input(console: Console) -> str | None:
-    """Prompt the user for a follow-up task or slash command after CEO
-    completes a turn. Returns None on EOF/empty input.
-
-    KeyboardInterrupt is intentionally uncaught so the outer Ctrl+C
-    handler in `_drive_session` snapshots + returns 130 instead of
-    silently exiting the follow-up loop.
-    """
-    console.print(
-        "[dim]Type a follow-up task, or one of: "
-        "[cyan]/done[/] [cyan]/status[/] [cyan]/retry[/] [cyan]/reset[/] [cyan]/export[/][/]"
-    )
-    try:
-        response = console.input("[bold cyan]you > [/] ").strip()
-    except EOFError:
-        return None
-    return response or None
-
-
-def _build_followup_message(user_text: str) -> str:
-    # Kept terse on purpose: the FOLLOW-UP TURNS section of the CEO
-    # prompt already explains team persistence, list_workspace use,
-    # re-assign-vs-rehire-vs-fire, and when to complete. Repeating that
-    # guidance every follow-up turn is dead weight in the context window.
-    return f"USER FOLLOW-UP: {user_text}\n\nCall `complete` when this follow-up is addressed."
-
-
-async def _reset_team(session: Session, ceo: Agent, console: Console) -> int:
-    """Fire every subordinate (recursively), but keep the CEO and the
-    workspace files. The CEO is told the team is gone; the next user
-    task is effectively a fresh start with the existing workspace as
-    context.
-
-    Async because we cancel+await any in-flight child tasks the CEO
-    had queued -- without this, replacing `task_assignments = {}`
-    leaves the underlying asyncio.Task objects alive in the event
-    loop. The new `_drain_pending_assignments` at run()-exit sees the
-    empty dict and reaps nothing; the tasks dangle to 'Task was
-    destroyed but it is pending!' at shutdown. Cancelling here closes
-    that gap.
-    """
-    fired_count = 0
-    all_agents = list(Agent.REGISTRY.values())
-    for agent in all_agents:
-        if agent.id == ceo.id:
-            continue
-        if agent.status != "fired":
-            # Use _set_status (not direct mutation + manual publish) so
-            # the transition goes through the same path as _tool_fire
-            # (R11) -- consistent event payload, future-proof for any
-            # side effects _set_status grows.
-            agent._set_status("fired", reason="user /reset")
-            fired_count += 1
-        # GC from REGISTRY entirely so successive /resets don't grow
-        # state.json unbounded. The TUI's own self.agents view still
-        # has them and renders the "fired" filter, so no visual loss.
-        Agent.REGISTRY.pop(agent.id, None)
-    # Cancel + await every in-flight task in the tree BEFORE wiping the
-    # dicts -- not just the CEO's. A manager that paused on 'blocked' or
-    # 'question' leaves its own workers running (pauses don't drain), and
-    # those would keep making LLM calls after the team was disbanded.
-    # Untracked task references also make asyncio warn at process exit.
-    pending = [
-        t for a in all_agents for t in a.task_assignments.values() if not t.done()
-    ]
-    for t in pending:
-        t.cancel()
-    if pending:
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(*pending, return_exceptions=True),
-                timeout=2.0,
-            )
-        except TimeoutError:
-            pass  # best-effort; /reset shouldn't hang the CLI
-    ceo.children = []
-    ceo.task_assignments = {}
-    ceo.task_targets = {}
-    ceo.messages.append(
-        {
-            "role": "user",
-            "content": (
-                "USER COMMAND: /reset. Your previous team has been disbanded. "
-                "The workspace files persist (call `list_workspace` to see). "
-                "Treat the next task as a fresh start, but the workspace is "
-                "available as context."
-            ),
-        }
-    )
-    session.mark_reset(fired_count)
-    console.print(
-        f"[yellow]/reset:[/] fired {fired_count} subordinate agents. "
-        "Workspace preserved."
-    )
-    return fired_count
-
-
-async def _print_status_panel(
-    console: Console, session: Session, ceo: Agent, logger: JSONLEventLogger | None
-) -> None:
-    """Show the current agent tree + stats without giving a new task."""
-    from rich.tree import Tree as RTree
-
-    # Verify the CEO instance is STILL the registered one (not just that
-    # the id is present). If anyone rebound REGISTRY[ceo.id] to a fresh
-    # Agent (e.g., a future feature that swaps the root), we'd be reading
-    # stale .children off a detached object.
-    if Agent.REGISTRY.get(ceo.id) is not ceo:
-        console.print("[red]CEO is no longer in the registry.[/]")
-        return
-    root_label = f"[bold]{ceo.name}[/] [dim]{ceo.role_type}/{ceo.status}[/]"
-    rtree = RTree(root_label)
-
-    def _walk(parent_node: Any, agent: Agent) -> None:
-        for child in agent.children:
-            label = f"[bold]{child.name}[/]  [dim]{child.role_type}/{child.status}[/]"
-            node = parent_node.add(label)
-            _walk(node, child)
-
-    _walk(rtree, ceo)
-    console.print(Panel(rtree, title="Current hierarchy", border_style="cyan"))
-    await _render_stats_panel(console, session, ceo, logger)
-
-
-def _build_unblock_message(user_response: str, tool_diff: str | None) -> str:
-    parts = ["USER UNBLOCK: " + user_response]
-    if tool_diff:
-        parts.append("")
-        parts.append(tool_diff)
-    parts.append("")
-    parts.append(
-        "Resume your work using your existing subordinates and memory. "
-        "You may hire new agents, rehire existing ones, or re-assign with "
-        "the new context. Call `complete` when you have the final answer."
-    )
-    return "\n".join(parts)
-
-
-def _interrupted_resume_note(ceo: Agent) -> str | None:
-    """Tell a resumed CEO which subordinates were stopped mid-task.
-
-    Running tasks don't survive a restart, so anything that was 'working'
-    when the session stopped is now 'interrupted' and its task handle is
-    dead. The CEO only acts on its direct reports; deeper interrupted
-    agents are counted so the CEO knows the re-assigned managers have
-    their own teams to restart.
-    """
-    direct = [c for c in ceo.children if c.status == "interrupted"]
-    deeper = sum(
-        1
-        for a in Agent.REGISTRY.values()
-        if a.status == "interrupted" and a is not ceo and a.parent is not ceo
-    )
-    if not direct and not deeper:
-        return None
-    lines = ["NOTE: the previous run was interrupted before it finished."]
-    if direct:
-        names = ", ".join(f"{c.name} ({c.role_type}, id {c.id})" for c in direct)
-        lines.append(
-            f"These direct subordinates were stopped mid-task and are now "
-            f"'interrupted': {names}. Their history is intact; `assign` them "
-            "again to continue. Task handles from before the interruption "
-            "are no longer live."
-        )
-    if deeper:
-        lines.append(
-            f"{deeper} agent(s) further down the hierarchy were interrupted "
-            "too; their managers will see this when re-assigned."
-        )
-    return " ".join(lines)
-
-
-def _build_answer_message(user_answer: str) -> str:
-    return (
-        f"USER ANSWER: {user_answer}\n\n"
-        "Apply this guidance and continue your work. Do not re-ask the same "
-        "question. Call `complete` when you have the final answer."
-    )
-
-
-def _print_workspace_panel(console: Console, session: Session) -> None:
-    """If the team produced real files, show a tree of what's in the project dir."""
-    base = session.project_dir
-    if not base.exists():
-        return
-    files = sorted(p for p in base.rglob("*") if p.is_file())
-    if not files:
-        return
-    lines = [f"[bold]Project:[/] [green]{base}[/]", ""]
-    for p in files:
-        rel = p.relative_to(base)
-        size = p.stat().st_size
-        lines.append(f"  [cyan]{rel}[/]  [dim]({size} bytes)[/]")
-    console.print(
-        Panel(
-            "\n".join(lines),
-            title=f"Deliverables ({len(files)} files)",
-            border_style="green",
-        )
-    )
-
-
-def _write_project_readme(session: Session, report: str) -> Path | None:
-    """Copy the CEO's report into the project dir as README.md so the user
-    sees the narrative right next to the deliverables when they cd in."""
-    if not report:
-        return None
-    base = session.project_dir
-    if not base.exists():
-        return None
-    readme_path = base / "README.md"
-    body = (
-        f"# {session.data.task}\n\n"
-        f"_Generated by TaskGenie session `{session.session_id}` on "
-        f"{session.data.last_saved_at}_\n\n"
-        "---\n\n"
-        f"{report}\n"
-    )
-    readme_path.write_text(body, encoding="utf-8")
-    return readme_path
-
-
-async def _compute_stats_for_artifact(
-    session: Session, ceo: Agent, logger: JSONLEventLogger | None
-) -> dict | None:
-    if logger is not None:
-        await logger.drain()
-    try:
-        s = stats_module.compute(session.events_path, ceo_id=ceo.id)
-        return asdict(s)
-    except Exception:  # noqa: BLE001 -- stats are optional in the artifacts; never fail the run over them
-        return None
-
-
-async def _drive_session(
-    console: Console,
-    session: Session,
-    mcp: MCPClient,
-    ceo: Agent,
-    tui: TUI | None,
-    first_message: str,
-    logger: JSONLEventLogger | None = None,
-    extra_output: Path | None = None,
+async def _main(
     *,
-    headless: bool = False,
-    json_output: bool = False,
+    task: str | None,
+    resume: str | None,
+    serve: bool,
+    project: str | None,
+    extra_output: Path | None,
+    headless: bool,
+    json_output: bool,
+    open_browser: bool,
+    host: str,
+    port: int,
 ) -> int:
-    message = first_message
-    last_followup: str | None = None
-    while True:
-        try:
-            if headless:
-                result = await _run_session_headless(ceo, message)
-            else:
-                assert tui is not None
-                result = await _run_session(ceo, tui, message)
-        except (KeyboardInterrupt, asyncio.CancelledError):
-            # Python 3.11+ asyncio.Runner converts SIGINT to a
-            # CancelledError on the running task; catching KeyboardInterrupt
-            # alone would miss it and the in-flight snapshot promise would
-            # silently break. Snapshot and exit 130 either way.
-            if headless:
-                print("interrupted", file=sys.stderr)
-            else:
-                console.print("[yellow]interrupted[/]")
-            _snapshot(session, ceo)
-            if json_output:
-                _emit_json_result("error", error="interrupted")
-            return 130
-
-        # Always snapshot at quiescent points.
-        if result.kind == "done":
-            session.mark_done(result.report)
-            _snapshot(session, ceo)
-
-            if headless:
-                # Minimal stderr summary, then JSON or plain-text to stdout.
-                print(f"done: session {session.session_id}", file=sys.stderr)
-            else:
-                console.print(Rule(style="green"))
-                console.print(
-                    Panel(
-                        Markdown(result.report or "(no answer)"),
-                        title="Final answer",
-                        border_style="green",
-                    )
-                )
-                await _render_stats_panel(console, session, ceo, logger)
-
-            readme_path = _write_project_readme(session, result.report)
-            if not headless:
-                _print_workspace_panel(console, session)
-            stats_dict = await _compute_stats_for_artifact(session, ceo, logger)
-            try:
-                paths = write_final(
-                    session,
-                    ceo,
-                    result.report,
-                    stats_dict,
-                    extra_output=extra_output,
-                )
-                if not headless:
-                    lines = [
-                        f"  [cyan]markdown[/]: {paths['md']}",
-                        f"  [cyan]html[/]:     {paths['html']}",
-                        f"  [cyan]json[/]:     {paths['json']}",
-                    ]
-                    if readme_path is not None:
-                        lines.append(f"  [bold green]README[/]:   {readme_path}")
-                    if "extra" in paths:
-                        lines.append(f"  [bold green]--output[/]: {paths['extra']}")
-                    console.print(
-                        Panel(
-                            "\n".join(lines),
-                            title="Artifacts",
-                            border_style="cyan",
-                        )
-                    )
-            except Exception as e:  # noqa: BLE001 -- reported; writing artifacts must not fail a finished run
-                if headless:
-                    print(
-                        f"warning: failed to write artifacts: {e}",
-                        file=sys.stderr,
-                    )
-                else:
-                    console.print(f"[red]Failed to write artifacts: {e}[/]")
-
-            if json_output:
-                _emit_json_result(
-                    "done",
-                    session=session,
-                    report=result.report or "",
-                    stats_dict=stats_dict,
-                )
-                return 0
-
-            if headless:
-                # No follow-up loop in headless mode -- just print and exit.
-                print(result.report or "(no answer)", file=sys.stdout)
-                return 0
-
-            console.print(f"[dim]Session saved as[/] [bold]{session.session_id}[/]")
-
-            # Follow-up loop. Stay until user types /done or sends EOF.
-            next_followup: str | None = None
-            while next_followup is None:
-                console.print(Rule(style="cyan"))
-                raw = _read_followup_input(console)
-                if raw is None or raw == "/done":
-                    console.print(
-                        f"[dim]Resume any time with[/] "
-                        f"[cyan]taskgenie --resume {session.session_id}[/]"
-                    )
-                    return 0
-                if raw == "/status":
-                    await _print_status_panel(console, session, ceo, logger)
-                    continue
-                if raw == "/retry":
-                    if last_followup is None:
-                        console.print("[yellow]No previous follow-up to retry.[/]")
-                        continue
-                    console.print(f"[dim]/retry — replaying:[/] {last_followup}")
-                    next_followup = last_followup
-                    break
-                if raw == "/reset":
-                    await _reset_team(session, ceo, console)
-                    _snapshot(session, ceo)
-                    continue  # back to prompt; next non-command input is the fresh task
-                if raw == "/export":
-                    project_dir = session.project_dir
-                    if not project_dir.exists() or not any(project_dir.iterdir()):
-                        console.print(
-                            "[yellow]/export:[/] project directory is empty, nothing to export."
-                        )
-                        continue
-                    try:
-                        archive_path = shutil.make_archive(
-                            str(project_dir),
-                            "zip",
-                            root_dir=str(project_dir.parent),
-                            base_dir=project_dir.name,
-                        )
-                        console.print(
-                            f"[green]/export:[/] created [bold]{archive_path}[/]"
-                        )
-                    except Exception as e:  # noqa: BLE001 -- reported; a failed /export must not end the session
-                        console.print(f"[red]/export failed:[/] {e}")
-                    continue
-                if raw.startswith("/"):
-                    console.print(
-                        f"[yellow]Unknown command:[/] {raw}. "
-                        f"Try {', '.join(sorted(FOLLOWUP_COMMANDS))}."
-                    )
-                    continue
-                next_followup = raw
-
-            last_followup = next_followup
-            session.mark_followup(next_followup)
-            _snapshot(session, ceo)
-            message = _build_followup_message(next_followup)
-            continue
-
-        if result.kind == "question":
-            session.mark_question(
-                {
-                    "question": result.question,
-                    "options": result.options,
-                    "context": result.context,
-                }
-            )
-            _snapshot(session, ceo)
-            if headless:
-                # Cannot prompt interactively in headless mode.
-                error_msg = (
-                    f"CEO asked a question (not supported in headless "
-                    f"mode): {result.question}"
-                )
-                print(error_msg, file=sys.stderr)
-                session.mark_abandoned()
-                _snapshot(session, ceo)
-                if json_output:
-                    _emit_json_result("error", error=error_msg)
-                return 2
-            _print_question(console, result)
-            user_answer = _read_answer_input(console, result.options)
-            if user_answer is None:
-                session.mark_abandoned()
-                _snapshot(session, ceo)
-                console.print("[yellow]Task abandoned (state saved).[/]")
-                return 2
-            session.mark_answer(user_answer)
-            _snapshot(session, ceo)
-            message = _build_answer_message(user_answer)
-            continue
-
-        if result.kind == "blocked":
-            session.mark_blocked(
-                {
-                    "reason": result.reason,
-                    "needs": result.needs,
-                    "partial_progress": result.partial_progress,
-                }
-            )
-            _snapshot(session, ceo)
-            if headless:
-                error_msg = (
-                    f"CEO is blocked: {result.reason or '(no reason)'} "
-                    f"| needs: {result.needs or '(none)'}"
-                )
-                print(error_msg, file=sys.stderr)
-                session.mark_abandoned()
-                _snapshot(session, ceo)
-                if json_output:
-                    _emit_json_result("error", error=error_msg)
-                return 2
-            _print_blocker(console, result)
-            console.print(
-                f"[dim]Session saved as[/] [bold]{session.session_id}[/] "
-                f"[dim]— you can quit (ctrl+C), make changes, then resume with[/] "
-                f"[cyan]taskgenie --resume {session.session_id}[/]"
-            )
-            user_response = _read_unblock_input(console)
-            if user_response is None:
-                session.mark_abandoned()
-                _snapshot(session, ceo)
-                console.print("[yellow]Task abandoned (state saved).[/]")
-                console.print(
-                    Panel(
-                        result.partial_progress or "(no partial progress reported)",
-                        title="Partial progress",
-                        border_style="yellow",
-                    )
-                )
-                return 2
-            session.mark_unblock(user_response)
-            tool_diff = session.diff_tools_against(
-                REGISTRY.signature("management"),
-                REGISTRY.signature("work"),
-                REGISTRY.signature("ceo"),
-            )
-            message = _build_unblock_message(user_response, tool_diff)
-            continue
-
-        # exhausted / error
-        session.mark_error(result.error or result.kind)
-        _snapshot(session, ceo)
-        if json_output:
-            _emit_json_result(
-                "error",
-                error=result.error or result.kind or "(unknown)",
-            )
-        if headless:
-            print(
-                f"error: {result.kind}: {result.error or '(no detail)'}",
-                file=sys.stderr,
-            )
-        else:
-            console.print(
-                Panel(
-                    f"[red]{result.kind.upper()}[/]\n\n{result.error or '(no detail)'}",
-                    title="Run ended",
-                    border_style="red",
-                )
-            )
-        return 1
-
-
-async def _run_new(
-    task: str,
-    extra_output: Path | None = None,
-    project: str | None = None,
-    *,
-    headless: bool = False,
-    json_output: bool = False,
-) -> int:
+    """Run TaskGenie: one session (`task` or `resume`), or the persistent
+    server (`serve`). Returns the process exit code."""
     console = Console(stderr=True) if headless else Console()
     mcp = await MCPClient.from_config(CONFIG.mcp_config_path)
-    logger: JSONLEventLogger | None = None
+    broker = None if headless else PromptBroker()
+    manager = SessionManager(
+        broker=broker,
+        console=console,
+        options=RunOptions(
+            headless=headless, json_output=json_output, extra_output=extra_output
+        ),
+    )
+    printer = terminal.EventPrinter(
+        lambda: manager.session_id, console=None if headless else console
+    )
+    hub = server = None
     try:
-        session = Session.create(task, project=project)
-        Agent.SCRATCH_ROOT = str(session.scratch_root)
-        Agent.WORKSPACE_ROOT = str(session.project_dir)
-        session.project_dir.mkdir(parents=True, exist_ok=True)
-        logger = JSONLEventLogger(session.events_path)
-        logger.start()
+        printer.start()
+        urls: list[str] = []
         if not headless:
-            _print_banner(console, session, mcp)
-        else:
+            assert broker is not None
+            hub, server, urls = await _start_web(
+                manager, broker, mcp, serve, host, port
+            )
+            _wire_terminal(console, manager, broker, urls)
+        if serve:
+            if resume is not None:
+                manager.resume(resume or None)
+            terminal.print_banner(
+                console,
+                title="TaskGenie server",
+                urls=urls,
+                mcp_tools=mcp.registered_tools,
+                mcp_errors=mcp.connect_errors,
+            )
+            console.print(
+                Text(
+                    "Start, resume and watch sessions from the browser. "
+                    "Ctrl+C stops the server (a running session is saved).",
+                    style="dim",
+                )
+            )
+            if open_browser and urls:
+                from taskgenie.web.server import open_browser as _open
+
+                await _open(urls[0])
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                console.print("[yellow]stopping[/]")
+                code = await manager.shutdown()
+                return 130 if code is None else code
+            return 0  # unreachable
+
+        try:
+            if resume is not None:
+                session_task = manager.resume(resume or None)
+                if not resume:
+                    console.print(
+                        Text(
+                            f"Resuming latest session: {manager.session_id}",
+                            style="dim",
+                        )
+                    )
+            else:
+                assert task is not None
+                session_task = manager.start_new(task, project=project)
+        except (FileNotFoundError, ValueError) as e:
+            console.print(f"[red]{e}[/]")
+            if json_output:
+                from taskgenie.runner import emit_json_result
+
+                emit_json_result("error", error=str(e))
+            return 1
+        session = manager.session
+        assert session is not None
+        if headless:
             print(
                 f"session: {session.session_id} | project: {session.project_dir}",
                 file=sys.stderr,
             )
-        ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
-        tui: TUI | None = None if headless else TUI(task=task)
-        return await _drive_session(
-            console,
-            session,
-            mcp,
-            ceo,
-            tui,
-            task,
-            logger,
-            extra_output=extra_output,
-            headless=headless,
-            json_output=json_output,
-        )
+        else:
+            terminal.print_banner(
+                console,
+                title="TaskGenie",
+                urls=urls,
+                mcp_tools=mcp.registered_tools,
+                mcp_errors=mcp.connect_errors,
+                session_id=session.session_id,
+                project_dir=str(session.project_dir),
+            )
+            if open_browser and urls:
+                from taskgenie.web.server import open_browser as _open
+
+                await _open(urls[0])
+        return await session_task
     finally:
-        if logger is not None:
-            await logger.stop()
+        await manager.shutdown()
+        await printer.stop()
+        if hub is not None:
+            await hub.stop()
+        if server is not None:
+            await server.stop()
         await mcp.close()
 
 
-async def _run_resume(
-    session_id: str | None,
-    extra_output: Path | None = None,
-    *,
-    headless: bool = False,
-    json_output: bool = False,
-) -> int:
-    console = Console(stderr=True) if headless else Console()
-    mcp = await MCPClient.from_config(CONFIG.mcp_config_path)
-    logger: JSONLEventLogger | None = None
+async def _start_web(
+    manager: SessionManager,
+    broker: PromptBroker,
+    mcp: MCPClient,
+    serve: bool,
+    host: str,
+    port: int,
+) -> tuple[Any, Any, list[str]]:
+    from taskgenie.web.hub import WebHub
+    from taskgenie.web.security import load_or_create_token, parse_networks
+    from taskgenie.web.server import WebApp, WebServer
+
+    hub = WebHub(
+        manager,
+        broker,
+        mode="serve" if serve else "run",
+        server_info={
+            "version": _version(),
+            "model": CONFIG.model or "(auto-detect)",
+            "base_url": CONFIG.base_url,
+            "max_depth": CONFIG.max_depth,
+            "max_turns": CONFIG.max_turns_per_agent,
+            "max_concurrent_llm": CONFIG.max_concurrent_llm,
+            "stream": CONFIG.stream,
+            "narrator": CONFIG.narrator,
+            "mcp_tools": mcp.registered_tools,
+            "mcp_errors": mcp.connect_errors,
+            "cost_per_million": CONFIG.token_cost_per_million,
+        },
+    )
+    await hub.start()
+    token = load_or_create_token()
+    web_app = WebApp(
+        hub,
+        token=token,
+        networks=parse_networks(CONFIG.web_allowed_networks),
+        tls=bool(CONFIG.web_cert),
+    )
+    server = WebServer(web_app, host, port)
     try:
-        if session_id:
-            session = Session.load(session_id)
-        else:
-            session = Session.load_latest()
-            if session is None:
-                console.print("[red]No sessions to resume.[/]")
-                return 1
+        urls = await server.start()
+    except OSError:
+        await hub.stop()
+        raise
+    # The printed links carry the token so the first click signs you in.
+    return hub, server, [f"{u}?token={token}" for u in urls]
+
+
+def _wire_terminal(
+    console: Console, manager: SessionManager, broker: PromptBroker, urls: list[str]
+) -> None:
+    """Show prompts in the terminal and accept answers typed there."""
+    url = urls[0].split("?", 1)[0] if urls else None
+
+    def on_prompt(action: str, prompt: Any) -> None:
+        if action == "open":
+            terminal.print_prompt(console, prompt, url)
+
+    def on_line(line: str | None) -> None:
+        pending = broker.pending
+        if pending is None:
+            if line is None or not line.strip():
+                return
+            if line.strip() == "/status" and manager.ceo is not None:
+                terminal.print_status_tree(console, manager.ceo)
+                return
             console.print(
-                f"[dim]Resuming latest session:[/] [bold]{session.session_id}[/]"
-            )
-
-        Agent.SCRATCH_ROOT = str(session.scratch_root)
-        Agent.WORKSPACE_ROOT = str(session.project_dir)
-        session.project_dir.mkdir(parents=True, exist_ok=True)
-        logger = JSONLEventLogger(session.events_path)
-        logger.start()
-        Agent.bulk_load(session.data.agents)
-        if session.data.ceo_id is None or session.data.ceo_id not in Agent.REGISTRY:
-            console.print("[red]Session has no CEO recorded — cannot resume.[/]")
-            return 1
-        ceo = Agent.REGISTRY[session.data.ceo_id]
-
-        if not headless:
-            _print_banner(console, session, mcp)
-        else:
-            print(f"resuming session: {session.session_id}", file=sys.stderr)
-
-        tool_diff = session.diff_tools_against(
-            REGISTRY.signature("management"),
-            REGISTRY.signature("work"),
-            REGISTRY.signature("ceo"),
-        )
-        if tool_diff and not headless:
-            console.print(Panel(tool_diff, title="Tool changes", border_style="cyan"))
-
-        # Find the most-recent terminal/resolution entry. Pauses BEFORE
-        # that one are historical (already answered / unblocked /
-        # completed), not what we're paused on right now. Without this
-        # qualification, resuming a session that went
-        # question->answer->done would find the long-resolved question and
-        # re-ask it -- the CEO would end up with back-to-back answer
-        # messages for the same question.
-        resolved_idx = -1
-        for _i, _h in enumerate(session.data.history):
-            if _h["kind"] in (
-                "answer",
-                "unblock",
-                "done",
-                "followup",
-                "abandoned",
-                "error",
-            ):
-                resolved_idx = _i
-        last_pause = next(
-            (
-                h
-                for h in reversed(session.data.history[resolved_idx + 1 :])
-                if h["kind"] in ("blocker", "question")
-            ),
-            None,
-        )
-        message: str
-        if last_pause and last_pause["kind"] == "question":
-            if headless:
-                # Cannot prompt interactively in headless mode.
-                error_msg = (
-                    "Session paused on a question; cannot resume "
-                    "in headless mode without user input."
-                )
-                print(error_msg, file=sys.stderr)
-                if json_output:
-                    _emit_json_result("error", error=error_msg)
-                return 2
-            payload = last_pause.get("payload", {})
-            console.print(
-                Panel(
-                    f"[bold]Question:[/] {payload.get('question', '(none)')}\n\n"
-                    f"[bold]Context:[/] {payload.get('context', '(none)')}",
-                    title="Previous question (paused here)",
-                    border_style="cyan",
+                Text(
+                    "Nothing is waiting for an answer right now"
+                    + (f" -- message agents from the web UI ({url})." if url else "."),
+                    style="dim",
                 )
             )
-            user_answer = _read_answer_input(console, payload.get("options", []) or [])
-            if user_answer is None:
-                console.print("[yellow]Resume cancelled.[/]")
-                return 0
-            session.mark_answer(user_answer)
-            _snapshot(session, ceo)
-            message = _build_answer_message(user_answer)
-        elif session.data.status == "done":
-            if headless:
-                # Headless resume of a completed session: nothing to do.
-                print(
-                    "Session already completed; nothing to resume.",
-                    file=sys.stderr,
-                )
-                if json_output:
-                    _emit_json_result(
-                        "error",
-                        error="Session already completed.",
-                    )
-                return 0
-            # Session previously completed -- resume into a follow-up turn
-            # rather than the blocker-style "what unblocks you?" prompt.
-            console.print(
-                Panel(
-                    "[bold]Last answer:[/] this session was last marked done. "
-                    "Give a follow-up task to extend or refine the work, or "
-                    "type [cyan]/done[/] to leave it as-is.",
-                    title="Session was completed",
-                    border_style="green",
-                )
-            )
-            followup = _read_followup_input(console)
-            if followup is None or followup == "/done":
-                console.print("[dim]Nothing changed.[/]")
-                return 0
-            session.mark_followup(followup)
-            _snapshot(session, ceo)
-            message = _build_followup_message(followup)
-        elif session.data.status in ("abandoned", "error"):
-            if headless:
-                error_msg = (
-                    f"Session status is '{session.data.status}'; cannot "
-                    "resume in headless mode without user input."
-                )
-                print(error_msg, file=sys.stderr)
-                if json_output:
-                    _emit_json_result("error", error=error_msg)
-                return 2
-            # Resuming a session that previously ended (user abandoned
-            # or it errored out). Don't pretend it's a regular blocker
-            # -- tell the user what happened, then offer a fresh
-            # follow-up. R61.
-            border = "red" if session.data.status == "error" else "yellow"
-            title = (
-                "Session previously errored"
-                if session.data.status == "error"
-                else "Session was abandoned"
-            )
-            # Try to surface the last error/abandon detail from history.
-            last_terminal = next(
-                (
-                    h
-                    for h in reversed(session.data.history)
-                    if h["kind"] in ("error", "abandoned")
-                ),
-                None,
-            )
-            detail = last_terminal.get("text", "") if last_terminal else ""
-            body = (
-                f"[bold]Status:[/] {session.data.status}\n"
-                + (f"[bold]Detail:[/] {detail}\n" if detail else "")
-                + "Give a follow-up task to pick the work back up, or "
-                "type [cyan]/done[/] to leave it as-is."
-            )
-            console.print(Panel(body, title=title, border_style=border))
-            followup = _read_followup_input(console)
-            if followup is None or followup == "/done":
-                console.print("[dim]Nothing changed.[/]")
-                return 0
-            session.mark_followup(followup)
-            _snapshot(session, ceo)
-            message = _build_followup_message(followup)
-        else:
-            if headless:
-                # Blocked session -- can't prompt for unblock guidance.
-                error_msg = (
-                    "Session is blocked; cannot resume in headless mode "
-                    "without user input."
-                )
-                print(error_msg, file=sys.stderr)
-                if json_output:
-                    _emit_json_result("error", error=error_msg)
-                return 2
-            if last_pause and last_pause["kind"] == "blocker":
-                payload = last_pause.get("payload", {})
-                console.print(
-                    Panel(
-                        f"[bold]Reason:[/] {payload.get('reason', '(none)')}\n\n"
-                        f"[bold]Needs:[/] {payload.get('needs', '(none)')}\n\n"
-                        f"[bold]Partial progress:[/] {payload.get('partial_progress', '(none)')}",
-                        title="Previous blocker (paused here)",
-                        border_style="yellow",
-                    )
-                )
-            user_response = _read_unblock_input(console, prompt="resume with > ")
-            if user_response is None:
-                console.print("[yellow]Resume cancelled.[/]")
-                return 0
-            session.mark_unblock(user_response)
-            _snapshot(session, ceo)
-            message = _build_unblock_message(user_response, tool_diff)
+            return
+        resolves, reply = interpret_terminal_line(pending, line)
+        if not resolves:
+            console.print(Text("(type an answer, or use the web UI)", style="dim"))
+            return
+        broker.reply(pending.id, reply)
 
-        interrupted_note = _interrupted_resume_note(ceo)
-        if interrupted_note:
-            message = f"{message}\n\n{interrupted_note}"
+    broker.add_listener(on_prompt)
+    TerminalInput(on_line).start()
 
-        tui: TUI | None = None if headless else TUI(task=session.data.task)
-        return await _drive_session(
-            console,
-            session,
-            mcp,
-            ceo,
-            tui,
-            message,
-            logger,
-            extra_output=extra_output,
-            headless=headless,
-            json_output=json_output,
-        )
-    finally:
-        if logger is not None:
-            await logger.stop()
-        await mcp.close()
+
+def _version() -> str:
+    try:
+        from importlib.metadata import version
+
+        return version("taskgenie")
+    except Exception:  # noqa: BLE001 -- not installed as a package (e.g. running from source)
+        return "dev"
 
 
 def _compute_duration(started_at: str, last_saved_at: str) -> str:
@@ -1231,7 +400,9 @@ def cli() -> None:
     setup_logging(getattr(CONFIG, "log_level", "WARNING"))
 
     epilog = """examples:
-  taskgenie "Build a physics game"          # new task
+  taskgenie "Build a physics game"          # new task (opens the web UI)
+  taskgenie --serve                         # persistent web server: start,
+                                            #   resume and replay from any device
   taskgenie --resume                        # resume latest session
   taskgenie --list                          # list all sessions
   taskgenie --list --filter "game"          # search sessions
@@ -1239,6 +410,7 @@ def cli() -> None:
   taskgenie --tree <session-id>             # view agent hierarchy
   taskgenie --delete <session-id>           # delete a session
   taskgenie --delete <session-id> --force   # delete without confirmation
+  taskgenie --headless "Summarize X"        # no web UI, no prompts (CI)
 """
     parser = argparse.ArgumentParser(
         prog="taskgenie",
@@ -1249,7 +421,36 @@ def cli() -> None:
     parser.add_argument(
         "task",
         nargs="*",
-        help="The task to give the CEO (omit when using --resume or --list).",
+        help="The task to give the CEO (omit with --serve, --resume or --list).",
+    )
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help=(
+            "Run the web server persistently. Start, resume, watch and replay "
+            "sessions from the browser (one session runs at a time)."
+        ),
+    )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Don't open the web UI in a browser automatically.",
+    )
+    parser.add_argument(
+        "--host",
+        default=None,
+        metavar="HOST",
+        help=(
+            "Web UI bind address (default TASKGENIE_WEB_HOST or 127.0.0.1). "
+            "Use 0.0.0.0 to reach it from your LAN or VPN."
+        ),
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        metavar="PORT",
+        help="Web UI port (default TASKGENIE_WEB_PORT or 8765; the next free one is used).",
     )
     parser.add_argument(
         "--resume",
@@ -1322,14 +523,15 @@ def cli() -> None:
         ),
     )
     parser.add_argument(
-        "--no-tui",
         "--headless",
+        "--no-tui",
         action="store_true",
         dest="headless",
         default=False,
         help=(
-            "Run without the Rich TUI. Status updates are printed to stderr "
-            "and the final result to stdout. Useful for CI/scripting."
+            "Run without the web UI or any prompts. Status updates go to stderr "
+            "and the final result to stdout. Useful for CI/scripting. "
+            "(--no-tui is the old name.)"
         ),
     )
     parser.add_argument(
@@ -1338,14 +540,14 @@ def cli() -> None:
         dest="json_output",
         default=False,
         help=(
-            "Output the final result as JSON to stdout (implies --no-tui). "
+            "Output the final result as JSON to stdout (implies --headless). "
             "On success: {status, report, session_id, project_dir, stats, "
             "workspace_files}. On error: {status, error}."
         ),
     )
     args = parser.parse_args()
 
-    # --json implies --no-tui / headless.
+    # --json implies --headless.
     headless: bool = args.headless or args.json_output or CONFIG.headless
     json_output: bool = args.json_output
 
@@ -1364,30 +566,32 @@ def cli() -> None:
     if args.list:
         sys.exit(_list_sessions(filter_text=args.filter))
 
-    if args.resume is not None:
-        session_id = args.resume or None
-        sys.exit(
-            asyncio.run(
-                _run_resume(
-                    session_id,
-                    extra_output=args.output,
-                    headless=headless,
-                    json_output=json_output,
-                )
-            )
+    if args.serve and headless:
+        parser.error(
+            "--serve runs the web UI; it can't be combined with --headless/--json"
         )
+    if args.serve and args.task:
+        parser.error("--serve doesn't take a task; start sessions from the browser")
+    if not args.serve and args.resume is None and not args.task:
+        parser.error(
+            "provide a task, --serve, --resume, --list, --stats, --tree, or --delete"
+        )
+    if args.port is not None and not (0 < args.port < 65536):
+        parser.error("--port must be between 1 and 65535")
 
-    if not args.task:
-        parser.error("provide a task, --resume, --list, --stats, --tree, or --delete")
-    task = " ".join(args.task)
     sys.exit(
         asyncio.run(
-            _run_new(
-                task,
-                extra_output=args.output,
+            _main(
+                task=" ".join(args.task) if args.task else None,
+                resume=args.resume,
+                serve=args.serve,
                 project=args.project,
+                extra_output=args.output,
                 headless=headless,
                 json_output=json_output,
+                open_browser=CONFIG.web_open_browser and not args.no_browser,
+                host=args.host or CONFIG.web_host,
+                port=args.port or CONFIG.web_port,
             )
         )
     )

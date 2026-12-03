@@ -99,8 +99,29 @@ class Config:
     token_cost_per_million: float = _env_float("TASKGENIE_TOKEN_COST_PER_MILLION", 0.0)
     # Logging.
     log_level: str = _env("TASKGENIE_LOG_LEVEL", "WARNING")
-    # Headless (no interactive UI).
+    # Headless (no web UI, no interactive prompts -- CI / scripting).
     headless: bool = _env_bool("TASKGENIE_HEADLESS", False)
+    # Stream agent LLM replies so the web UI can show them as they're
+    # generated. Turn off for servers whose streaming is broken.
+    stream: bool = _env_bool("TASKGENIE_STREAM", True)
+    # Story Mode: periodic sarcastic narration of the run (an extra LLM call
+    # roughly every 45s on the system lane).
+    narrator: bool = _env_bool("TASKGENIE_NARRATOR", True)
+    # Web UI. 127.0.0.1 = this machine only; 0.0.0.0 = reachable from your
+    # LAN / VPN (still token-protected and limited to web_allowed_networks).
+    web_host: str = _env("TASKGENIE_WEB_HOST", "127.0.0.1")
+    web_port: int = _env_int("TASKGENIE_WEB_PORT", 8765)
+    # Access token. Empty = generate one on first run and keep it in
+    # <data_dir>/web_token so bookmarks (e.g. on a phone) keep working.
+    web_token: str = _env("TASKGENIE_WEB_TOKEN", "")
+    web_open_browser: bool = _env_bool("TASKGENIE_WEB_OPEN_BROWSER", True)
+    # Comma-separated CIDRs allowed to connect. "private" = loopback,
+    # RFC 1918, CGNAT/Tailscale (100.64.0.0/10), link-local, IPv6 ULA.
+    web_allowed_networks: str = _env("TASKGENIE_WEB_ALLOWED_NETWORKS", "private")
+    # Optional TLS (e.g. certificates from mkcert). Browsers only allow
+    # notifications on HTTPS pages or localhost.
+    web_cert: str = _env("TASKGENIE_WEB_CERT", "")
+    web_key: str = _env("TASKGENIE_WEB_KEY", "")
 
     def __post_init__(self) -> None:
         errors: list[str] = []
@@ -138,6 +159,10 @@ class Config:
             errors.append(
                 f"temperature must be between 0.0 and 2.0, got {self.temperature}"
             )
+        if not (0 < self.web_port < 65536):
+            errors.append(f"web_port must be between 1 and 65535, got {self.web_port}")
+        if bool(self.web_cert) != bool(self.web_key):
+            errors.append("web_cert and web_key must be set together")
         if self.compact_keep_recent < 1:
             errors.append(
                 f"compact_keep_recent must be >= 1, got {self.compact_keep_recent}"

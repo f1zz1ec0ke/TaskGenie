@@ -1,0 +1,291 @@
+"""Terminal output, now that the web UI is the main surface.
+
+The terminal shows a compact line per significant event, the prompts that
+need an answer (which can be typed here or answered in the browser), and
+the end-of-turn panels -- final answer, stats, deliverables, artifacts.
+Headless mode (CI) uses the same event lines on stderr.
+
+Agent-produced text is always printed as plain `Text`, never as Rich
+markup, so an agent can't restyle (or garble) the terminal.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
+from typing import Any, TextIO
+
+from rich.console import Console
+from rich.markdown import Markdown
+from rich.panel import Panel
+from rich.rule import Rule
+from rich.text import Text
+from rich.tree import Tree
+
+from taskgenie.config import CONFIG
+from taskgenie.events import BUS, Event, belongs_to
+from taskgenie.interaction import Prompt
+
+_EVENT_KINDS = frozenset(
+    {
+        "spawn",
+        "hire",
+        "assign",
+        "complete",
+        "blocked",
+        "error",
+        "question",
+        "fire",
+        "user_message",
+        "control",
+    }
+)
+
+
+def _clip(text: Any, n: int = 80) -> str:
+    text = str(text or "").replace("\n", " ").strip()
+    return text if len(text) <= n else text[: n - 3] + "..."
+
+
+def format_event(event: Event) -> str | None:
+    """One line for `event`, or None if it isn't worth printing."""
+    if event.kind not in _EVENT_KINDS:
+        return None
+    data = event.data or {}
+    if data.get("replay"):
+        return None
+    kind = event.kind
+    if kind == "spawn":
+        detail = f"joined as {data.get('role_type', '?')}"
+    elif kind == "hire":
+        detail = f"hired {data.get('child_name', '?')} ({data.get('role_type', '?')})"
+    elif kind == "assign":
+        detail = f"-> {data.get('agent_name', '?')}: {_clip(data.get('task'))}"
+    elif kind == "complete":
+        detail = f"done: {_clip(data.get('report'))}"
+    elif kind == "blocked":
+        detail = f"BLOCKED: {_clip(data.get('reason'))}"
+    elif kind == "error":
+        detail = f"error: {_clip(data.get('message'), 120)}"
+    elif kind == "question":
+        detail = f"asks: {_clip(data.get('question'), 120)}"
+    elif kind == "fire":
+        detail = f"fired {data.get('agent_name', '?')}: {_clip(data.get('reason'))}"
+    elif kind == "user_message":
+        if data.get("delivered"):
+            return None
+        detail = f"message from you queued: {_clip(data.get('text'))}"
+    else:  # control
+        detail = f"{data.get('action', '?')} by you"
+    ts = datetime.fromtimestamp(event.ts).strftime("%H:%M:%S")
+    return f"[{ts}] {event.agent_name}: {detail}"
+
+
+class EventPrinter:
+    """Prints `format_event` lines for the current session's events."""
+
+    def __init__(
+        self,
+        session_id: Callable[[], str | None],
+        *,
+        console: Console | None = None,
+        stream: TextIO | None = None,
+    ) -> None:
+        self._session_id = session_id
+        self._console = console
+        self._stream = stream or sys.stderr
+        self._queue: asyncio.Queue[Event] | None = None
+        self._task: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        if self._task is not None:
+            return
+        self._queue = BUS.subscribe()
+        self._task = asyncio.create_task(self._run(), name="terminal-events")
+
+    async def stop(self) -> None:
+        if self._task is None:
+            return
+        self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
+        if self._queue is not None:
+            BUS.unsubscribe(self._queue)
+        self._task = None
+        self._queue = None
+
+    async def _run(self) -> None:
+        assert self._queue is not None
+        while True:
+            event = await self._queue.get()
+            if not belongs_to(event, self._session_id()):
+                continue
+            line = format_event(event)
+            if line is None:
+                continue
+            if self._console is not None:
+                style = {
+                    "error": "red",
+                    "blocked": "yellow",
+                    "question": "cyan",
+                    "complete": "green",
+                    "fire": "red",
+                    "user_message": "magenta",
+                    "control": "magenta",
+                }.get(event.kind, "dim")
+                self._console.print(Text(line, style=style))
+            else:
+                print(line, file=self._stream, flush=True)
+
+
+# -- panels -------------------------------------------------------------------
+
+
+def print_banner(
+    console: Console,
+    *,
+    title: str,
+    urls: list[str],
+    mcp_tools: list[str],
+    mcp_errors: dict[str, str],
+    session_id: str | None = None,
+    project_dir: str | None = None,
+) -> None:
+    body = Text()
+    if project_dir:
+        body.append("Project:  ", style="bold")
+        body.append(f"{project_dir}\n", style="green")
+    if session_id:
+        body.append("Session:  ", style="bold")
+        body.append(f"{session_id}\n", style="dim")
+    body.append("Endpoint: ", style="bold")
+    body.append(f"{CONFIG.base_url}\n")
+    body.append("Model:    ", style="bold")
+    body.append(f"{CONFIG.model or '(auto-detect)'}\n")
+    body.append("MCP:      ", style="bold")
+    body.append(
+        ", ".join(mcp_tools) if mcp_tools else "no servers connected",
+        style="" if mcp_tools else "dim",
+    )
+    for server, err in mcp_errors.items():
+        body.append(f"\nMCP error {server}: ", style="bold red")
+        body.append(err)
+    if urls:
+        body.append("\n\nWeb UI:   ", style="bold")
+        for i, url in enumerate(urls):
+            if i:
+                body.append("\n          ")
+            body.append(url, style="bold cyan")
+        body.append(
+            "\n          (links include your access token; use Pair phone in the UI for a QR code)",
+            style="dim",
+        )
+    console.print(Panel(body, title=title, border_style="cyan", expand=False))
+
+
+def print_prompt(console: Console, prompt: Prompt, url: str | None) -> None:
+    """Show an open prompt and how to answer it."""
+    data = prompt.data
+    body = Text()
+    if prompt.kind == "question":
+        title, style = "CEO has a question for you", "cyan"
+        body.append("Question: ", style="bold")
+        body.append(str(data.get("question") or "(none)"))
+        if data.get("context"):
+            body.append("\n\nContext: ", style="bold")
+            body.append(str(data["context"]))
+        options = data.get("options") or []
+        if options:
+            body.append("\n\nSuggested answers:", style="bold")
+            for i, option in enumerate(options, 1):
+                body.append(f"\n  {i}. {option}")
+        hint = "Type an answer (or an option number), or 'abandon' to stop."
+    elif prompt.kind == "blocker":
+        title, style = "CEO is blocked and needs your input", "yellow"
+        body.append("Reason: ", style="bold")
+        body.append(str(data.get("reason") or "(none)"))
+        body.append("\n\nNeeds from you: ", style="bold")
+        body.append(str(data.get("needs") or "(none)"))
+        if data.get("partial_progress"):
+            body.append("\n\nPartial progress: ", style="bold")
+            body.append(str(data["partial_progress"]))
+        hint = "Type guidance to resume, or 'abandon' to stop."
+    else:
+        title, style = data.get("title") or "Your turn", "green"
+        if data.get("error"):
+            body.append("The run ended with an error: ", style="bold red")
+            body.append(str(data["error"]))
+            body.append("\n\n")
+        if data.get("notice"):
+            body.append(str(data["notice"]))
+            body.append("\n\n")
+        body.append("Type a follow-up task, or one of: ", style="dim")
+        body.append(" ".join(c for c in data.get("commands", []) or []), style="cyan")
+        hint = ""
+    console.print(Rule(style=style))
+    console.print(Panel(body, title=title, border_style=style))
+    tail = f"Answer here or in the browser{f' ({url})' if url else ''}."
+    console.print(Text(f"{hint} {tail}".strip(), style="dim"))
+
+
+def print_report(console: Console, report: str) -> None:
+    console.print(Rule(style="green"))
+    console.print(
+        Panel(
+            Markdown(report or "(no answer)"),
+            title="Final answer",
+            border_style="green",
+        )
+    )
+
+
+def print_workspace(console: Console, project_dir: Path) -> None:
+    if not project_dir.exists():
+        return
+    files = sorted(p for p in project_dir.rglob("*") if p.is_file())
+    if not files:
+        return
+    body = Text()
+    body.append("Project: ", style="bold")
+    body.append(f"{project_dir}\n", style="green")
+    for p in files:
+        body.append(f"\n  {p.relative_to(project_dir)}", style="cyan")
+        body.append(f"  ({p.stat().st_size} bytes)", style="dim")
+    console.print(
+        Panel(body, title=f"Deliverables ({len(files)} files)", border_style="green")
+    )
+
+
+def print_artifacts(
+    console: Console, paths: dict[str, Any], readme: Path | None
+) -> None:
+    body = Text()
+    for label, key in (("markdown", "md"), ("html", "html"), ("json", "json")):
+        if key in paths:
+            body.append(f"  {label:<9}", style="cyan")
+            body.append(f"{paths[key]}\n")
+    if readme is not None:
+        body.append("  README   ", style="bold green")
+        body.append(f"{readme}\n")
+    if "extra" in paths:
+        body.append("  --output ", style="bold green")
+        body.append(f"{paths['extra']}\n")
+    console.print(Panel(body, title="Artifacts", border_style="cyan"))
+
+
+def print_status_tree(console: Console, ceo: Any) -> None:
+    def label(agent: Any) -> Text:
+        text = Text(agent.name, style="bold")
+        text.append(f"  {agent.role_type}/{agent.status}", style="dim")
+        return text
+
+    tree = Tree(label(ceo))
+
+    def walk(node: Tree, agent: Any) -> None:
+        for child in agent.children:
+            walk(node.add(label(child)), child)
+
+    walk(tree, ceo)
+    console.print(Panel(tree, title="Current hierarchy", border_style="cyan"))

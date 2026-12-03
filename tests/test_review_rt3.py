@@ -44,7 +44,7 @@ from taskgenie.tools.work import (
     _write_text_safe,
     _write_workspace,
 )
-from taskgenie.tui import _trim_for_activity
+from taskgenie.viewmodel import trim_for_activity as _trim_for_activity
 
 
 def _has_symlink_support() -> bool:
@@ -323,11 +323,11 @@ def test_truncate_for_log_recurses_into_nested_dicts() -> None:
 
 
 # ---------------------------------------------------------------------------
-# R42: TUI tool_args truncation recurses
+# R42: activity-log tool_args truncation recurses (now in the view model)
 # ---------------------------------------------------------------------------
 
 
-def test_tui_trim_for_activity_recurses() -> None:
+def test_activity_trim_recurses() -> None:
     big = "x" * 500
     trimmed = _trim_for_activity({"a": big, "b": {"c": big}, "d": [big]})
     assert len(trimmed["a"]) < len(big)
@@ -336,7 +336,7 @@ def test_tui_trim_for_activity_recurses() -> None:
     # Strings short of the threshold pass through.
     trimmed = _trim_for_activity({"short": "small string"})
     assert trimmed["short"] == "small string"
-    print("[tui_trim_for_activity_recurses] OK")
+    print("[activity_trim_recurses] OK")
 
 
 # ---------------------------------------------------------------------------
@@ -840,25 +840,69 @@ def test_safe_path_rejects_newline(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_read_unblock_input_lets_keyboard_interrupt_propagate() -> None:
-    from rich.console import Console as _Console
+def test_cancel_while_waiting_at_a_prompt_snapshots_and_exits_130(
+    tmp_path: Path,
+) -> None:
+    """R75, after the web UI: Ctrl+C while the session waits for the user
+    must still snapshot and exit 130. Prompts are async now (PromptBroker),
+    so the cancel arrives as CancelledError inside broker.ask."""
+    from taskgenie.interaction import PromptBroker
+    from taskgenie.runner import RunOptions, SessionRunner
+    from tests.helpers import quiet_console
 
-    from taskgenie.__main__ import _read_unblock_input
+    class _AskingLLM:
+        async def model_name(self) -> str:
+            return "asking"
 
-    class _RaisingConsole(_Console):
-        def print(self, *args, **kwargs):  # type: ignore[override]
-            pass
+        async def chat(self, messages, tools=None, **_kwargs):
+            return {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "q1",
+                        "name": "ask_user",
+                        "arguments": json.dumps({"question": "X or Y?"}),
+                    }
+                ],
+            }
 
-        def input(self, *args, **kwargs):  # type: ignore[override]
-            raise KeyboardInterrupt()
-
-    c = _RaisingConsole()
+    original_llm, original_dir = agent_module.LLM, CONFIG.data_dir
+    object.__setattr__(CONFIG, "data_dir", str(tmp_path))
+    agent_module.LLM = _AskingLLM()  # type: ignore[assignment]
     try:
-        _read_unblock_input(c)
-    except KeyboardInterrupt:
-        print("[read_unblock_input_lets_keyboard_interrupt_propagate] OK")
-        return
-    raise AssertionError("expected KeyboardInterrupt to propagate")
+        Agent.REGISTRY.clear()
+        Agent.SCRATCH_ROOT = Agent.WORKSPACE_ROOT = str(tmp_path)
+        session = Session.create("prompt cancel test")
+        ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
+        broker = PromptBroker()
+        runner = SessionRunner(
+            session,
+            ceo,
+            broker=broker,
+            console=quiet_console(),
+            event_logger=None,
+            options=RunOptions(),
+        )
+
+        async def scenario() -> int:
+            task = asyncio.create_task(runner.run("do it"))
+            for _ in range(200):
+                if broker.pending is not None:
+                    break
+                await asyncio.sleep(0.01)
+            assert broker.pending is not None and broker.pending.kind == "question"
+            task.cancel()  # what asyncio.Runner does on Ctrl+C
+            return await task
+
+        rc = asyncio.run(scenario())
+        assert rc == 130, rc
+        assert broker.pending is None, "the prompt must close on cancel"
+        reloaded = Session.load(session.session_id)
+        assert reloaded.data.status == "asking", "resume must re-ask the question"
+    finally:
+        agent_module.LLM = original_llm
+        object.__setattr__(CONFIG, "data_dir", original_dir)
+    print("[cancel_while_waiting_at_a_prompt_snapshots_and_exits_130] OK")
 
 
 # ---------------------------------------------------------------------------
@@ -928,7 +972,7 @@ def _sync_tests(tmp_root: Path) -> None:
     test_compaction_floor_persists_through_rehydrate()
     test_compaction_floor_old_snapshot_defaults_to_len_messages()
     test_truncate_for_log_recurses_into_nested_dicts()
-    test_tui_trim_for_activity_recurses()
+    test_activity_trim_recurses()
     test_stats_skips_replay_events(tmp_root / "r48")
     test_is_context_length_error_handles_anthropic_body()
     test_seal_tool_batch_rejects_out_of_range_index()
@@ -936,7 +980,8 @@ def _sync_tests(tmp_root: Path) -> None:
     test_normalize_workspace_path_collapses_dot_segments()
     test_diff_tools_against_skips_missing_bucket(tmp_root / "r60")
     test_safe_path_rejects_newline(tmp_root / "r68")
-    test_read_unblock_input_lets_keyboard_interrupt_propagate()
+    (tmp_root / "r75").mkdir()
+    test_cancel_while_waiting_at_a_prompt_snapshots_and_exits_130(tmp_root / "r75")
     test_exec_workspace_is_worker_only()
 
 

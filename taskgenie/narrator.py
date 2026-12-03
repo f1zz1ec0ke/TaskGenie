@@ -1,8 +1,8 @@
 """Story Mode narrator: sarcastic running commentary on the agent run.
 
 A background asyncio task that periodically feeds recent events to the
-LLM and gets back 2-3 sentences of dry, sarcastic narration. The TUI
-reads `.entries` for rendering on the Story Mode screen.
+LLM and gets back 2-3 sentences of dry, sarcastic narration, published as
+`story` events that the web UI shows on its Story Mode panel.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import asyncio
 import time
 from dataclasses import dataclass, field
 
-from taskgenie.events import BUS, Event
+from taskgenie.events import BUS, Event, belongs_to
 from taskgenie.llm import LLM
 
 NARRATOR_SYSTEM_PROMPT = (
@@ -79,7 +79,8 @@ def _format_events(events: list[Event]) -> str:
 
 
 class StoryNarrator:
-    def __init__(self) -> None:
+    def __init__(self, session_id: str | None = None) -> None:
+        self.session_id = session_id
         self.entries: list[NarrationEntry] = []
         self._buf: list[Event] = []
         self._task: asyncio.Task[None] | None = None
@@ -95,7 +96,7 @@ class StoryNarrator:
             self._task.cancel()
             try:
                 await self._task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110 -- stopping our own task during TUI shutdown; re-raising would skip the unsubscribe
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110 -- stopping our own background task at session end; its errors don't matter
                 pass
 
     async def _loop(self) -> None:
@@ -105,14 +106,14 @@ class StoryNarrator:
             while not self._stop.is_set():
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=1.0)
-                    self._buf.append(event)
+                    self._take(event)
                     # Drain anything else already queued in one go. Otherwise
                     # a burst trickles in one-per-second, and events that
                     # arrive during the multi-second _generate() call below
                     # back up; this keeps the narration context fresh.
                     while True:
                         try:
-                            self._buf.append(queue.get_nowait())
+                            self._take(queue.get_nowait())
                         except asyncio.QueueEmpty:
                             break
                     if len(self._buf) > 150:
@@ -133,6 +134,13 @@ class StoryNarrator:
                             self.entries.append(NarrationEntry(text=text))
                             if len(self.entries) > 50:
                                 self.entries = self.entries[-50:]
+                            # On the bus so the web UI shows it live and the
+                            # session log keeps it for replay.
+                            BUS.publish(
+                                Event(
+                                    "story", "narrator", "Narrator", data={"text": text}
+                                )
+                            )
                     except Exception:  # noqa: BLE001, S110 -- narration is cosmetic; skip this update
                         pass
                     last_narration = time.time()
@@ -140,6 +148,11 @@ class StoryNarrator:
             pass
         finally:
             BUS.unsubscribe(queue)
+
+    def _take(self, event: Event) -> None:
+        if event.kind == "story" or not belongs_to(event, self.session_id):
+            return  # our own output, or another session's events
+        self._buf.append(event)
 
     async def _generate(self, events: list[Event]) -> str:
         prev = ""
