@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import time
 import uuid
 from typing import Any, Literal
@@ -17,6 +16,7 @@ from taskgenie.config import CONFIG
 from taskgenie.context import count_tokens, dump_large_tool_result, should_compact
 from taskgenie.events import BUS, Event
 from taskgenie.llm import LLM
+from taskgenie.llm import is_context_length_error as _is_context_length_error
 from taskgenie.prompts import NO_TOOL_CALL_NUDGE, manager_prompt, worker_prompt
 from taskgenie.result import RunResult
 from taskgenie.tools import REGISTRY
@@ -45,49 +45,6 @@ def _interrupted_tool_note(tool_name: str) -> str:
             "live; check your subordinates and `assign` them again to continue."
         )
     return note + "]"
-
-
-# Match real provider error wordings tightly; substring matches on
-# "context length" or "context window" were too broad and fired on noise
-# strings like "context length cache hit 0%".
-_CTX_LIMIT_RE = re.compile(
-    r"(?:"
-    r"context[_ ]length[_ ]exceeded"
-    r"|maximum (?:context|input) (?:length|window)"
-    r"|context (?:window|length)[^.]{0,40}(?:exceed|too (?:long|large|many))"
-    r"|exceeds? (?:the )?(?:maximum |max )?(?:context|input)"
-    r"|too many (?:input |prompt )?tokens"
-    r"|(?:input|prompt) is too long"
-    r")",
-    re.IGNORECASE,
-)
-
-
-def _is_context_length_error(exc: Exception) -> bool:
-    """True if `exc` looks like a context-window-exceeded error from any
-    OpenAI-compatible or Anthropic provider. Errs on the side of saying
-    no -- a false negative just falls through to normal error reporting;
-    a false positive triggers an unnecessary compact+retry."""
-    code = getattr(exc, "code", "")
-    if isinstance(code, str) and code == "context_length_exceeded":
-        return True
-    body = getattr(exc, "body", None)
-    if isinstance(body, dict):
-        err = body.get("error", {})
-        if isinstance(err, dict):
-            # OpenAI shape: error.code == "context_length_exceeded".
-            if err.get("code") == "context_length_exceeded":
-                return True
-            # Anthropic shape: error.type == "invalid_request_error" with a
-            # message about prompt length. Pair the type-check with a
-            # regex match on the message so we don't false-positive on
-            # other invalid_request_error variants (bad model, malformed
-            # tool args, etc.).
-            if err.get("type") == "invalid_request_error":
-                msg = err.get("message", "")
-                if isinstance(msg, str) and _CTX_LIMIT_RE.search(msg):
-                    return True
-    return bool(_CTX_LIMIT_RE.search(str(exc)))
 
 
 class Agent:

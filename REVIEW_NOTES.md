@@ -86,6 +86,13 @@ to fail with its fix reverted).
   the agent's window. Since nothing caps the summary any more, a summary
   that doesn't reduce the token estimate is rejected as a no-op (history
   kept, counted as skipped).
+- **R102. The archivist only ever saw the first 2,000 chars of each
+  message**, so long child reports (often the most valuable content in a
+  manager's history) couldn't be preserved. Messages now go in full; the
+  per-message cut is a fallback used only when the full transcript
+  overflows the archivist's window. `is_context_length_error` moved to
+  `llm.py` so the archivist can detect that (still importable from
+  `agent` as `_is_context_length_error`).
 
 ---
 

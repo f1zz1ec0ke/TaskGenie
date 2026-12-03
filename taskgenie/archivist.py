@@ -35,8 +35,12 @@ from typing import Any
 
 from taskgenie.config import CONFIG
 from taskgenie.context import count_tokens
-from taskgenie.llm import LLM
+from taskgenie.llm import LLM, is_context_length_error
 from taskgenie.prompts import NO_TOOL_CALL_NUDGE
+
+# Per-message cap used ONLY when the full transcript overflows the
+# archivist's context window (see compact_messages).
+FALLBACK_EXCERPT_CHARS = 2000
 
 ARCHIVED_SUMMARY_PREFIX = "[archived summary"
 PINNED_INSTRUCTION_MARKER = (
@@ -158,8 +162,17 @@ def _latest_instruction(middle: list[dict[str, Any]]) -> str | None:
     return None
 
 
-def _format_messages_for_summary(messages: list[dict[str, Any]]) -> str:
-    """Render the middle band into a readable transcript for the Archivist."""
+def _format_messages_for_summary(
+    messages: list[dict[str, Any]], excerpt_chars: int | None = None
+) -> str:
+    """Render the middle band into a readable transcript for the Archivist.
+
+    Messages are included in full by default. `excerpt_chars` cuts each to
+    its first N characters; `compact_messages` uses that only as a fallback
+    when the full transcript overflows the archivist's context window.
+    (Tool outputs above `dump_tool_output_above_bytes` are already pointers
+    to scratch files by the time they reach here.)
+    """
     lines: list[str] = []
     for i, msg in enumerate(messages):
         role = msg.get("role", "?")
@@ -169,11 +182,9 @@ def _format_messages_for_summary(messages: list[dict[str, Any]]) -> str:
                 str(p.get("text", p)) if isinstance(p, dict) else str(p)
                 for p in content
             )
-        # Cap each individual message excerpt so an outsized tool result
-        # can't dominate the summary input. The original full text is
-        # already on disk via dump_large_tool_result by the time we get
-        # here, so this is a belt-and-braces shorter cap.
-        excerpt = str(content)[:2000]
+        excerpt = str(content)
+        if excerpt_chars is not None:
+            excerpt = excerpt[:excerpt_chars]
         tool_calls = msg.get("tool_calls", []) or []
         if tool_calls:
             names = ", ".join(
@@ -256,35 +267,57 @@ async def compact_messages(
         None if any(_is_instruction(m) for m in recent) else _latest_instruction(middle)
     )
 
-    try:
+    header = (
+        f"Summarize this stretch of history (messages "
+        f"{first_real_idx + 1}-{len(messages) - adjusted_keep - 1} "
+        f"of {len(messages)} for agent {target_name!r}). It is roughly "
+        f"{count_tokens(middle):,} tokens; the agent's whole context window "
+        f"is {CONFIG.ctx_window_tokens:,} tokens."
+    )
+
+    async def _summarize(transcript: str) -> dict[str, Any]:
         # bypass_semaphore routes this through LLM.chat's system lane
         # (capped by max_concurrent_system_llm), not the agent lane. The
         # caller does NOT hold the agent semaphore here: _maybe_compact
         # runs BEFORE the agent's own LLM.chat.
-        response = await LLM.chat(
+        return await LLM.chat(
             messages=[
                 {"role": "system", "content": ARCHIVIST_SYSTEM_PROMPT},
                 {
                     "role": "user",
-                    "content": (
-                        f"Summarize this stretch of history (messages "
-                        f"{first_real_idx + 1}-{len(messages) - adjusted_keep - 1} "
-                        f"of {len(messages)} for agent {target_name!r}). It is "
-                        f"roughly {count_tokens(middle):,} tokens; the agent's "
-                        f"whole context window is {CONFIG.ctx_window_tokens:,} "
-                        "tokens."
-                        f"\n\n--- TRANSCRIPT ---\n"
-                        + _format_messages_for_summary(middle)
-                    ),
+                    "content": f"{header}\n\n--- TRANSCRIPT ---\n{transcript}",
                 },
             ],
             tools=None,
             bypass_semaphore=True,
         )
+
+    # First attempt: every message in full, so the archivist can keep what
+    # matters from long messages (a child's report is often the most
+    # valuable thing in a manager's history). The band usually fits -- we
+    # compact at compact_at_pct of the window -- but it may not when the
+    # archivist's model has a smaller window, or on the forced compaction
+    # after a context-length error. Only then fall back to excerpts.
+    try:
+        response = await _summarize(_format_messages_for_summary(middle))
     except Exception as e:
-        raise CompactionTransientFailure(
-            f"archivist LLM call raised: {type(e).__name__}: {e}"
-        ) from e
+        if not is_context_length_error(e):
+            raise CompactionTransientFailure(
+                f"archivist LLM call raised: {type(e).__name__}: {e}"
+            ) from e
+        excerpted = (
+            f"[Note: the full transcript didn't fit your context window, so "
+            f"each message below is cut to its first {FALLBACK_EXCERPT_CHARS:,} "
+            "characters.]\n"
+            + _format_messages_for_summary(middle, excerpt_chars=FALLBACK_EXCERPT_CHARS)
+        )
+        try:
+            response = await _summarize(excerpted)
+        except Exception as e2:
+            raise CompactionTransientFailure(
+                "archivist LLM call raised even with per-message excerpts: "
+                f"{type(e2).__name__}: {e2}"
+            ) from e2
 
     summary = (response.get("content") or "").strip()
     if not summary:

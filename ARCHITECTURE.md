@@ -69,7 +69,7 @@ Two mechanisms keep agents from blowing the context window (`context.py` + `arch
 2. **Middle**: everything between head and recent (summarized)
 3. **Recent**: last `compact_keep_recent` messages (preserved verbatim, snapped forward to avoid orphaning tool_call_ids)
 
-The middle band is rendered into a transcript and sent to the LLM with `ARCHIVIST_SYSTEM_PROMPT`, which leaves the summary's length and format to the model (it is told the band's approximate token count and the agent's context window). The result is spliced back as a single `[archived summary]` user message. If the summary doesn't reduce the estimated token count, the agent keeps its original history and records a skipped compaction.
+The middle band is rendered into a transcript (every message in full; if that request overflows the archivist's context window, it is retried once with each message cut to its first 2,000 characters) and sent to the LLM with `ARCHIVIST_SYSTEM_PROMPT`, which leaves the summary's length and format to the model (it is told the band's approximate token count and the agent's context window). The result is spliced back as a single `[archived summary]` user message. If the summary doesn't reduce the estimated token count, the agent keeps its original history and records a skipped compaction.
 
 A repeat-compaction guard (`_compaction_floor`) prevents the agent from re-invoking the archivist every turn when one compaction didn't bring the history below threshold. Compaction stats (count, skipped, failed, tokens saved, duration) are tracked per-agent and surfaced to the parent in `RunResult`.
 

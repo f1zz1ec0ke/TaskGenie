@@ -439,6 +439,94 @@ async def test_summary_length_is_left_to_the_model() -> None:
     print("[summary_length_is_left_to_the_model] OK")
 
 
+class _CtxOverflow(Exception):
+    code = "context_length_exceeded"
+
+
+def _history_with_long_report() -> list[dict[str, Any]]:
+    msgs: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "TASK"},
+    ]
+    for i in range(3):
+        msgs += _ws_turn(i)
+    # A long child report, the kind of thing the old 2,000-char cap cut.
+    msgs[4] = {"role": "tool", "tool_call_id": "a1", "content": "R" * 6000 + "END"}
+    for i in range(3, 6):
+        msgs += _ws_turn(i)
+    return msgs
+
+
+async def _compact_with(chat: Callable[..., Any]) -> list[dict[str, Any]]:
+    original = archivist_module.LLM
+    archivist_module.LLM = SimpleNamespace(chat=chat)
+    try:
+        return await archivist_module.compact_messages(
+            "W", _history_with_long_report(), keep_recent=3
+        )
+    finally:
+        archivist_module.LLM = original
+
+
+async def test_archivist_sees_full_messages() -> None:
+    transcripts: list[str] = []
+
+    async def chat(messages, tools=None, **_kwargs):
+        transcripts.append(messages[1]["content"])
+        return {"content": "Summary.", "tool_calls": []}
+
+    await _compact_with(chat)
+    assert len(transcripts) == 1
+    assert "R" * 6000 + "END" in transcripts[0], "long message was truncated"
+    print("[archivist_sees_full_messages] OK")
+
+
+async def test_archivist_falls_back_to_excerpts_on_overflow() -> None:
+    transcripts: list[str] = []
+
+    async def chat(messages, tools=None, **_kwargs):
+        transcripts.append(messages[1]["content"])
+        if len(transcripts) == 1:
+            raise _CtxOverflow("prompt too long")
+        return {"content": "Summary from excerpts.", "tool_calls": []}
+
+    out = await _compact_with(chat)
+    assert len(transcripts) == 2, transcripts
+    assert "END" not in transcripts[1], "fallback didn't excerpt"
+    assert "R" * archivist_module.FALLBACK_EXCERPT_CHARS in transcripts[1]
+    assert "didn't fit your context window" in transcripts[1]
+    assert "Summary from excerpts." in out[2]["content"]
+    print("[archivist_falls_back_to_excerpts_on_overflow] OK")
+
+
+async def test_archivist_other_errors_do_not_retry() -> None:
+    calls: list[int] = []
+
+    async def chat(messages, tools=None, **_kwargs):
+        calls.append(1)
+        raise RuntimeError("connection refused")
+
+    try:
+        await _compact_with(chat)
+        raise AssertionError("expected CompactionTransientFailure")
+    except archivist_module.CompactionTransientFailure:
+        pass
+    assert len(calls) == 1, "non-overflow error triggered the excerpt retry"
+    print("[archivist_other_errors_do_not_retry] OK")
+
+
+async def test_archivist_overflow_even_with_excerpts_is_transient() -> None:
+    async def chat(messages, tools=None, **_kwargs):
+        raise _CtxOverflow("still too long")
+
+    try:
+        await _compact_with(chat)
+        raise AssertionError("expected CompactionTransientFailure")
+    except archivist_module.CompactionTransientFailure as e:
+        assert "excerpts" in e.reason, e.reason
+    print("[archivist_overflow_even_with_excerpts_is_transient] OK")
+
+
 async def test_summary_that_does_not_shrink_tokens_is_rejected() -> None:
     restore = _install(ScriptLLM({}))
     original = agent_module.compact_messages
@@ -774,6 +862,10 @@ async def _async_tests() -> None:
     await test_pinned_instruction_survives_repeated_compaction()
     await test_summary_length_is_left_to_the_model()
     await test_summary_that_does_not_shrink_tokens_is_rejected()
+    await test_archivist_sees_full_messages()
+    await test_archivist_falls_back_to_excerpts_on_overflow()
+    await test_archivist_other_errors_do_not_retry()
+    await test_archivist_overflow_even_with_excerpts_is_transient()
     await test_compaction_skips_pin_when_instruction_is_recent()
     await test_system_lane_is_capped_and_separate()
     await test_unread_results_survive_snapshot_and_stale_handles_explain()
