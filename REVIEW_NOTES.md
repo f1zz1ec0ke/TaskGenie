@@ -80,6 +80,12 @@ to fail with its fix reverted).
 - **R100. Follow-ups were re-delivered** on every later result from the
   same agent (and dropped on the empty-turn auto-complete). Each result
   now carries only new follow-ups.
+- **R101. Archivist summary length was fixed at "200 words MAX"**
+  (prompt-only) regardless of how much history was compacted. Length and
+  format are now the model's call; it's told the band's token count and
+  the agent's window. Since nothing caps the summary any more, a summary
+  that doesn't reduce the token estimate is rejected as a no-op (history
+  kept, counted as skipped).
 
 ---
 

@@ -487,13 +487,20 @@ class Agent:
                 )
                 outcome = "failed"
                 return False
-            # Defensive: archivist should always shrink on success path,
-            # but a misbehaving stub might not. Treat as skipped.
-            if len(new_messages) >= before:
+            # The archivist picks its own summary length, so nothing
+            # guarantees the result is smaller. Fewer messages isn't
+            # enough: a summary as long as what it replaced would burn an
+            # LLM call and lose the verbatim originals for no context
+            # gained. Keep the original history and treat it as skipped.
+            new_tokens = count_tokens(new_messages)
+            if len(new_messages) >= before or new_tokens >= before_tokens:
                 self._compaction_floor = len(self.messages)
                 end_payload.update(
                     success=False,
-                    reason="archivist returned no shrink",
+                    reason=(
+                        "archivist returned no shrink "
+                        f"({before_tokens} -> {new_tokens} est. tokens)"
+                    ),
                     after_messages=len(new_messages),
                 )
                 outcome = "skipped"

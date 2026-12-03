@@ -411,6 +411,62 @@ async def test_pinned_instruction_survives_repeated_compaction() -> None:
     print("[pinned_instruction_survives_repeated_compaction] OK")
 
 
+async def test_summary_length_is_left_to_the_model() -> None:
+    """No fixed word budget in the archivist's instructions; it's told the
+    band size and window instead."""
+    seen: dict[str, Any] = {}
+
+    async def spy_chat(messages, tools=None, **_kwargs):
+        seen["messages"] = messages
+        return {"content": "Summary.", "tool_calls": []}
+
+    msgs: list[dict[str, Any]] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "TASK"},
+    ]
+    for i in range(6):
+        msgs += _ws_turn(i)
+    original = archivist_module.LLM
+    archivist_module.LLM = SimpleNamespace(chat=spy_chat)
+    try:
+        await archivist_module.compact_messages("W", msgs, keep_recent=3)
+    finally:
+        archivist_module.LLM = original
+    system, user = seen["messages"][0]["content"], seen["messages"][1]["content"]
+    assert not re.search(r"\b\d+\s*words\b", system + user), "fixed word budget is back"
+    assert "paragraph" not in (system + user).lower()
+    assert f"{CONFIG.ctx_window_tokens:,}" in user
+    print("[summary_length_is_left_to_the_model] OK")
+
+
+async def test_summary_that_does_not_shrink_tokens_is_rejected() -> None:
+    restore = _install(ScriptLLM({}))
+    original = agent_module.compact_messages
+
+    async def bloated(name, messages, keep_recent=None):
+        # Fewer messages, but MORE text than the history it replaces.
+        return [
+            messages[0],
+            messages[1],
+            {"role": "user", "content": "[archived summary]: " + "x" * 50_000},
+        ]
+
+    try:
+        a = Agent(name="W", role_type="worker", system_prompt="wkr")
+        a.messages += [{"role": "user", "content": "task"}] + [
+            {"role": "assistant", "content": "short"} for _ in range(6)
+        ]
+        kept = list(a.messages)
+        agent_module.compact_messages = bloated
+        assert await a._maybe_compact(force=True) is False
+        assert a.messages == kept, "bloated summary replaced the history"
+        assert a.compaction_stats["skipped"] == 1
+    finally:
+        agent_module.compact_messages = original
+        restore()
+    print("[summary_that_does_not_shrink_tokens_is_rejected] OK")
+
+
 async def test_compaction_skips_pin_when_instruction_is_recent() -> None:
     msgs: list[dict[str, Any]] = [
         {"role": "system", "content": "sys"},
@@ -716,6 +772,8 @@ async def _async_tests() -> None:
     await test_reset_team_cancels_grandchild_tasks()
     await test_compaction_pins_latest_instruction()
     await test_pinned_instruction_survives_repeated_compaction()
+    await test_summary_length_is_left_to_the_model()
+    await test_summary_that_does_not_shrink_tokens_is_rejected()
     await test_compaction_skips_pin_when_instruction_is_recent()
     await test_system_lane_is_capped_and_separate()
     await test_unread_results_survive_snapshot_and_stale_handles_explain()

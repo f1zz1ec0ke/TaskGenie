@@ -16,8 +16,10 @@ Lifecycle:
      would land in the about-to-be-summarised middle), and the most
      recent instruction (a later task assignment, user follow-up,
      answer, or unblock) if it would otherwise fall in the middle.
-  2. Hand the middle band to the LLM and ask for a dense paragraph
-     summary.
+  2. Hand the middle band to the LLM and ask for a summary. Length and
+     format are the model's call (it's told the band's size and the
+     agent's window); the harness only rejects a summary that doesn't
+     actually shrink the history (see `Agent._maybe_compact`).
   3. Splice the summary (plus the pinned instruction, if any) in
      between the original task and the recent band as a single
      `[archived summary]` user message.
@@ -32,6 +34,7 @@ from __future__ import annotations
 from typing import Any
 
 from taskgenie.config import CONFIG
+from taskgenie.context import count_tokens
 from taskgenie.llm import LLM
 from taskgenie.prompts import NO_TOOL_CALL_NUDGE
 
@@ -41,9 +44,16 @@ PINNED_INSTRUCTION_MARKER = (
 )
 
 ARCHIVIST_SYSTEM_PROMPT = (
-    "You are an Archivist. Your job: take an agent's message history and "
-    "compress it into a single dense paragraph (200 words MAX) that "
-    "preserves what matters and drops what doesn't.\n\n"
+    "You are an Archivist. An agent's context window is filling up, so you "
+    "are replacing an older stretch of its message history with a summary. "
+    "The agent continues from your summary plus its most recent messages; "
+    "it will never see the originals again.\n\n"
+    "LENGTH AND FORMAT ARE YOUR CALL. There is no fixed limit. Write as much "
+    "as the agent genuinely needs to carry on without redoing work or "
+    "dropping commitments, and no more: a short exploratory stretch may need "
+    "a few sentences, a long stretch full of decisions, findings and file "
+    "changes may need several structured sections. Every line should earn "
+    "its place -- the point is to free context.\n\n"
     "PRESERVE:\n"
     "  - The task being worked on and current progress.\n"
     "  - Every instruction the agent received from the user or its parent "
@@ -61,7 +71,7 @@ ARCHIVIST_SYSTEM_PROMPT = (
     "  - Tool-call argument JSON.\n"
     "  - Long file contents (just note the path was read).\n"
     "  - Redundant exploration.\n\n"
-    "Reply with ONLY the summary paragraph. No preamble. No JSON. No quotes."
+    "Reply with ONLY the summary. No preamble."
 )
 
 
@@ -257,10 +267,12 @@ async def compact_messages(
                 {
                     "role": "user",
                     "content": (
-                        f"Compress this conversation history (messages "
+                        f"Summarize this stretch of history (messages "
                         f"{first_real_idx + 1}-{len(messages) - adjusted_keep - 1} "
-                        f"of {len(messages)} for agent {target_name!r}). "
-                        f"Reply with one dense paragraph."
+                        f"of {len(messages)} for agent {target_name!r}). It is "
+                        f"roughly {count_tokens(middle):,} tokens; the agent's "
+                        f"whole context window is {CONFIG.ctx_window_tokens:,} "
+                        "tokens."
                         f"\n\n--- TRANSCRIPT ---\n"
                         + _format_messages_for_summary(middle)
                     ),
