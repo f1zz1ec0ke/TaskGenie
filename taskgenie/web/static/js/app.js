@@ -758,6 +758,13 @@ function PromptCard() {
     setText("");
     setMin(false);
   }, [p?.id]);
+  // A card floating over the org chart changes the room the chart has:
+  // re-fit when it appears, is minimized or goes away.
+  useEffect(() => {
+    const refit = () => requestAnimationFrame(() => window.__tgGraph?.autoFit && window.__tgGraph.fit(false));
+    refit();
+    return refit;
+  }, [p?.id, min]);
   if (!p) return null;
   const send = async (value, kind = "reply") => {
     if (busy) return;

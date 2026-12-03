@@ -256,7 +256,15 @@ export class OrgGraph {
     const top = tools
       ? Math.max(0, tools.getBoundingClientRect().bottom - this.container.getBoundingClientRect().top)
       : 0;
-    const w = cy.width();
+    // ...and of a prompt card floating over its right side (short, wide
+    // windows).
+    let right = 0;
+    const card = this.container.closest(".main")?.querySelector(":scope > .prompt");
+    if (card && getComputedStyle(card).position === "absolute") {
+      const box = this.container.getBoundingClientRect();
+      right = Math.max(0, box.right - card.getBoundingClientRect().left + 8);
+    }
+    const w = Math.max(cy.width() - right, 1);
     const h = Math.max(cy.height() - top, 1);
     // A fixed margin would swallow a short canvas (e.g. above a docked prompt).
     const pad = Math.min(48, Math.max(10, Math.min(w, h) * 0.08));

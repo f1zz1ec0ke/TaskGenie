@@ -343,6 +343,11 @@ input:focus, textarea:focus, button:focus-visible, a:focus-visible { outline: 2p
     max-height: calc(100% - 20px);
   }
   .main > .prompt .prompt-body textarea { min-height: 96px; }
+  /* Over the org chart the card floats in the corner instead of taking a
+     column: the chart keeps the whole canvas (its fit leaves the card's
+     corner clear) and can be panned underneath. */
+  .main:has(> .org) { flex-direction: column; }
+  .main:has(> .org) > .prompt { position: absolute; top: 10px; right: 10px; margin: 0; }
 }
 .prompt-question { border-top-color: var(--st-asking); }
 .prompt-blocker { border-top-color: var(--st-blocked); }
