@@ -21,15 +21,17 @@ import re
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from rich.console import Console
 
 from taskgenie import agent as agent_module
+from taskgenie import archivist as archivist_module
 from taskgenie.__main__ import (
     _interrupted_resume_note,
     _reset_team,
@@ -37,7 +39,6 @@ from taskgenie.__main__ import (
 )
 from taskgenie.agent import Agent
 from taskgenie.archivist import CompactionSkipped
-from taskgenie import archivist as archivist_module
 from taskgenie.config import CONFIG
 from taskgenie.context import count_tool_tokens, should_compact
 from taskgenie.events import BUS
