@@ -370,9 +370,7 @@ class WebHub:
                 conn.needs_resync = False
                 if conn.session_id not in snapshots:
                     snapshots[conn.session_id] = self.snapshot_message(conn.session_id)
-                conn.send(
-                    {**snapshots[conn.session_id], "pinned": not conn.follow_latest}
-                )
+                conn.send(self._snapshot_for(conn, snapshots[conn.session_id]))
                 conn.live = []
                 if conn.watching:
                     self._send_watch_state(conn)
@@ -430,6 +428,15 @@ class WebHub:
             "max_sessions": self.manager.max_sessions,
         }
 
+    @staticmethod
+    def _snapshot_for(conn: Connection, snapshot: dict[str, Any]) -> dict[str, Any]:
+        """A session's snapshot plus what this connection is: pinned to
+        the session (or following the newest), and the agent it streams.
+        The browser re-asks for its inspected agent when they differ (the
+        server stops streaming one when the session is switched or
+        resumed)."""
+        return {**snapshot, "pinned": not conn.follow_latest, "watching": conn.watching}
+
     def snapshot_message(self, session_id: str | None) -> dict[str, Any]:
         vm = self.view(session_id)
         active = self.manager.get(session_id)
@@ -457,16 +464,24 @@ class WebHub:
 
     # -- connections -------------------------------------------------------------
 
-    async def serve(self, ws: web.WebSocketResponse) -> None:
+    async def serve(
+        self, ws: web.WebSocketResponse, session_id: str | None = None
+    ) -> None:
+        """One browser connection. `session_id`: the session the tab was
+        pinned to before reconnecting -- its first snapshot is that one,
+        not the newest (which would reset the tab and replay its alerts)."""
         # Hand everyone already connected what's pending first: the snapshot
         # below includes it, and if it stayed queued the next patch would
         # repeat it (duplicated log lines) to the new browser.
         self.flush()
         conn = Connection(ws)
         conn.session_id = self.latest_session_id
+        if session_id is not None and session_id in self.views:
+            conn.session_id = session_id
+            conn.follow_latest = False
         self.conns.add(conn)
         conn.writer = asyncio.create_task(conn.write_loop(), name="web-writer")
-        conn.send(self.snapshot_message(conn.session_id))
+        conn.send(self._snapshot_for(conn, self.snapshot_message(conn.session_id)))
         try:
             async for raw in ws:
                 if raw.type != web.WSMsgType.TEXT:
@@ -539,6 +554,7 @@ class WebHub:
                 raise CommandError("That prompt is no longer open.")
             return None
         if kind == "command":
+            self._check_shown_session(conn, msg)
             name = str(msg.get("name") or "")
             command = f"/{name}"
             if command not in FOLLOWUP_COMMANDS:
@@ -581,11 +597,23 @@ class WebHub:
             return None
         raise CommandError(f"Unknown request {kind!r}.")
 
+    @staticmethod
+    def _check_shown_session(conn: Connection, msg: dict[str, Any]) -> None:
+        """Refuse a message the user typed into another session than this
+        connection is on now: a tab following the newest session switches
+        when one starts, and the text must not reach the new one's CEO."""
+        if "session_id" in msg and msg.get("session_id") != conn.session_id:
+            raise CommandError(
+                "This tab has just switched to another session, so that wasn't "
+                "sent. Check which conversation you're in and send it again."
+            )
+
     def _chat_send(self, conn: Connection, msg: dict[str, Any]) -> dict[str, Any]:
         """What the user typed in the conversation, routed by the session's
         state: it answers the CEO's open question / blocker, or is the next
         follow-up between turns; mid-run it's a message to the CEO (which
         wakes it); with no session yet it starts one (serve mode)."""
+        self._check_shown_session(conn, msg)
         text = _text(msg.get("text"), "Say something first.")
         if len(text) > MAX_MESSAGE_CHARS:
             raise CommandError(

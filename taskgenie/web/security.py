@@ -141,6 +141,14 @@ CSP = (
     "form-action 'self'"
 )
 
+
+def csp_connect_src(host: str) -> str:
+    """connect-src for a page served as `host`: its own origin and its own
+    WebSocket (CSP's 'self' doesn't cover ws:/wss: in every browser)."""
+    safe = "".join(c for c in host if c.isalnum() or c in ".:-[]")
+    return f"connect-src 'self' ws://{safe} wss://{safe}"
+
+
 SECURITY_HEADERS = {
     "Content-Security-Policy": CSP,
     "X-Content-Type-Options": "nosniff",

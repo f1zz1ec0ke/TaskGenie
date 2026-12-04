@@ -595,7 +595,7 @@ function Composer({ agent }) {
   return html`<div class="composer">
     <textarea id="composer" rows="2" placeholder=${`Message ${agent.name}… (delivered at its next turn)`} value=${text}
       onInput=${(e) => setText(e.target.value)}
-      onKeyDown=${(e) => e.key === "Enter" && !e.shiftKey && (e.preventDefault(), send())}></textarea>
+      onKeyDown=${(e) => e.key === "Enter" && !e.shiftKey && !e.isComposing && (e.preventDefault(), send())}></textarea>
     <button class="btn primary" disabled=${busy || !text.trim()} onClick=${send} aria-label="Send"><${Icon} name="send" /></button>
   </div>`;
 }
@@ -681,7 +681,9 @@ function useAgentFull(agent, dep) {
   const load = useCallback(() => {
     const sq = sessionQuery();
     api(`/api/agents/${encodeURIComponent(agent.id)}${sq ? `?${sq}` : ""}`).then((d) => { setData(d); setErr(null); }, (e) => setErr(e.message));
-  }, [agent.id, s.replay?.sid, s.replay?.until, s.session?.session_id]);
+    // Not keyed on the replay position: history and charter are the saved
+    // ones, the same at every step (re-downloading them per step was waste).
+  }, [agent.id, s.replay?.sid, s.session?.session_id]);
   useEffect(() => {
     setData(null);
     load();
@@ -760,7 +762,7 @@ function DetailsPane({ agent }) {
 async function runCommand(name, confirm) {
   if (confirm && !(await confirmDialog(confirm))) return false;
   try {
-    await socket.request({ t: "command", name });
+    await socket.request({ t: "command", name, session_id: store.session?.session_id || null });
     return true;
   } catch (e) {
     toast(e.message, "error");
@@ -863,7 +865,9 @@ function ChatView() {
     if (!t || busy) return;
     setBusy(true);
     try {
-      await socket.request({ t: "chat_send", text: t });
+      // With the session this tab shows: if it has just switched to
+      // another one, the server refuses rather than send it there.
+      await socket.request({ t: "chat_send", text: t, session_id: store.session?.session_id || null });
       if (value === undefined) setText("");
       setStick(true);
     } catch (e) {
@@ -1135,7 +1139,10 @@ function StatsView() {
   useEffect(() => {
     if (!sid) return;
     let stop = false;
-    const load = () => api(`/api/stats?session=${encodeURIComponent(sid)}`).then((d) => !stop && setStats(d), (e) => !stop && setErr(e.message));
+    const load = () => api(`/api/stats?session=${encodeURIComponent(sid)}`).then(
+      (d) => { if (!stop) { setStats(d); setErr(null); } },
+      (e) => !stop && setErr(e.message),
+    );
     load();
     const t = sessionRunning() ? setInterval(load, 5000) : null;
     return () => { stop = true; clearInterval(t); };

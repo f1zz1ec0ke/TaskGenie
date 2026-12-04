@@ -40,7 +40,7 @@ from taskgenie.config import CONFIG
 from taskgenie.replay import build_view, index_for
 from taskgenie.runner import ActiveSession
 from taskgenie.session import Session
-from taskgenie.tools.work import _safe_open, _safe_path
+from taskgenie.tools.work import _safe_open, _safe_path, is_link, walk_files
 from taskgenie.viewmodel import ViewModel
 from taskgenie.web.hub import WebHub
 from taskgenie.web.security import (
@@ -50,6 +50,7 @@ from taskgenie.web.security import (
     Network,
     address_allowed,
     cookie_name,
+    csp_connect_src,
     origin_matches,
     token_matches,
     valid_session_id,
@@ -153,16 +154,16 @@ class WebApp:
                 secure=self.tls,
                 path="/",
             )
-            _harden(response)
+            _harden(response, request)
             return response
         if not token_matches(request.cookies.get(self.cookie_name), self.token):
             return self._locked(request)
         try:
             response = await handler(request)
         except web.HTTPException as exc:
-            _harden(exc)
+            _harden(exc, request)
             raise
-        _harden(response)
+        _harden(response, request)
         if request.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
         elif request.path.startswith("/static/"):
@@ -176,7 +177,7 @@ class WebApp:
             response = web.Response(
                 status=401, text=_LOCKED_PAGE, content_type="text/html"
             )
-        _harden(response)
+        _harden(response, request)
         return response
 
     # -- pages ------------------------------------------------------------------
@@ -192,7 +193,10 @@ class WebApp:
             return web.Response(status=403, text="Forbidden: cross-origin WebSocket\n")
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1024**2)
         await ws.prepare(request)
-        await self.hub.serve(ws)
+        pinned = request.query.get("session")
+        await self.hub.serve(
+            ws, pinned if pinned and valid_session_id(pinned) else None
+        )
         return ws
 
     # -- REST -------------------------------------------------------------------
@@ -407,7 +411,9 @@ class WebApp:
             }
         )
 
-    async def _workspace_download(self, request: web.Request) -> web.Response:
+    async def _workspace_download(self, request: web.Request) -> web.StreamResponse:
+        """Streamed in 1 MB pieces, each read in a thread: a big file read
+        (or buffered whole) on the event loop would stall every session."""
         target, fd = self._open_workspace_file(request)
         try:
             size = os.fstat(fd).st_size
@@ -415,19 +421,27 @@ class WebApp:
                 raise web.HTTPRequestEntityTooLarge(
                     max_size=DOWNLOAD_LIMIT, actual_size=size
                 )
-            chunks = []
-            while chunk := os.read(fd, 1 << 20):
-                chunks.append(chunk)
+            response = web.StreamResponse(
+                headers={
+                    "Content-Disposition": _attachment(target.name),
+                    **DOWNLOAD_HEADERS,
+                }
+            )
+            response.content_type = "application/octet-stream"
+            response.content_length = size
+            _harden(response, request)  # sent with prepare(), before the middleware
+            await response.prepare(request)
+            remaining = size
+            while remaining > 0:
+                chunk = await asyncio.to_thread(os.read, fd, min(remaining, 1 << 20))
+                if not chunk:
+                    break  # the file shrank meanwhile: the client sees it short
+                remaining -= len(chunk)
+                await response.write(chunk)
+            await response.write_eof()
+            return response
         finally:
             os.close(fd)
-        return web.Response(
-            body=b"".join(chunks),
-            content_type="application/octet-stream",
-            headers={
-                "Content-Disposition": _attachment(target.name),
-                **DOWNLOAD_HEADERS,
-            },
-        )
 
     async def _export(self, request: web.Request) -> web.Response:
         base = self._project_dir(request)
@@ -470,9 +484,14 @@ def _dumps(obj: Any) -> str:
     return json.dumps(obj, default=str)
 
 
-def _harden(response: web.StreamResponse) -> None:
+def _harden(response: web.StreamResponse, request: web.Request) -> None:
     for key, value in SECURITY_HEADERS.items():
         response.headers.setdefault(key, value)
+    # The page's WebSocket may only go back to this server, not to any host.
+    if "Content-Security-Policy" in response.headers and request.host:
+        response.headers["Content-Security-Policy"] = response.headers[
+            "Content-Security-Policy"
+        ].replace("connect-src 'self' ws: wss:", csp_connect_src(request.host))
 
 
 def _attachment(name: str) -> str:
@@ -485,7 +504,8 @@ def _list_files(base: Path) -> tuple[list[dict[str, Any]], bool]:
     if not base.exists():
         return out, False
     for root, dirs, files in os.walk(base, followlinks=False):
-        dirs.sort()
+        # Never into a linked directory (a junction isn't a symlink to os.walk).
+        dirs[:] = sorted(d for d in dirs if not is_link(Path(root) / d))
         for name in sorted(files):
             if name.endswith(".tg-edit-tmp"):
                 continue
@@ -500,7 +520,7 @@ def _list_files(base: Path) -> tuple[list[dict[str, Any]], bool]:
                     "path": rel,
                     "size": st.st_size,
                     "mtime": st.st_mtime,
-                    "symlink": full.is_symlink(),
+                    "symlink": is_link(full),
                 }
             )
             if len(out) >= WORKSPACE_LIST_LIMIT:
@@ -514,18 +534,16 @@ def _zip_dir(base: Path) -> bytes:
     buf = io.BytesIO()
     total = 0
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for root, dirs, files in os.walk(base, followlinks=False):
-            dirs.sort()
-            for name in sorted(files):
-                full = Path(root) / name
-                if full.is_symlink() or name.endswith(".tg-edit-tmp"):
-                    continue
-                total += full.stat().st_size
-                if total > EXPORT_LIMIT:
-                    raise web.HTTPRequestEntityTooLarge(
-                        max_size=EXPORT_LIMIT, actual_size=total
-                    )
-                zf.write(full, (Path(base.name) / full.relative_to(base)).as_posix())
+        for full in walk_files(base):
+            # Links (symlinks, junctions) aren't followed out of the workspace.
+            if is_link(full) or full.name.endswith(".tg-edit-tmp"):
+                continue
+            total += full.stat().st_size
+            if total > EXPORT_LIMIT:
+                raise web.HTTPRequestEntityTooLarge(
+                    max_size=EXPORT_LIMIT, actual_size=total
+                )
+            zf.write(full, (Path(base.name) / full.relative_to(base)).as_posix())
     return buf.getvalue()
 
 

@@ -41,6 +41,18 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: pytest tests/ -v --timeout=60
 
+  # The owner develops on Windows: exec (job objects, Git Bash, the
+  # environment it needs), file locking on saves and path handling differ.
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: pytest tests/ -v --timeout=120
+
   # The web UI in a real browser: a whole session against the scripted model
   # (scripts/demo_llm.py), desktop and phone layouts, no console errors.
   web-smoke:

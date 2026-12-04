@@ -15,7 +15,12 @@ from taskgenie.archivist import (
     compact_messages,
 )
 from taskgenie.config import CONFIG
-from taskgenie.context import count_tokens, dump_large_tool_result, should_compact
+from taskgenie.context import (
+    count_tokens,
+    dump_large_tool_result,
+    should_compact,
+    tool_output_limit_bytes,
+)
 from taskgenie.events import BUS, Event
 from taskgenie.live import LIVE
 from taskgenie.llm import LLM
@@ -109,6 +114,37 @@ def _slug(name: str) -> str:
 
 def _norm_rel(path: str) -> str:
     return posixpath.normpath(path.replace("\\", "/")).lstrip("/")
+
+
+def _object_arguments(raw: Any) -> str:
+    """A tool call's arguments as stored: the model's own string when it's
+    a JSON object (so the request matches what the server generated), else
+    "{}"."""
+    if isinstance(raw, str) and raw.strip():
+        try:
+            if isinstance(json.loads(raw), dict):
+                return raw
+        except ValueError:
+            pass
+    return "{}"
+
+
+def _as_text(value: Any) -> str:
+    """A tool argument the model should have sent as a string. Models
+    sometimes send an object or a list (a report as JSON); keep it, as text,
+    rather than crash on it later (rendering, artifacts, the terminal)."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, indent=2, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+# check_status replies past this many characters show fewer levels.
+_STATUS_MAX_CHARS = 24_000
 
 
 def _short_args(args: dict[str, Any]) -> str:
@@ -704,6 +740,16 @@ class Agent:
         except this task's OWN cancellation, which is re-raised.
         """
         pending = [t for t in self.task_assignments.values() if not t.done()]
+        if self.parent is None:
+            # The top of the tree finishing ends its team's work too: tasks
+            # left running under a manager that paused (a blocked manager's
+            # workers -- pauses don't drain) and answers in progress.
+            pending += [
+                t
+                for member in _subtree(self)[1:]
+                for t in [*member.task_assignments.values(), *member.side_tasks]
+                if not t.done()
+            ]
         if not pending:
             return
         for t in pending:
@@ -890,10 +936,16 @@ class Agent:
     # agent is woken just to answer it: a short run whose `complete` report
     # goes back to the sender as a reply.
 
-    def post_user_message(self, text: str) -> str:
-        """Queue a message from the user. Returns when it'll be read."""
-        self._emit("user_message", text=text, delivered=False)
-        self.inbox.append({"text": text, "ts": time.time()})
+    def post_user_message(self, text: str, *, notice: bool = False) -> str:
+        """Queue a message from the user. Returns when it'll be read.
+        `notice`: written by the harness on the user's behalf (a fire's
+        explanation) -- never taken for something the user typed, such as
+        their next follow-up (SessionRunner._take_parked_messages)."""
+        self._emit("user_message", text=text, delivered=False, notice=notice)
+        entry: dict[str, Any] = {"text": text, "ts": time.time()}
+        if notice:
+            entry["notice"] = True
+        self.inbox.append(entry)
         self._wake()
         return "next turn" if self._busy() else "when it next runs"
 
@@ -1080,10 +1132,10 @@ class Agent:
         return target
 
     async def _tool_message(self, to: str, text: str) -> str:
-        target = self._resolve_recipient(to)
+        target = self._resolve_recipient(_as_text(to))
         if isinstance(target, str):
             return f"[error] {target}"
-        text = (text or "").strip()
+        text = _as_text(text).strip()
         if not text:
             return "[error] the message is empty"
         self._emit("mail", to_id=target.id, to_name=target.name, text=text)
@@ -1112,7 +1164,7 @@ class Agent:
             return (
                 "[error] only the CEO talks to the user: `message` your manager instead"
             )
-        text = (text or "").strip()
+        text = _as_text(text).strip()
         if not text:
             return "[error] the reply is empty"
         self._emit("chat", role="ceo", text=text)
@@ -1143,11 +1195,10 @@ class Agent:
         queue_len = len(waiting_list)
         generating = set(LIVE.active())
         now = time.time()
-        everyone: list[Agent] = []
         lines: list[str] = []
+        shown_depth = depth
 
         def describe(agent: Agent, level: int) -> None:
-            everyone.append(agent)
             pad = "  " * (level - 1)
             bits = [
                 f"{pad}- {agent.name} ({agent.role_type}, id {agent.id}): {agent.status}"
@@ -1179,7 +1230,7 @@ class Agent:
                 bits.append(f"blocked: {_clip(agent.blocker_reason, 120)}")
             if agent.inbox:
                 bits.append(f"{len(agent.inbox)} unread message(s)")
-            if agent.children and level >= depth:
+            if agent.children and level >= shown_depth:
                 counts: dict[str, int] = {}
                 for member in _subtree(agent)[1:]:
                     counts[member.status] = counts.get(member.status, 0) + 1
@@ -1188,12 +1239,38 @@ class Agent:
                     + ", ".join(f"{n} {st}" for st, n in sorted(counts.items()))
                 )
             lines.append("; ".join(bits))
-            if level < depth:
+            if level < shown_depth:
                 for child in agent.children:
                     describe(child, level + 1)
 
-        for root in roots:
-            describe(root, 1)
+        # A big org at full depth is a report nobody can fit in context:
+        # show fewer levels (each collapsed team as counts) until it fits.
+        while True:
+            lines.clear()
+            for root in roots:
+                describe(root, 1)
+            if shown_depth == 1 or sum(len(x) + 1 for x in lines) <= _STATUS_MAX_CHARS:
+                break
+            shown_depth -= 1
+        note = ""
+        if shown_depth < depth:
+            note = (
+                f"(Showing {shown_depth} level(s) instead of {depth} to keep this "
+                "short; pass `agent_ids` to look inside a team.)\n"
+            )
+        if sum(len(x) + 1 for x in lines) > _STATUS_MAX_CHARS:
+            kept: list[str] = []
+            size = 0
+            for line in lines:
+                size += len(line) + 1
+                if size > _STATUS_MAX_CHARS:
+                    break
+                kept.append(line)
+            note += (
+                f"(Showing {len(kept)} of {len(lines)} members; pass `agent_ids` "
+                "to see the rest.)\n"
+            )
+            lines[:] = kept
         totals: dict[str, int] = {}
         for root in roots:
             for member in _subtree(root):
@@ -1201,7 +1278,7 @@ class Agent:
         summary = ", ".join(f"{n} {st}" for st, n in sorted(totals.items()))
         return (
             f"Status at {time.strftime('%H:%M:%S')} -- {sum(totals.values())} in "
-            f"scope: {summary}.\n" + "\n".join(lines)
+            f"scope: {summary}.\n" + note + "\n".join(lines)
         )
 
     def pause(self) -> None:
@@ -1245,7 +1322,8 @@ class Agent:
         parent.post_user_message(
             f"I fired your subordinate {self.name} (id {self.id}). Reason: {why}. "
             "Any task handle you hold for them now reports status 'cancelled'; "
-            "hire a replacement if their work is still needed."
+            "hire a replacement if their work is still needed.",
+            notice=True,
         )
         return result
 
@@ -1397,11 +1475,7 @@ class Agent:
                             f"arguments must be a JSON object, not {type(args).__name__}"
                         )
                 except (ValueError, TypeError) as e:  # JSONDecodeError is a ValueError
-                    # Keep valid JSON in the stored call: servers parse each
-                    # call's arguments into a dict for the chat template on
-                    # every later request, so a broken string left in the
-                    # history would fail all of them.
-                    self._replace_call_arguments(tc["id"], "{}")
+                    # (The stored call already holds {}: _build_assistant_message.)
                     err = (
                         f"[tool_args_error] Invalid arguments for {name}: {e}. You "
                         f"sent: {_clip(str(tc['arguments']), 300)} -- call it again "
@@ -1441,7 +1515,7 @@ class Agent:
                     )
 
                 if name == "complete":
-                    report = args.get("report", content or "")
+                    report = _as_text(args.get("report", content or ""))
                     self._set_status("done", report=report)
                     self._emit("complete", report=report)
                     self._seal_tool_batch(tool_calls, i, "Completed.")
@@ -1450,9 +1524,9 @@ class Agent:
                     )
 
                 if name == "report_blocker":
-                    reason = args.get("reason", "")
-                    needs = args.get("needs", "")
-                    partial = args.get("partial_progress", "")
+                    reason = _as_text(args.get("reason", ""))
+                    needs = _as_text(args.get("needs", ""))
+                    partial = _as_text(args.get("partial_progress", ""))
                     self.blocker_reason = reason
                     self.blocker_needs = needs
                     self._set_status("blocked", reason=reason, needs=needs)
@@ -1472,9 +1546,12 @@ class Agent:
                     )
 
                 if name == "ask_user" and self.role_type == "ceo":
-                    question = args.get("question", "")
-                    options = args.get("options", []) or []
-                    qctx = args.get("context", "")
+                    question = _as_text(args.get("question", ""))
+                    raw_options = args.get("options", []) or []
+                    if not isinstance(raw_options, list):
+                        raw_options = [raw_options]
+                    options = [_as_text(o) for o in raw_options]
+                    qctx = _as_text(args.get("context", ""))
                     self._set_status("blocked", question=question)
                     self._emit(
                         "question",
@@ -1493,9 +1570,9 @@ class Agent:
 
                 if name == "suggest_follow_up":
                     entry = {
-                        "what": args.get("what_is_needed", ""),
-                        "rationale": args.get("rationale", ""),
-                        "who": args.get("who_should_do_it", ""),
+                        "what": _as_text(args.get("what_is_needed", "")),
+                        "rationale": _as_text(args.get("rationale", "")),
+                        "who": _as_text(args.get("who_should_do_it", "")),
                     }
                     self.follow_ups.append(entry)
                     self._emit("follow_up_suggested", **entry)
@@ -1561,7 +1638,7 @@ class Agent:
                         _turn,
                         tc["id"],
                         name,
-                        CONFIG.dump_tool_output_above_bytes,
+                        tool_output_limit_bytes(),
                     )
                     self.messages.append(
                         {
@@ -1652,15 +1729,6 @@ class Agent:
                 {"role": "tool", "tool_call_id": tc["id"], "content": content}
             )
 
-    def _replace_call_arguments(self, call_id: str, arguments: str) -> None:
-        """Rewrite one tool call's arguments in the newest assistant turn."""
-        for msg in reversed(self.messages):
-            if msg.get("role") == "assistant":
-                for call in msg.get("tool_calls") or []:
-                    if call.get("id") == call_id:
-                        call["function"]["arguments"] = arguments
-                return
-
     def _note_file_written(self, tool: str, args: dict[str, Any], result: str) -> None:
         spec = _WRITE_TOOLS.get(tool)
         if spec is None or result.startswith(("ERROR", "[")):
@@ -1690,7 +1758,15 @@ class Agent:
                 {
                     "id": tc["id"],
                     "type": "function",
-                    "function": {"name": tc["name"], "arguments": tc["arguments"]},
+                    # Always a JSON object: servers parse every stored call's
+                    # arguments into a dict for the chat template on each
+                    # request, so one broken string (even in a call that's
+                    # never run -- after `complete`, or a cancel) would fail
+                    # all of this agent's later requests.
+                    "function": {
+                        "name": tc["name"],
+                        "arguments": _object_arguments(tc["arguments"]),
+                    },
                 }
                 for tc in tool_calls
             ]
@@ -1735,11 +1811,20 @@ class Agent:
             return {"error": "workers cannot hire others"}
         if role_type not in ("manager", "worker"):
             return {"error": f"invalid role_type {role_type!r}"}
-        if self.depth >= CONFIG.max_depth:
+        # Nobody is hired below depth max_depth, and a manager on that
+        # deepest level could hire no one: there, only workers.
+        if self.depth + 1 > CONFIG.max_depth:
             return {
                 "error": (
-                    f"max hierarchy depth ({CONFIG.max_depth}) reached — "
-                    "hire a worker instead of nesting another manager."
+                    f"max hierarchy depth ({CONFIG.max_depth}) reached: you can't "
+                    "hire. Do the work with the team you have, or `report_blocker`."
+                )
+            }
+        if role_type == "manager" and self.depth + 1 >= CONFIG.max_depth:
+            return {
+                "error": (
+                    f"max hierarchy depth ({CONFIG.max_depth}) reached: a manager "
+                    "this deep couldn't hire anyone. Hire a worker instead."
                 )
             }
 

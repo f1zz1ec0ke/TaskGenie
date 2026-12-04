@@ -328,7 +328,7 @@ def _list_sessions(filter_text: str | None = None) -> int:
             Text(status, style=style),
             str(agent_count) if agent_count else "-",
             token_str,
-            Text(r["task"]),  # the user's text: not Rich markup
+            Text(terminal.clean(r["task"])),  # the user's text: not markup or escapes
         )
     console.print(table)
     return 0
@@ -417,7 +417,7 @@ def _show_tree(session_id: str) -> int:
     def _label(a: dict) -> Text:
         # Agent names come from the model: plain Text, not Rich markup.
         return Text.assemble(
-            (str(a.get("name", "?")), "bold"),
+            (terminal.clean(a.get("name", "?")), "bold"),
             "  ",
             (f"{a.get('role_type', '?')}/{a.get('status', '?')}", "dim"),
         )

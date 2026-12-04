@@ -44,6 +44,8 @@ taskgenie = ["web/static/*", "web/static/**/*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+# Without pytest-asyncio every async test is skipped and the run looks green.
+required_plugins = ["pytest-asyncio>=0.21", "pytest-timeout>=2.1"]
 filterwarnings = [
     "ignore::DeprecationWarning",
 ]

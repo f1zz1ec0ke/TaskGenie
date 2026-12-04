@@ -44,6 +44,10 @@ class ToolRegistry:
 
     def __init__(self) -> None:
         self._tools: dict[str, dict[str, Any]] = {}
+        # What the model is sent: the schema without the registry's own
+        # fields (version, source, schema_hash) -- they cost tokens on every
+        # request, and strict APIs reject unknown fields.
+        self._api: dict[str, dict[str, Any]] = {}
         self._kinds: dict[str, set[str]] = {}
         self._dispatchers: dict[str, Dispatcher] = {}
         # Tools whose name an agent's run loop intercepts directly (complete,
@@ -65,6 +69,7 @@ class ToolRegistry:
         if name in self._tools:
             raise ValueError(f"tool {name!r} already registered")
         self._tools[name] = annotated
+        self._api[name] = copy.deepcopy(schema)
         kinds: set[str]
         if kind == "both":
             kinds = {"management", "work"}
@@ -80,18 +85,19 @@ class ToolRegistry:
 
     def unregister(self, name: str) -> None:
         self._tools.pop(name, None)
+        self._api.pop(name, None)
         self._kinds.pop(name, None)
         self._dispatchers.pop(name, None)
         self._intercepted.discard(name)
 
     def management_tools(self) -> list[dict[str, Any]]:
-        return [t for n, t in self._tools.items() if "management" in self._kinds[n]]
+        return [t for n, t in self._api.items() if "management" in self._kinds[n]]
 
     def work_tools(self) -> list[dict[str, Any]]:
-        return [t for n, t in self._tools.items() if "work" in self._kinds[n]]
+        return [t for n, t in self._api.items() if "work" in self._kinds[n]]
 
     def ceo_only_tools(self) -> list[dict[str, Any]]:
-        return [t for n, t in self._tools.items() if "ceo" in self._kinds[n]]
+        return [t for n, t in self._api.items() if "ceo" in self._kinds[n]]
 
     def get(self, name: str) -> dict[str, Any] | None:
         return self._tools.get(name)
@@ -104,13 +110,12 @@ class ToolRegistry:
 
     def signature(self, kind: Literal["management", "work", "ceo"]) -> dict[str, str]:
         """A {name: schema_hash} mapping used for resume-time diffs."""
-        if kind == "management":
-            tools = self.management_tools()
-        elif kind == "work":
-            tools = self.work_tools()
-        else:
-            tools = self.ceo_only_tools()
-        return {t["function"]["name"]: t["function"]["schema_hash"] for t in tools}
+        wanted = {"management": "management", "work": "work"}.get(kind, "ceo")
+        return {
+            n: t["function"]["schema_hash"]
+            for n, t in self._tools.items()
+            if wanted in self._kinds[n]
+        }
 
     def describe_tool(self, name: str) -> str:
         t = self._tools.get(name)

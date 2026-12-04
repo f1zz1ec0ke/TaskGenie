@@ -156,6 +156,10 @@ class SessionData:
     state_format: int = 1
     # Bumped by every save; names the agent files that save wrote.
     save_generation: int = 0
+    # The CEO's message for the turn in progress (None between turns):
+    # saved before the turn starts, so a crash during it can't lose what
+    # the user asked for (see runner.plan_resume).
+    pending_turn: str | None = None
 
     def add_history(self, entry: HistoryEntry) -> None:
         self.history.append(asdict(entry))

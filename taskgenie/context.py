@@ -29,6 +29,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from taskgenie.config import CONFIG
+
 CHARS_PER_TOKEN = 3  # heuristic; tune as needed
 
 
@@ -108,6 +110,17 @@ def should_compact(
 
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def tool_output_limit_bytes() -> int:
+    """Tool results longer than this are saved to scratch instead of kept
+    inline (dump_large_tool_result): TASKGENIE_DUMP_OVER_BYTES, but never
+    more than about a quarter of the context window. Servers often split
+    their context across parallel slots, and one 60 KB file read in an
+    8k-token conversation is an overflow compaction can't fix (the result
+    sits in the recent messages it keeps whole)."""
+    window_share = int(CONFIG.ctx_window_tokens * 0.25 * CHARS_PER_TOKEN)
+    return min(CONFIG.dump_tool_output_above_bytes, max(8192, window_share))
 
 
 def dump_large_tool_result(

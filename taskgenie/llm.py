@@ -44,7 +44,9 @@ _CTX_LIMIT_RE = re.compile(
     r"context[_ ]length[_ ]exceeded"
     r"|maximum (?:context|input) (?:length|window)"
     r"|context (?:window|length)[^.]{0,40}(?:exceed|too (?:long|large|many))"
-    r"|exceeds? (?:the )?(?:maximum |max )?(?:context|input)"
+    r"|exceeds? (?:the )?(?:maximum |max |available )?(?:context|input)"
+    r"|exceed_context_size"  # llama.cpp server's error type
+    r"|greater than the context (?:length|size|window)"  # LM Studio
     r"|too many (?:input |prompt )?tokens"
     r"|(?:input|prompt) is too long"
     r")",
@@ -67,8 +69,11 @@ def is_context_length_error(exc: Exception) -> bool:
     if isinstance(body, dict):
         err = body.get("error", {})
         if isinstance(err, dict):
-            # OpenAI shape: error.code == "context_length_exceeded".
+            # OpenAI shape: error.code == "context_length_exceeded"; the
+            # llama.cpp server's: error.type == "exceed_context_size_error".
             if err.get("code") == "context_length_exceeded":
+                return True
+            if err.get("type") == "exceed_context_size_error":
                 return True
             # Anthropic shape: error.type == "invalid_request_error" with a
             # message about prompt length. Pair the type-check with a

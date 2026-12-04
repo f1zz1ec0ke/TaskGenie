@@ -242,6 +242,8 @@ def render_panel(stats: RunStats):
     from rich.table import Table
     from rich.text import Text
 
+    from taskgenie.terminal import clean
+
     role_counts: Counter[str] = Counter(a.role_type for a in stats.agents.values())
     role_summary = ", ".join(f"{n} {r}" for r, n in sorted(role_counts.items()))
 
@@ -316,14 +318,14 @@ def render_panel(stats: RunStats):
         # Names, tool names and blocker text come from the model: plain
         # Text, never parsed as Rich markup ("needs [/data/in.csv]").
         per_agent.add_row(
-            Text(agent.name),
+            Text(clean(agent.name)),
             agent.role_type,
             Text(agent.status, style=style),
             str(agent.turns),
             str(agent.llm_calls),
             f"{fmt_count(agent.prompt_tokens)}/{fmt_count(agent.completion_tokens)}",
-            Text(top_tools),
-            Text(blocker_text or "—"),
+            Text(clean(top_tools)),
+            Text(clean(blocker_text or "—")),
         )
 
     return Panel(

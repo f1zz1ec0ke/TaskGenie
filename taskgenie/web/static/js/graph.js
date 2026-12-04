@@ -256,6 +256,9 @@ export class OrgGraph {
     if (this.destroyed) return;
     this.cy.style(stylesheet());
     this.lastColorKey = null;
+    // Node colours are data set by sync (from the theme's palette): redo
+    // them now, or they keep the old theme until the next update.
+    if (this.lastSync) this.sync(...this.lastSync);
   }
 
   /** The canvas area the chart may use: below the floating toolbar, minus a margin. */
@@ -377,6 +380,7 @@ export class OrgGraph {
    */
   sync(agents, opts) {
     if (this.destroyed) return;
+    this.lastSync = [agents, opts];
     const cy = this.cy;
     const colors = palette().status;
     if (opts.rootId !== this.rootId) {

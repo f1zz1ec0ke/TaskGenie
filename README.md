@@ -31,7 +31,7 @@ the hood.
 - **Shared workspace** -- Workers write real files via `write_workspace`, modify via `edit_workspace` with conflict detection. Files land in `./TaskGenie/<project>/`.
 - **Its own model queue** -- Never sends your server more requests than it has slots, and serves the CEO and managers first: a lead is never stuck behind hundreds of workers.
 - **Long-running agents** -- Agents compact themselves near the end of their context window, in their own conversation, so a server that caches conversations reads almost nothing new. A fact sheet from the harness (running tasks, team, files) rides along. Large tool outputs go to files.
-- **Built for big orgs** -- Several sessions at once in `--serve`; each agent saved to its own file (only the ones that changed are rewritten); event-log checkpoints keep resume and replay fast. Ctrl+C saves; `--resume` picks up where you left off.
+- **Built for big orgs** -- Several sessions at once in `--serve`; each agent saved to its own file (only the ones that changed are rewritten); event-log checkpoints keep resume and replay fast. Saved while it works (every 30 s during a turn, not just between them), so even a crash mid-run resumes; `--resume` picks up where you left off.
 - **Web UI** -- Chat, live org chart, per-agent live generation (including the model's "thinking"), activity, history, files with who-wrote-what, stats, a sarcastic Story Mode narrator, replay of past sessions. Works on a phone.
 - **Steer any agent** -- Message an agent, pause it, or fire it (its manager is told).
 - **Blockers + questions** -- Agents `report_blocker` up the chain; only the CEO asks you (`ask_user`).
@@ -134,6 +134,9 @@ The UI listens on `127.0.0.1` by default. To open it from your phone on
 the same network (or over a VPN to it), set `TASKGENIE_WEB_HOST=0.0.0.0`
 in `.env`, start TaskGenie, then click the phone icon in the web UI on
 your computer and scan the QR code. Your phone stays signed in.
+Over plain HTTP the sign-in link and the cookie after it travel
+unencrypted: fine on your own network or a VPN like Tailscale, but for
+anything else use the HTTPS settings below.
 
 Access is protected by a random token (stored in `.taskgenie/web_token`,
 so bookmarks survive restarts) and limited to private networks
@@ -234,6 +237,7 @@ full list with comments. Key vars:
 | `TASKGENIE_MAX_SESSION_TOKENS` | `0` | Stop a session past this many tokens in total (`0` = no limit) |
 | `TASKGENIE_CTX_WINDOW` | `128000` | Context window per agent (tokens): set it to your server's |
 | `TASKGENIE_COMPACT_AT_PCT` | `0.8` | Agents compact themselves at this fraction of the window |
+| `TASKGENIE_AUTOSAVE_SECONDS` | `30` | Save this often during a CEO turn (only agents that changed are written; `0` = only between turns) |
 | `TASKGENIE_EXEC_TIMEOUT` | `60` | Seconds a worker's `exec_code` / `exec_workspace` may run |
 | `TASKGENIE_MAX_CONCURRENT_LLM` | `2` | Requests in flight at the model server: set it to the server's parallel slots. The rest wait in TaskGenie's queue, CEO and managers first |
 | `TASKGENIE_PRIORITY_SLOTS` | a quarter of the slots | Slots only the CEO, managers and the Archivist may use (`-1` = auto: 8 slots → 2; under 4 slots → none, and leads only go first in the queue) |
@@ -252,7 +256,9 @@ full list with comments. Key vars:
 ## Safety
 
 `exec_code` / `exec_workspace` run real subprocesses with a timeout
-and env scrub but are **not a security sandbox**. Run this in a VM.
+and env scrub but are **not a security sandbox**. Run this in a VM. (On
+Windows each snippet runs in a job object, so a timeout ends everything
+it started.)
 
 The web UI can steer agents that run shell commands, so it is locked down:
 token sign-in swapped for an HttpOnly SameSite=Strict cookie, private

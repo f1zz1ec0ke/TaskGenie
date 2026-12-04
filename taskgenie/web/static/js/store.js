@@ -150,14 +150,14 @@ class Socket {
   connect() {
     clearTimeout(this.timer);
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${proto}://${location.host}/ws`);
+    // A tab pinned to a session reconnects straight to it (not via the
+    // newest session, which would reset the tab and replay its alerts).
+    const pin = store.pinned ? `?session=${encodeURIComponent(store.pinned)}` : "";
+    const ws = new WebSocket(`${proto}://${location.host}/ws${pin}`);
     this.ws = ws;
     ws.onopen = () => {
       this.backoff = 500;
       update((s) => (s.conn = "open"));
-      // A reconnect starts on the newest session: go back to the one this
-      // tab was showing (the next message typed must reach the same CEO).
-      if (store.pinned) this.send({ t: "watch_session", session_id: store.pinned });
       if (watched) this.send({ t: "watch", agent_id: watched });
     };
     ws.onmessage = (ev) => {
@@ -302,6 +302,11 @@ function onSnapshot(msg) {
     // The session this tab is pinned to (picked, started or resumed here),
     // or null when it follows the newest one.
     s.pinned = msg.pinned ? s.session?.session_id || null : null;
+    // The server stops streaming an agent when the session is switched or
+    // resumed: ask again for the one the inspector shows.
+    if (watched && msg.watching !== watched && s.agents.has(watched)) {
+      queueMicrotask(() => socket.send({ t: "watch", agent_id: watched }));
+    }
     // While a replay is open the selection is one of the replay's agents:
     // live snapshots leave it alone.
     if (s.replay) {

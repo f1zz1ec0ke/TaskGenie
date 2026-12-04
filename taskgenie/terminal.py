@@ -12,6 +12,7 @@ markup, so an agent can't restyle (or garble) the terminal.
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 from collections.abc import Callable, Collection
 from datetime import datetime
@@ -130,30 +131,45 @@ class EventPrinter:
     async def _run(self) -> None:
         assert self._queue is not None
         while True:
-            event = await self._queue.get()
-            known = self._session_ids()
-            if event.session_id is not None and event.session_id not in known:
-                continue
-            line = format_event(event)
-            if line is None:
-                continue
-            if len(known) > 1 and event.session_id:
-                line = f"[{event.session_id[-4:]}] {line}"
-            if self._console is not None:
-                style = {
-                    "error": "red",
-                    "blocked": "yellow",
-                    "question": "cyan",
-                    "complete": "green",
-                    "fire": "red",
-                    "user_message": "magenta",
-                    "control": "magenta",
-                    "chat": "bold cyan",
-                    "mail": "dim",
-                }.get(event.kind, "dim")
-                self._console.print(Text(line, style=style))
-            else:
-                print(line, file=self._stream, flush=True)
+            self.print_event(await self._queue.get())
+
+    def print_event(self, event: Event) -> None:
+        """Print one event's line, if it gets one."""
+        known = self._session_ids()
+        if event.session_id is not None and event.session_id not in known:
+            return
+        line = format_event(event)
+        if line is None:
+            return
+        if len(known) > 1 and event.session_id:
+            line = f"[{event.session_id[-4:]}] {line}"
+        if self._console is not None:
+            style = {
+                "error": "red",
+                "blocked": "yellow",
+                "question": "cyan",
+                "complete": "green",
+                "fire": "red",
+                "user_message": "magenta",
+                "control": "magenta",
+                "chat": "bold cyan",
+                "mail": "dim",
+            }.get(event.kind, "dim")
+            self._console.print(Text(clean(line), style=style))
+        else:
+            print(clean(line), file=self._stream, flush=True)
+
+
+# Control characters other than newline and tab. Rich's Text stops markup
+# but passes these through, so agent text could otherwise write the
+# clipboard (OSC 52), retitle the window, or redraw the prompt being
+# answered.
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def clean(text: Any) -> str:
+    """Text from an agent (or a file name it chose), safe to print."""
+    return _CONTROL_CHARS.sub("", str(text))
 
 
 # -- panels -------------------------------------------------------------------
@@ -211,34 +227,34 @@ def print_prompt(
     if prompt.kind == "question":
         title, style = "CEO has a question for you", "cyan"
         body.append("Question: ", style="bold")
-        body.append(str(data.get("question") or "(none)"))
+        body.append(clean(data.get("question") or "(none)"))
         if data.get("context"):
             body.append("\n\nContext: ", style="bold")
-            body.append(str(data["context"]))
+            body.append(clean(data["context"]))
         options = data.get("options") or []
         if options:
             body.append("\n\nSuggested answers:", style="bold")
             for i, option in enumerate(options, 1):
-                body.append(f"\n  {i}. {option}")
+                body.append(f"\n  {i}. {clean(option)}")
         hint = "Type an answer (or an option number), or 'abandon' to stop."
     elif prompt.kind == "blocker":
         title, style = "CEO is blocked and needs your input", "yellow"
         body.append("Reason: ", style="bold")
-        body.append(str(data.get("reason") or "(none)"))
+        body.append(clean(data.get("reason") or "(none)"))
         body.append("\n\nNeeds from you: ", style="bold")
-        body.append(str(data.get("needs") or "(none)"))
+        body.append(clean(data.get("needs") or "(none)"))
         if data.get("partial_progress"):
             body.append("\n\nPartial progress: ", style="bold")
-            body.append(str(data["partial_progress"]))
+            body.append(clean(data["partial_progress"]))
         hint = "Type guidance to resume, or 'abandon' to stop."
     else:
         title, style = data.get("title") or "Your turn", "green"
         if data.get("error"):
             body.append("The run ended with an error: ", style="bold red")
-            body.append(str(data["error"]))
+            body.append(clean(data["error"]))
             body.append("\n\n")
         if data.get("notice"):
-            body.append(str(data["notice"]))
+            body.append(clean(data["notice"]))
             body.append("\n\n")
         body.append("Type a follow-up task, or one of: ", style="dim")
         body.append(" ".join(c for c in data.get("commands", []) or []), style="cyan")
@@ -259,7 +275,7 @@ def print_report(console: Console, report: str) -> None:
     console.print(Rule(style="green"))
     console.print(
         Panel(
-            Markdown(report or "(no answer)"),
+            Markdown(clean(report or "(no answer)")),
             title="Final answer",
             border_style="green",
         )
@@ -269,14 +285,16 @@ def print_report(console: Console, report: str) -> None:
 def print_workspace(console: Console, project_dir: Path) -> None:
     if not project_dir.exists():
         return
-    files = sorted(p for p in project_dir.rglob("*") if p.is_file())
+    from taskgenie.tools.work import is_link, walk_files
+
+    files = [p for p in walk_files(project_dir) if not is_link(p) and p.is_file()]
     if not files:
         return
     body = Text()
     body.append("Project: ", style="bold")
     body.append(f"{project_dir}\n", style="green")
     for p in files:
-        body.append(f"\n  {p.relative_to(project_dir)}", style="cyan")
+        body.append(f"\n  {clean(p.relative_to(project_dir))}", style="cyan")
         body.append(f"  ({p.stat().st_size} bytes)", style="dim")
     console.print(
         Panel(body, title=f"Deliverables ({len(files)} files)", border_style="green")
@@ -302,7 +320,7 @@ def print_artifacts(
 
 def print_status_tree(console: Console, ceo: Any) -> None:
     def label(agent: Any) -> Text:
-        text = Text(agent.name, style="bold")
+        text = Text(clean(agent.name), style="bold")
         text.append(f"  {agent.role_type}/{agent.status}", style="dim")
         return text
 

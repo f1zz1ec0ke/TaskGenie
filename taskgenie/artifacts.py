@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from taskgenie.agent import Agent
-from taskgenie.session import Session
+from taskgenie.session import Session, _atomic_write_text
 
 _HTML_CSS = """\
 body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
@@ -56,7 +56,7 @@ def render_markdown(text: str) -> str:
         return md.render(text)
     except Exception:  # noqa: BLE001 -- fall back to <pre>; never lose the report
         # Fall back to escaped <pre> so we never lose the report.
-        return f"<pre>{_htmllib.escape(text)}</pre>"
+        return f"<pre>{_htmllib.escape(str(text))}</pre>"
 
 
 def _wrap_html(title: str, body_html: str, meta: dict[str, str]) -> str:
@@ -67,6 +67,10 @@ def _wrap_html(title: str, body_html: str, meta: dict[str, str]) -> str:
     return (
         "<!doctype html>\n"
         "<html lang='en'><head><meta charset='utf-8'>"
+        # Agent-written content: nothing loads from anywhere (a remote image
+        # in a prompt-injected report would leak data on open).
+        "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; "
+        "style-src 'unsafe-inline'; img-src data:\">"
         f"<title>{_htmllib.escape(title)}</title>"
         f"<style>{_HTML_CSS}</style></head><body>"
         f"<div class='taskgenie-meta'>{meta_html}</div>"
@@ -182,7 +186,7 @@ def write_final(
     html_path = session_dir / "final.html"
     json_path = session_dir / "final.json"
 
-    md_path.write_text(report or "(no answer)\n", encoding="utf-8")
+    _atomic_write_text(md_path, report or "(no answer)\n")
 
     meta = {
         "task": session.data.task[:120],
@@ -195,7 +199,7 @@ def write_final(
         body_html=html_body,
         meta=meta,
     )
-    html_path.write_text(html_doc, encoding="utf-8")
+    _atomic_write_text(html_path, html_doc)
 
     bundle: dict[str, Any] = {
         "task": session.data.task,
@@ -208,9 +212,8 @@ def write_final(
         "agents": _agent_tree(ceo),
         "history": list(session.data.history),
     }
-    json_path.write_text(
-        json.dumps(_safe_jsonable(bundle), indent=2, default=str),
-        encoding="utf-8",
+    _atomic_write_text(
+        json_path, json.dumps(_safe_jsonable(bundle), indent=2, default=str)
     )
 
     paths: dict[str, Path] = {"md": md_path, "html": html_path, "json": json_path}

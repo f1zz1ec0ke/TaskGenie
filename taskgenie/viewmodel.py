@@ -772,7 +772,11 @@ class ViewModel:
             self._activity(view, "user_message", f"you: {trunc(text, 300)}", event.ts)
         else:
             view.inbox_pending += 1
-            if self._is_root(view):
+            if data.get("notice"):  # the harness, on the user's behalf
+                self._chat(
+                    event, "system", text=f"Told {view.name}: {trunc(text, 300)}"
+                )
+            elif self._is_root(view):
                 self._chat(event, "user", text=text)
             else:
                 self._chat(event, "user", text=text, to_id=view.id, to_name=view.name)

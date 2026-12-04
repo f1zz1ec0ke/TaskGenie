@@ -104,6 +104,10 @@ class Config:
     # field the server sent it in). Templates that keep earlier turns'
     # thinking need it; turn off for an API that rejects the field.
     resend_reasoning: bool = _env_bool("TASKGENIE_RESEND_REASONING", True)
+    # Save the session this often while a CEO turn runs (0 = only between
+    # turns). At scale one turn is the whole job: without these saves a
+    # crash mid-turn loses all of it. Only agents that changed are written.
+    autosave_seconds: float = _env_float("TASKGENIE_AUTOSAVE_SECONDS", 30.0)
     dump_tool_output_above_bytes: int = _env_int("TASKGENIE_DUMP_OVER_BYTES", 131072)
     data_dir: str = _env("TASKGENIE_DATA_DIR", ".taskgenie")
     mcp_config_path: str = _env("TASKGENIE_MCP_CONFIG", "./mcp.json")
@@ -171,6 +175,10 @@ class Config:
         if self.ctx_window_tokens < 1000:
             errors.append(
                 f"ctx_window_tokens must be >= 1000, got {self.ctx_window_tokens}"
+            )
+        if self.autosave_seconds < 0:
+            errors.append(
+                f"autosave_seconds must be >= 0 (0 = off), got {self.autosave_seconds}"
             )
         if self.dump_tool_output_above_bytes < 0:
             errors.append(

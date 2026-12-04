@@ -166,6 +166,18 @@ Two storage zones per session:
   origin -- an agent-written HTML file must not run script with the
   UI's cookie.
 
+- **Agent text reaches the terminal through `terminal.clean`.** Rich's
+  `Text` stops markup but not control characters: an agent could write the
+  clipboard or redraw the prompt being answered. Anything an agent wrote
+  (names, reports, file names) printed to the terminal is `clean()`ed.
+
+- **Walk the workspace with `walk_files` / `is_link`** (tools/work.py),
+  never `rglob` or bare `os.walk`: both follow Windows junctions out of it.
+
+- **Harness messages on the user's behalf are notices.** Post them with
+  `post_user_message(..., notice=True)`: an untagged one is taken for
+  something the user typed (their next follow-up, an answer).
+
 - **Tool descriptions are agent-facing prose.** They show up in the
   LLM's prompt. Be specific about failure modes and the recovery
   action for each. See `_EDIT_WORKSPACE_SCHEMA` for the template:

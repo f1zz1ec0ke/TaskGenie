@@ -15,8 +15,10 @@ import re
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,28 @@ logger = logging.getLogger(__name__)
 # so secrets (API keys, etc.) don't leak into untrusted-by-default exec_code.
 # Users can add more via TASKGENIE_EXEC_ENV_PASSTHROUGH=KEY1,KEY2.
 _DEFAULT_PASSTHROUGH = {"PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "TEMP", "TMP"}
+# Windows programs need these to work at all (without SYSTEMROOT, Python's
+# asyncio, sockets and pip fail with WinError 10106). None are secrets.
+_WINDOWS_PASSTHROUGH = {
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "COMMONPROGRAMFILES",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+}
+
+# After killing a timed-out snippet, wait at most this long for it.
+_KILL_WAIT_SECONDS = 5.0
 
 _READ_FILE_SCHEMA = {
     "type": "function",
@@ -36,8 +60,9 @@ _READ_FILE_SCHEMA = {
         "name": "read_file",
         "description": (
             "Read a file from your PRIVATE scratch directory -- no other agent "
-            "sees these. Returns the file contents as a string. For SHARED "
-            "deliverables, use read_workspace instead."
+            "sees these. Returns the file contents as a string. Tool results too "
+            "large to show inline are saved here: the reply names the files, read "
+            "them in order. For SHARED deliverables, use read_workspace instead."
         ),
         "parameters": {
             "type": "object",
@@ -763,6 +788,13 @@ async def _edit_workspace(agent: Any, args: dict[str, Any]) -> str:
     )
     consumed_by_rename = False
     try:
+        # mkstemp creates the file 0600: keep the edited file's own mode (an
+        # executable script must stay executable). POSIX only.
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(tmp_fd, stat.S_IMODE(os.lstat(p).st_mode))
+            except OSError:
+                pass
         data = updated.encode("utf-8")
         view = memoryview(data)
         while view:
@@ -786,13 +818,38 @@ async def _edit_workspace(agent: Any, args: dict[str, Any]) -> str:
     return f"edited workspace/{args['path']} ({len(old)} chars -> {len(new)} chars)"
 
 
+def is_link(path: Path | str) -> bool:
+    """A symlink -- or, on Windows, a junction or other reparse point, which
+    `is_symlink` doesn't report and `os.walk(followlinks=False)` follows.
+    An entry that can't be inspected counts as one (don't follow it)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse)
+
+
+def walk_files(base: Path) -> Iterator[Path]:
+    """Every entry under `base` that isn't a directory, sorted, without
+    descending into linked directories (a link to a file is yielded --
+    callers that open files go through _safe_open, which refuses it)."""
+    for root, dirs, files in os.walk(base, followlinks=False):
+        here = Path(root)
+        dirs[:] = sorted(d for d in dirs if not is_link(here / d))
+        for name in sorted(files):
+            yield here / name
+
+
 async def _list_workspace(agent: Any, args: dict[str, Any]) -> str:
     base = _workspace_or_error(agent)
     if isinstance(base, str):
         return base
     entries: list[tuple[str, str]] = []  # (relative_path, annotation)
     symlinks: list[tuple[str, str]] = []
-    for p in sorted(base.rglob("*")):
+    for p in walk_files(base):
         rel = p.relative_to(base)
         # Filter edit_workspace tempfiles -- they're internal artifacts
         # only left behind by SIGKILL mid-edit; shouldn't pollute the
@@ -982,6 +1039,9 @@ def _scrubbed_env(agent: Any | None = None) -> dict[str, str]:
     passthrough = _DEFAULT_PASSTHROUGH | {
         k.strip() for k in extras.split(",") if k.strip()
     }
+    if os.name == "nt":
+        # os.environ's keys are upper-case on Windows.
+        passthrough = {k.upper() for k in passthrough} | _WINDOWS_PASSTHROUGH
     env = {k: v for k, v in os.environ.items() if k in passthrough}
     # Expose the workspace + scratch paths so exec_code snippets can act on
     # files the worker wrote with `write_workspace`. Without this the agent
@@ -995,7 +1055,62 @@ def _scrubbed_env(agent: Any | None = None) -> dict[str, str]:
     return env
 
 
-def _kill_proc_tree(proc: asyncio.subprocess.Process, on_posix: bool) -> None:
+class _WindowsJob:
+    """A Windows job object holding a snippet's process and everything it
+    starts, so a timeout or a cancel ends all of it. Killing only the
+    snippet's own process leaves its children holding the output pipes,
+    and the call then waits for them -- possibly forever (a dev server,
+    test workers)."""
+
+    handle: Any = None  # the job's HANDLE
+    _k32: Any = None
+
+    def __init__(self, pid: int) -> None:
+        if sys.platform != "win32":
+            raise OSError("job objects are Windows-only")
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._k32 = k32
+        self.handle = k32.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        process_set_quota, process_terminate = 0x0100, 0x0001
+        process = k32.OpenProcess(process_set_quota | process_terminate, False, pid)
+        if not process:
+            self.close()
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            # Children started from here on join the job too.
+            if not k32.AssignProcessToJobObject(self.handle, process):
+                raise ctypes.WinError(ctypes.get_last_error())
+        except OSError:
+            self.close()
+            raise
+        finally:
+            k32.CloseHandle(process)
+
+    def kill(self) -> None:
+        if self.handle:
+            self._k32.TerminateJobObject(self.handle, 1)
+
+    def close(self) -> None:
+        if self.handle:
+            self._k32.CloseHandle(self.handle)
+            self.handle = None
+
+
+def _kill_proc_tree(
+    proc: asyncio.subprocess.Process, on_posix: bool, job: _WindowsJob | None = None
+) -> None:
     """Kill a subprocess and any children it spawned.
 
     On POSIX (after start_new_session=True) the subprocess is the leader
@@ -1010,6 +1125,20 @@ def _kill_proc_tree(proc: asyncio.subprocess.Process, on_posix: bool) -> None:
         except (ProcessLookupError, PermissionError, OSError):
             # Group already gone, or we never managed to put the child in
             # its own group; fall through to the direct kill below.
+            pass
+    if job is not None:
+        job.kill()
+        return
+    if sys.platform == "win32":
+        # No job object: kill the process tree by parent id.
+        try:
+            subprocess.run(  # fixed argv: our own child's pid
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
             pass
     try:
         proc.kill()
@@ -1101,23 +1230,38 @@ async def _run_subprocess(
     except OSError as e:
         return f"[{label} error] {type(e).__name__}: {e}"
 
+    job: _WindowsJob | None = None
+    if sys.platform == "win32":
+        try:
+            job = _WindowsJob(proc.pid)
+        except OSError:
+            logger.debug("no job object for pid %s; taskkill on timeout", proc.pid)
     try:
-        stdout, stderr = await asyncio.wait_for(
-            proc.communicate(), timeout=CONFIG.exec_timeout_seconds
-        )
-    except TimeoutError:
-        _kill_proc_tree(proc, on_posix)
-        await proc.wait()
-        return (
-            f"[{label} TIMEOUT after {CONFIG.exec_timeout_seconds}s] "
-            "process killed. Consider shorter / chunked work."
-        )
-    except asyncio.CancelledError:
-        # The calling agent was stopped (Ctrl+C, fired). Kill the snippet
-        # too, or a long-running deliverable (a server, a game loop) keeps
-        # running after the agent that started it is gone.
-        _kill_proc_tree(proc, on_posix)
-        raise
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=CONFIG.exec_timeout_seconds
+            )
+        except TimeoutError:
+            _kill_proc_tree(proc, on_posix, job)
+            # Bounded: something that survived the kill and still holds the
+            # pipes must not hang the call (and the agent, and its manager).
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=_KILL_WAIT_SECONDS)
+            except TimeoutError:
+                logger.warning("exec pid %s still running after the kill", proc.pid)
+            return (
+                f"[{label} TIMEOUT after {CONFIG.exec_timeout_seconds}s] "
+                "process killed. Consider shorter / chunked work."
+            )
+        except asyncio.CancelledError:
+            # The calling agent was stopped (Ctrl+C, fired). Kill the snippet
+            # too, or a long-running deliverable (a server, a game loop) keeps
+            # running after the agent that started it is gone.
+            _kill_proc_tree(proc, on_posix, job)
+            raise
+    finally:
+        if job is not None:
+            job.close()
 
     def _decode(b: bytes) -> str:
         return b.decode("utf-8", errors="replace")
@@ -1167,8 +1311,11 @@ def register_builtin_work_tools() -> None:
     # (read/write/exec triplet on scratch), then the workspace tools
     # (list/read/write/edit/exec quintet). Cross-references in tool
     # descriptions resolve in reading order this way.
+    # Every role reads its own scratch: that's where a tool result too
+    # large to inline is saved (a manager's await_results, a CEO's
+    # check_status), and the pointer left in its place says to read_file it.
     REGISTRY.register(
-        _READ_FILE_SCHEMA, kind="work", version="1.0", dispatcher=_read_file
+        _READ_FILE_SCHEMA, kind="both", version="1.1", dispatcher=_read_file
     )
     REGISTRY.register(
         _WRITE_FILE_SCHEMA, kind="work", version="1.0", dispatcher=_write_file
