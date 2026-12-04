@@ -15,3 +15,4 @@ mcp.json
 .playwright-mcp/
 TaskGenie-projects/
 smoke-artifacts/
+compose.override.yaml

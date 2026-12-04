@@ -315,8 +315,10 @@ Pick one of these instead:
    It sees only the projects folder you mount (`./TaskGenie-projects` by
    default, `TASKGENIE_PROJECTS_HOST_DIR` to change it); sessions live in a
    Docker volume. The model server stays on your machine
-   (`host.docker.internal:1234`). The UI is published on 127.0.0.1 only:
-   for your phone over a VPN, add your VPN address in `compose.yaml`.
+   (`host.docker.internal:1234`; set `TASKGENIE_CONTAINER_BASE_URL` in
+   `.env` for another). The UI is published on 127.0.0.1 only: for your
+   phone over a VPN, publish it on your VPN address too, in a
+   `compose.override.yaml` (merged in automatically; git ignores it).
    `--build-arg WITH_NODE=true` gives agents node and npm. MCP servers run
    in the container too (mount your `mcp.json` at `/config/mcp.json`;
    `npx` servers need node).
@@ -358,10 +360,11 @@ if given, run in the image. A server that fetches or searches the web is
 still a way for data to leave, wherever it runs. Pin versions rather than
 letting `npx -y` / `uvx` fetch the latest at every start.
 
-Whatever the mode, each snippet runs in a Windows job object (or its own
-process group): nothing it starts outlives the call, and its processes and
-memory are capped (`TASKGENIE_EXEC_MAX_PROCESSES`, `_MEMORY_MB`); on
-Windows it can't touch other programs' windows or the clipboard. On the
+Whatever the mode, nothing a snippet starts outlives the call (a Windows
+job object, or its own process group elsewhere). On Windows the job also
+caps its processes and memory (`TASKGENIE_EXEC_MAX_PROCESSES`,
+`_MEMORY_MB`; the sandbox applies them on every system) and keeps it off
+other programs' windows and the clipboard. On the
 machine, snippets get a home of the session's own (profile, app data,
 temp, Python's user site), so a `pip install` or `npm -g` doesn't land in
 your profile or the site-packages TaskGenie runs from -- which also means

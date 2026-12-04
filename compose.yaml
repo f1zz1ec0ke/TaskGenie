@@ -30,8 +30,9 @@ services:
       # MCP servers (optional): mount your mcp.json.
       # - ./mcp.json:/config/mcp.json:ro
     ports:
-      # This machine only. For your phone over the VPN, add your VPN address:
-      # - "100.x.y.z:8765:8765"
+      # This machine only. For your phone over a VPN, add your VPN address
+      # in a compose.override.yaml (not in git):
+      #   services: {taskgenie: {ports: ["100.x.y.z:8765:8765"]}}
       - "127.0.0.1:8765:8765"
     extra_hosts:
       - "host.docker.internal:host-gateway"
