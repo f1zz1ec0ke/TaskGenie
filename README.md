@@ -32,8 +32,8 @@ the hood.
 - **Web UI** -- Live org chart, per-agent live generation (including model "thinking"), activity, history, files with who-wrote-what, stats, sarcastic Story Mode narrator, replay of past sessions. Works on a phone.
 - **Steer any agent** -- Message an agent (delivered at its next turn), pause it, or fire it; its manager is told.
 - **MCP tools** -- Drop a `mcp.json` and workers get external tools automatically.
-- **Context management** -- Archivist compaction + large output dumping keep long runs from blowing the context window.
-- **Its own model queue** -- Never sends your server more requests than it has slots, and serves the CEO, managers and compactions first: a lead is never stuck behind hundreds of workers.
+- **Context management** -- Agents compact themselves near the end of their context window: the request is their own conversation plus one instruction, so a server that caches conversations reads almost nothing new. Large tool outputs go to files. The model's reasoning stays in the history for templates that keep it.
+- **Its own model queue** -- Never sends your server more requests than it has slots, and serves the CEO and managers first: a lead is never stuck behind hundreds of workers.
 - **Built for big orgs** -- Several sessions at once in `--serve`; each agent saved to its own file (only the ones that changed are rewritten); event-log checkpoints keep resume and replay fast.
 
 ## Requirements
@@ -203,9 +203,10 @@ full list with comments. Key vars:
 | `TASKGENIE_WORKER_MODEL` | (none) | Override model for workers |
 | `TASKGENIE_MAX_DEPTH` | `8` | Max hierarchy depth |
 | `TASKGENIE_MAX_TURNS` | `1000` | Max LLM turns per agent |
-| `TASKGENIE_MAX_CONCURRENT_LLM` | `2` | Requests in flight at the model server: set it to the server's parallel slots. The rest wait in TaskGenie's queue, CEO / managers / compactions first |
-| `TASKGENIE_PRIORITY_SLOTS` | a quarter of the slots | Slots only the CEO, managers and compactions may use (`-1` = auto: 8 slots → 2; under 4 slots → none, and leads only go first in the queue) |
-| `TASKGENIE_MAX_CONCURRENT_SYSTEM_LLM` | `1` | Most Archivist compactions at once |
+| `TASKGENIE_MAX_CONCURRENT_LLM` | `2` | Requests in flight at the model server: set it to the server's parallel slots. The rest wait in TaskGenie's queue, CEO and managers first |
+| `TASKGENIE_PRIORITY_SLOTS` | a quarter of the slots | Slots only the CEO, managers and the Archivist may use (`-1` = auto: 8 slots → 2; under 4 slots → none, and leads only go first in the queue) |
+| `TASKGENIE_RESEND_REASONING` | `true` | Send the model's reasoning back with each turn (under the field the server used). Needed by templates that keep earlier turns' thinking; turn off for an API that rejects it |
+| `TASKGENIE_MAX_CONCURRENT_SYSTEM_LLM` | `1` | Most Archivist compactions at once (the Archivist only runs when an agent's context overflowed; agents normally compact themselves, in their own lane) |
 | `TASKGENIE_MAX_SESSIONS` | `3` | Sessions `--serve` runs at once (they share the model queue) |
 | `TASKGENIE_STREAM` | `true` | Stream replies (powers the live view); turn off if your server's streaming is broken |
 | `TASKGENIE_NARRATOR` | `true` | Story Mode narration (an extra LLM call about every 45s, only when nobody else is waiting for the model) |

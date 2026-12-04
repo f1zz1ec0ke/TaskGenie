@@ -100,6 +100,10 @@ class Config:
     ctx_window_tokens: int = _env_int("TASKGENIE_CTX_WINDOW", 128000)
     compact_at_pct: float = _env_float("TASKGENIE_COMPACT_AT_PCT", 0.8)
     compact_keep_recent: int = _env_int("TASKGENIE_COMPACT_KEEP_RECENT", 3)
+    # Send the model's reasoning back with each assistant turn (under the
+    # field the server sent it in). Templates that keep earlier turns'
+    # thinking need it; turn off for an API that rejects the field.
+    resend_reasoning: bool = _env_bool("TASKGENIE_RESEND_REASONING", True)
     dump_tool_output_above_bytes: int = _env_int("TASKGENIE_DUMP_OVER_BYTES", 131072)
     data_dir: str = _env("TASKGENIE_DATA_DIR", ".taskgenie")
     mcp_config_path: str = _env("TASKGENIE_MCP_CONFIG", "./mcp.json")

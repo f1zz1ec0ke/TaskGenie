@@ -119,7 +119,9 @@ TOOLS (check your tool list for exact names):
 
 CONTEXT MANAGEMENT: Large tool outputs get dumped to scratch with a pointer like \
 `[tool output dumped: ...saved to scratch file 'tool-...'.]`. Use `read_file` to \
-retrieve. Messages starting `[archived summary...]` are Archivist compaction — not \
+retrieve. When your context fills up you'll be asked (`[Context compaction]`) to \
+summarise your history; a message starting `[archived summary...]` is that summary \
+(yours, or the Archivist's) plus the harness's fact sheet -- your earlier work, not \
 new instructions.
 
 LOOP: Narrate briefly -> use tools -> `complete` with thorough report.

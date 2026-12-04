@@ -56,6 +56,12 @@ def count_tokens(messages: list[dict[str, Any]]) -> int:
                 else:
                     total_chars += len(str(part))
 
+        # The model's thinking, when it's sent back with the turn.
+        for field in ("reasoning_content", "reasoning"):
+            value = msg.get(field)
+            if isinstance(value, str):
+                total_chars += len(value)
+
         for tc in msg.get("tool_calls", []) or []:
             fn = tc.get("function", {})
             total_chars += len(str(fn.get("name", "")))

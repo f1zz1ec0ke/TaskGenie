@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import posixpath
 import time
 import uuid
 from typing import Any, Literal
@@ -89,6 +90,20 @@ def seal_unanswered_tool_calls(messages: list[dict[str, Any]]) -> int:
     return added
 
 
+# Tools that write a file: (where, the argument naming it). A result
+# starting "ERROR" or "[" is a failure (see tools/work.py).
+_WRITE_TOOLS = {
+    "write_workspace": ("workspace", "path"),
+    "edit_workspace": ("workspace", "path"),
+    "copy_to_workspace": ("workspace", "workspace_path"),
+    "write_file": ("scratch", "path"),
+}
+
+
+def _norm_rel(path: str) -> str:
+    return posixpath.normpath(path.replace("\\", "/")).lstrip("/")
+
+
 def _short_args(args: dict[str, Any]) -> str:
     parts = []
     for k, v in (args or {}).items():
@@ -156,6 +171,9 @@ class Agent:
         # turns so the lost-update warning in _write_workspace still fires
         # after the Archivist has compacted the original tool_call away.
         self.read_workspace_paths: set[str] = set()
+        # path -> "workspace" / "scratch": files this agent wrote, for the
+        # fact sheet a compaction adds (the history it came from is gone).
+        self.files_touched: dict[str, str] = {}
         # Message-count high-water mark from the last (successful or
         # no-op) compaction attempt. _maybe_compact uses it to avoid
         # re-triggering every turn when one compact didn't bring the
@@ -245,6 +263,7 @@ class Agent:
             "task_targets": dict(self.task_targets),
             "pending_results": self._undelivered_results(),
             "inbox": list(self.inbox),
+            "files_touched": dict(self.files_touched),
         }
 
     def _undelivered_results(self) -> dict[str, dict[str, Any]]:
@@ -299,6 +318,7 @@ class Agent:
         agent._delivered_handles = set()
         agent._usage_anchor = None
         agent.inbox = list(d.get("inbox", []) or [])
+        agent.files_touched = dict(d.get("files_touched", {}) or {})
         agent.paused = False
         agent._resume_event = None
         agent._revision = 0
@@ -492,10 +512,13 @@ class Agent:
 
     async def _maybe_compact(self, force: bool = False) -> bool:
         """If the message history is approaching the context window,
-        hand it to the Archivist and swap in the compacted version.
+        compact it: the agent summarises itself in its own conversation
+        (cache-friendly; see archivist.compact_messages) and the summary
+        replaces the older history.
 
         `force=True` runs compaction unconditionally (used for reactive
-        recovery after a context-length error from the API).
+        recovery after a context-length error from the API). The agent's
+        own request doesn't fit then, so the Archivist writes the summary.
 
         Returns True if compaction actually shrank the history.
 
@@ -532,17 +555,21 @@ class Agent:
                 return False
         before = len(self.messages)
         before_tokens = count_tokens(self.messages)
+        mode = "archivist" if force else "self"
         self._emit(
             "compaction_start",
             before_messages=before,
             before_tokens=before_tokens,
             keep_recent=CONFIG.compact_keep_recent,
+            mode=mode,
         )
         start = time.perf_counter()
         end_payload: dict[str, Any] = {
             "before_messages": before,
             "before_tokens": before_tokens,
+            "by": mode,
         }
+        outcome_info: dict[str, Any] = {}
         # Tracks which compaction_stats bucket to bump in the finally
         # block. "failed" is the conservative default so an
         # unanticipated exception bubbling out of compact_messages still
@@ -553,8 +580,14 @@ class Agent:
         try:
             try:
                 new_messages = await compact_messages(
-                    self.name, self.messages, agent_id=self.id
+                    self.name,
+                    self.messages,
+                    agent_id=self.id,
+                    in_context=None if force else self._compaction_chat,
+                    facts=self._compaction_facts(),
+                    outcome=outcome_info,
                 )
+                end_payload["by"] = outcome_info.get("by", mode)
             except CompactionSkipped as e:
                 # Structural no-op -- advance floor so we don't keep
                 # invoking the archivist on the same history every
@@ -577,7 +610,7 @@ class Agent:
                 )
                 outcome = "failed"
                 return False
-            # The archivist picks its own summary length, so nothing
+            # The summary's length is the model's call, so nothing
             # guarantees the result is smaller. Fewer messages isn't
             # enough: a summary as long as what it replaced would burn an
             # LLM call and lose the verbatim originals for no context
@@ -588,7 +621,7 @@ class Agent:
                 end_payload.update(
                     success=False,
                     reason=(
-                        "archivist returned no shrink "
+                        "the summary didn't shrink the history "
                         f"({before_tokens} -> {new_tokens} est. tokens)"
                     ),
                     after_messages=len(new_messages),
@@ -729,22 +762,88 @@ class Agent:
             if result is None or result.kind in self._TERMINAL_KINDS:
                 await self._drain_pending_assignments()
 
-    async def _call_llm(self, model_override: str | None) -> dict[str, Any]:
+    async def _call_llm(
+        self,
+        model_override: str | None,
+        messages: list[dict[str, Any]] | None = None,
+        *,
+        label: str | None = None,
+    ) -> dict[str, Any]:
         """One LLM round-trip, streamed into the live hub so the web UI can
-        show the reply as it's generated."""
+        show the reply as it's generated. `messages` defaults to the
+        history; the tools, model and lane are always this agent's, so
+        every request it makes shares one cacheable prefix."""
         LIVE.begin(self.id, self.name)
         try:
             return await LLM.chat(
-                self.messages,
+                self.messages if messages is None else messages,
                 tools=self.tools,
                 model_override=model_override,
                 on_delta=self._on_live_delta,
                 lane=lane_for_role(self.role_type),
                 agent_id=self.id,
-                label=self.name,
+                label=label or self.name,
             )
         finally:
             LIVE.end(self.id)
+
+    async def _compaction_chat(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        """The agent's own call for its compaction summary: its normal
+        request plus the instruction (see archivist.compact_messages).
+        Counted like any other call it makes."""
+        response = await self._call_llm(
+            self._model_override(), messages, label=f"{self.name} (compacting)"
+        )
+        usage = response.get("usage") or {}
+        self._emit(
+            "llm_call",
+            prompt_tokens=usage.get("prompt_tokens", 0),
+            completion_tokens=usage.get("completion_tokens", 0),
+            duration_ms=response.get("duration_ms", 0.0),
+            queued_ms=response.get("queued_ms", 0.0),
+            finish_reason=response.get("finish_reason"),
+            reasoning=response.get("reasoning", "") or "",
+            purpose="compaction",
+        )
+        self.prompt_tokens += usage.get("prompt_tokens", 0)
+        self.completion_tokens += usage.get("completion_tokens", 0)
+        return response
+
+    def _compaction_facts(self) -> str:
+        """What the harness knows for certain, for the summary a compaction
+        writes: a model summarising itself can drop or soften these, and a
+        manager that forgets a running task handle loses that work."""
+        lines: list[str] = []
+
+        def who(handle: str) -> str:
+            target = self.org.agents.get(self.task_targets.get(handle, ""))
+            return f"{target.name} (id {target.id})" if target else "?"
+
+        running = [h for h, t in self.task_assignments.items() if not t.done()]
+        if running:
+            lines.append(
+                "Task handles still running -- `await_results` them: "
+                + ", ".join(f"{h} -> {who(h)}" for h in running)
+            )
+        unread = sorted(self._undelivered_results())
+        if unread:
+            lines.append(
+                "Finished, results not read yet -- `await_results` them: "
+                + ", ".join(f"{h} -> {who(h)}" for h in unread)
+            )
+        if self.children:
+            lines.append(
+                "Your team: "
+                + "; ".join(
+                    f"{c.name} ({c.role_type}, id {c.id}): {c.status}"
+                    for c in self.children
+                )
+            )
+        for where in ("workspace", "scratch"):
+            paths = sorted(p for p, w in self.files_touched.items() if w == where)
+            if paths:
+                lines.append(f"Files you wrote ({where}): " + ", ".join(paths))
+        return "\n".join(f"- {line}" for line in lines)
 
     def _on_live_delta(self, delta: dict[str, Any]) -> None:
         LIVE.delta(self.id, delta)
@@ -1211,7 +1310,14 @@ class Agent:
 
             content = response.get("content", "") or ""
             tool_calls = response.get("tool_calls", []) or []
-            self.messages.append(self._build_assistant_message(content, tool_calls))
+            self.messages.append(
+                self._build_assistant_message(
+                    content,
+                    tool_calls,
+                    reasoning=response.get("reasoning", "") or "",
+                    reasoning_key=response.get("reasoning_key"),
+                )
+            )
 
             if content.strip():
                 self.last_said = content.strip()
@@ -1378,6 +1484,7 @@ class Agent:
                     result_str = (
                         result if isinstance(result, str) else json.dumps(result)
                     )
+                    self._note_file_written(name, args, result_str)
                     # If the result is bigger than the dump threshold,
                     # persist it to scratch and replace the in-memory
                     # message with a pointer. Stops a single fat
@@ -1481,10 +1588,30 @@ class Agent:
                 {"role": "tool", "tool_call_id": tc["id"], "content": content}
             )
 
+    def _note_file_written(self, tool: str, args: dict[str, Any], result: str) -> None:
+        spec = _WRITE_TOOLS.get(tool)
+        if spec is None or result.startswith(("ERROR", "[")):
+            return
+        where, key = spec
+        path = args.get(key)
+        if isinstance(path, str) and path:
+            self.files_touched[_norm_rel(path)] = where
+
     def _build_assistant_message(
-        self, content: str, tool_calls: list[dict[str, Any]]
+        self,
+        content: str,
+        tool_calls: list[dict[str, Any]],
+        *,
+        reasoning: str = "",
+        reasoning_key: str | None = None,
     ) -> dict[str, Any]:
         msg: dict[str, Any] = {"role": "assistant", "content": content}
+        # The model's thinking goes back with the turn, under the field the
+        # server sent it in: chat templates that keep earlier turns'
+        # thinking then render the history exactly as it was generated
+        # (the model sees its reasoning, and a conversation cache matches).
+        if reasoning and CONFIG.resend_reasoning:
+            msg[reasoning_key or "reasoning_content"] = reasoning
         if tool_calls:
             msg["tool_calls"] = [
                 {

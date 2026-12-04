@@ -27,6 +27,10 @@ Options:
                  that queue here (and are counted -- TaskGenie should never
                  send more than its TASKGENIE_MAX_CONCURRENT_LLM)
 
+When TaskGenie asks an agent to summarise itself ("[Context compaction]"),
+the demo answers with a summary that carries what its scripts need, so the
+agent picks up where it was.
+
 GET /demo/stats reports requests by role, faults injected, peak concurrency
 and how many requests had to queue at the server.
 """
@@ -95,9 +99,70 @@ def _since_task(
 ) -> tuple[int, str, list[dict[str, Any]]]:
     """(assistant turns since the latest task, that task's text, messages after it)."""
     idx = max((i for i, m in enumerate(messages) if _is_task(m)), default=0)
-    after = messages[idx + 1 :]
+    after = _recall(messages[idx + 1 :])
     turns = sum(1 for m in after if m.get("role") == "assistant")
     return turns, str(messages[idx].get("content", "")), after
+
+
+# The scripts above read their progress off the history. A compaction
+# replaces most of it with a summary the agent writes -- so the demo's
+# summary carries what the scripts need (each tool call's name, id and a
+# trimmed result), and `_recall` turns it back into tool turns. A real
+# model reads its summary instead.
+_MEMORY = "[demo-memory] "
+_MEMORY_KEYS = ("agent_id", "name", "role_type", "task_handle", "status", "error")
+
+
+def _remember(after: list[dict[str, Any]]) -> str:
+    names: dict[str, str] = {}
+    calls: list[list[str]] = []
+    for m in after:
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                names[tc.get("id", "")] = (tc.get("function") or {}).get("name", "")
+        elif m.get("role") == "tool":
+            cid = str(m.get("tool_call_id", ""))
+            value = _safe_json(m.get("content"))
+            # Only what the scripts read: who was hired, which handle went
+            # to whom, how each result came back.
+            kept: dict[str, Any] = {k: value[k] for k in _MEMORY_KEYS if k in value}
+            for k, v in value.items():
+                if isinstance(v, dict) and "status" in v:
+                    kept[k] = {"status": v["status"]}
+            content = json.dumps(kept) if value else str(m.get("content", ""))[:60]
+            calls.append([cid, names.get(cid, ""), content])
+    return _MEMORY + json.dumps(calls)
+
+
+def _recall(after: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for i, m in enumerate(after):
+        text = str(m.get("content", "")) if m.get("role") == "user" else ""
+        if not (text.startswith("[archived summary") and _MEMORY in text):
+            out.append(m)
+            continue
+        raw = text.split(_MEMORY, 1)[1].split("\n", 1)[0]
+        try:
+            calls = json.loads(raw)
+        except ValueError:
+            continue
+        later = {
+            x.get("tool_call_id") for x in after[i + 1 :] if x.get("role") == "tool"
+        }
+        for cid, name, content in calls:
+            if cid in later:
+                continue  # kept verbatim after the summary
+            out.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": cid, "function": {"name": name, "arguments": "{}"}}
+                    ],
+                }
+            )
+            out.append({"role": "tool", "tool_call_id": cid, "content": content})
+    return out
 
 
 def _results(after: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -386,7 +451,7 @@ def _safe_json(text: Any) -> dict[str, Any]:
 
 def _known(messages: list[dict[str, Any]]) -> dict[str, str]:
     out = {}
-    for m in messages:
+    for m in _recall(messages):
         if m.get("role") == "tool":
             r = _safe_json(m.get("content"))
             if "agent_id" in r and "name" in r and "role_type" in r:
@@ -421,6 +486,8 @@ def _report(followup: bool = False) -> str:
 # scripts above, and neither does an `await_results` a message cut short.
 
 _MAIL_PREFIXES = ("[Message from", "[Reply from")
+# Opens TaskGenie's request for an agent to summarise its own context.
+_SELF_COMPACTION = "[Context compaction]"
 _MAIL_TOOLS = {"check_status", "message", "reply_to_user", "wait_for_messages"}
 
 
@@ -857,6 +924,10 @@ def make_app(
         "peak": 0,
         "queued_at_server": 0,
         "company_size": org.total if org else None,
+        # Agents asked to summarise themselves, and the requests that
+        # carried reasoning back in their history (see below).
+        "compactions": 0,
+        "reasoning_sent_back": 0,
     }
 
     async def models(request: web.Request) -> web.Response:
@@ -924,7 +995,22 @@ def make_app(
                 },
                 status=400,
             )
-        if who == "archivist":
+        last = messages[-1] if messages else {}
+        if any(m.get("reasoning_content") for m in messages):
+            stats["reasoning_sent_back"] += 1
+        if last.get("role") == "user" and _SELF_COMPACTION in str(last.get("content")):
+            # An agent asked to summarise its own context (TaskGenie sends
+            # its whole history plus this request).
+            stats["compactions"] += 1
+            _turns, _task, after = _since_task(messages[:-1])
+            plan = {
+                "reasoning": "What do I need to carry on? The task, what's done, what's open.",
+                "content": (
+                    f"I'm {who}; my work so far, step by step:\n" + _remember(after)
+                ),
+                "calls": [],
+            }
+        elif who == "archivist":
             plan = {
                 "content": "Earlier: the agent planned, hired and assigned work; files were written.",
                 "calls": [],

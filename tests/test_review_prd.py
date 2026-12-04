@@ -35,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from taskgenie import agent as agent_module
 from taskgenie import archivist as archivist_module
 from taskgenie.agent import Agent, _is_context_length_error
+from taskgenie.archivist import SELF_COMPACTION_MARKER
 from taskgenie.config import CONFIG
 from taskgenie.context import (
     count_tokens,
@@ -449,7 +450,12 @@ class _CountingLLM:
         # If we're acting as both the agent's LLM and the Archivist's
         # LLM, distinguish by the system prompt of message[0].
         first_sys = (messages[0].get("content") or "")[:30] if messages else ""
-        if self.summary_provider and "Archivist" in first_sys:
+        last = str(messages[-1].get("content") or "") if messages else ""
+        # The Archivist (its own system prompt), or the agent asked to
+        # summarise itself (its own history plus the compaction request).
+        if self.summary_provider and (
+            "Archivist" in first_sys or SELF_COMPACTION_MARKER in last
+        ):
             return {
                 "content": "earlier work summarised",
                 "tool_calls": [],
@@ -464,7 +470,7 @@ class _CountingLLM:
 
 async def test_pre_call_compaction_triggers_when_over_threshold(tmp_path: Path) -> None:
     """If self.messages already exceeds the threshold, agent.run() should
-    invoke the Archivist BEFORE the LLM call."""
+    compact (the agent summarising itself) BEFORE the LLM call."""
     current_org().agents.clear()
     current_org().scratch_root = str(tmp_path)
     current_org().workspace_root = str(tmp_path)

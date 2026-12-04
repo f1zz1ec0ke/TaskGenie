@@ -131,15 +131,25 @@ def _new_call_id() -> str:
     return f"call_{uuid.uuid4().hex[:24]}"
 
 
-def _reasoning_of(obj: Any) -> str | None:
-    """Reasoning text on a message or delta, if the server sends any.
+_REASONING_FIELDS = ("reasoning_content", "reasoning")
+
+
+def _reasoning_field(obj: Any) -> str | None:
+    """The field a message or delta carries reasoning text in, if any.
     LM Studio, vLLM and DeepSeek use `reasoning_content`; some llama.cpp
-    builds and OpenRouter use `reasoning`."""
-    for attr in ("reasoning_content", "reasoning"):
+    builds and OpenRouter use `reasoning`. The agent sends reasoning back
+    under the same name (see Agent._build_assistant_message)."""
+    for attr in _REASONING_FIELDS:
         val = getattr(obj, attr, None)
         if isinstance(val, str) and val:
-            return val
+            return attr
     return None
+
+
+def _reasoning_of(obj: Any) -> str | None:
+    """Reasoning text on a message or delta, if the server sends any."""
+    field = _reasoning_field(obj)
+    return getattr(obj, field) if field else None
 
 
 class _StreamAccumulator:
@@ -156,6 +166,7 @@ class _StreamAccumulator:
         self._warned = False
         self.content: list[str] = []
         self.reasoning: list[str] = []
+        self.reasoning_key: str | None = None
         self.calls: dict[int, dict[str, Any]] = {}
         self.finish_reason: str | None = None
         self.prompt_tokens = 0
@@ -189,8 +200,10 @@ class _StreamAccumulator:
         if isinstance(text, str) and text:
             self.content.append(text)
             self.emit({"type": "content", "text": text})
-        reasoning = _reasoning_of(delta)
-        if reasoning:
+        field = _reasoning_field(delta)
+        if field:
+            reasoning = getattr(delta, field)
+            self.reasoning_key = self.reasoning_key or field
             self.reasoning.append(reasoning)
             self.emit({"type": "reasoning", "text": reasoning})
         for tc in getattr(delta, "tool_calls", None) or []:
@@ -234,6 +247,7 @@ class _StreamAccumulator:
         return {
             "content": "".join(self.content),
             "reasoning": "".join(self.reasoning),
+            "reasoning_key": self.reasoning_key,
             "tool_calls": tool_calls,
             "finish_reason": self.finish_reason,
             "usage": {
@@ -251,6 +265,7 @@ def _parse_completion(resp: Any) -> dict[str, Any]:
     return {
         "content": msg.content or "",
         "reasoning": _reasoning_of(msg) or "",
+        "reasoning_key": _reasoning_field(msg),
         "tool_calls": [
             {
                 "id": tc.id or _new_call_id(),
@@ -309,11 +324,13 @@ class LMStudioClient:
     ) -> dict[str, Any]:
         """Send a chat-completion request with retry-on-transient errors.
 
-        Returns {content, reasoning, tool_calls, finish_reason, usage,
-        duration_ms, queued_ms}.
+        Returns {content, reasoning, reasoning_key (the field the server
+        sent reasoning in), tool_calls, finish_reason, usage, duration_ms,
+        queued_ms}.
 
         `lane` is the request's place in TaskGenie's queue (see
-        `scheduler`): "ceo", "manager", "system" (the Archivist),
+        `scheduler`): "ceo", "manager", "system" (the Archivist, which
+        only runs when an agent's context overflowed),
         "worker" or "background" (the narrator). `agent_id` / `label` only
         say who is waiting, for the web UI. A retry keeps its place in line.
 

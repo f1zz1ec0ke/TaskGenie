@@ -374,7 +374,10 @@ function OrgView() {
       onToggleCluster: (id) => toggleTeam(id),
     });
     window.__tgGraph = graph.current;
-    return () => graph.current.destroy();
+    return () => {
+      graph.current.destroy();
+      if (window.__tgGraph === graph.current) window.__tgGraph = null;
+    };
   }, []);
 
   useEffect(() => {
@@ -703,8 +706,11 @@ function Message({ m, i }) {
   const text = typeof m.content === "string" ? m.content : JSON.stringify(m.content);
   const long = text.length > 900;
   const label = { system: "Charter (system prompt)", user: "Instruction", assistant: "Agent", tool: "Tool result" }[m.role] || m.role;
+  // The model's reasoning, kept with its turn (see Agent._build_assistant_message).
+  const thinking = m.reasoning_content || m.reasoning || "";
   return html`<div class=${`msg msg-${m.role}`}>
     <div class="msg-head"><span>${label}</span><span class="muted">#${i}</span></div>
+    ${thinking && html`<details class="thinking"><summary>Thinking</summary><div class="pre">${thinking}</div></details>`}
     ${text && html`<div class="pre">${long && !open ? clip(text, 900) : text}</div>`}
     ${long && html`<button class="link small" onClick=${() => setOpen(!open)}>${open ? "Show less" : `Show all (${fmtCount(text.length)} chars)`}</button>`}
     ${m.tool_calls?.map((tc) => html`<div class="toolcall"><div class="tc-name">${tc.function?.name}</div><div class="pre mono small">${clip(prettyArgs(tc.function?.arguments || ""), 4000)}</div></div>`)}

@@ -33,7 +33,7 @@ Two storage zones per session:
 | `taskgenie/result.py` | `RunResult` dataclass + `to_tool_payload()` (the JSON shape parents see via `await_results`). |
 | `taskgenie/prompts.py` | System prompts for CEO / manager / worker, plus the archivist's prompt. Load-bearing for behaviour. |
 | `taskgenie/context.py` | Token counting + tool-output dumping (large tool replies spill to scratch with an in-message pointer). |
-| `taskgenie/archivist.py` | History compaction. Pure async function (no bus emits) raising `CompactionSkipped` / `CompactionTransientFailure` so the agent caller distinguishes outcomes. |
+| `taskgenie/archivist.py` | History compaction: the agent summarises itself in its own conversation (default), the Archivist only after an overflow; splices summary + fact sheet + pinned instruction. Pure async function (no bus emits) raising `CompactionSkipped` / `CompactionTransientFailure` so the agent caller distinguishes outcomes. |
 | `taskgenie/session.py` | Save / load / list. One file per agent under `agents/`, rewritten only when its fingerprint moved; `state.json` holds the session and an agent index. Atomic writes; `save_async` writes in a thread. |
 | `taskgenie/replay.py` | Rebuilding a session's `ViewModel` from `events.jsonl` without reading it all: `EventIndex` (row offsets), `view.json` checkpoints, `build_view`, `update_checkpoint`. |
 | `taskgenie/event_logger.py` | Background JSONL writer; bounded per-field truncation; `Queue.join()`-based drain. |
@@ -123,6 +123,15 @@ Two storage zones per session:
   `snapshot`: with hundreds of agents the writes take seconds. Agent
   files are only ever written under new names; `state.json` is the
   commit point. Don't write into `agents/` any other way.
+
+- **An agent's requests share one prefix.** Every request an agent
+  makes -- turns and its compaction call -- sends the same system prompt,
+  tools, model and (append-only) history, so a server's conversation
+  cache can serve it. Don't rewrite earlier messages between turns,
+  don't vary the tool list or `tool_choice` per call, and don't strip
+  the stored reasoning. Only compaction replaces history.
+  `tests/test_self_compaction.py` checks the compaction request is the
+  history plus one message.
 
 - **Waits wake for mail.** Anything an agent waits on for a long time
   (`await_results`, `wait_for_messages`) must also return when

@@ -1,5 +1,19 @@
-"""Archivist: compact an agent's message history when it's about to blow
+"""Compaction: shrink an agent's message history when it's about to blow
 the context window.
+
+Who writes the summary:
+
+  - The agent itself, in its own conversation (the default). The request
+    is exactly the agent's next request would be -- same system prompt,
+    same tools, same history -- plus one instruction message at the end.
+    A server that caches conversations has all of it already, so only the
+    instruction is read: at 800k tokens of history that's the difference
+    between ~0 s and ~50 s of prompt reading at 16k tok/s. It's the
+    agent's own call, in its own lane of the model queue.
+  - The Archivist (its own system prompt, a transcript of the middle
+    band, no tools) when the agent's request no longer fits its context
+    window -- the reactive path after a context-length error, or a
+    compaction request that overflowed. Nothing it reads is cached.
 
 Design choice: NOT a full Agent and NOT a bus event source. Pure async
 function that takes a message list and returns a compacted one. The
@@ -16,13 +30,14 @@ Lifecycle:
      would land in the about-to-be-summarised middle), and the most
      recent instruction (a later task assignment, user follow-up,
      answer, or unblock) if it would otherwise fall in the middle.
-  2. Hand the middle band to the LLM and ask for a summary. Length and
-     format are the model's call (it's told the band's size and the
-     agent's window); the harness only rejects a summary that doesn't
+  2. Ask for a summary (the agent, or the Archivist -- above). Length
+     and format are the model's call (it's told the history's size and
+     the window); the harness only rejects a summary that doesn't
      actually shrink the history (see `Agent._maybe_compact`).
-  3. Splice the summary (plus the pinned instruction, if any) in
-     between the original task and the recent band as a single
-     `[archived summary]` user message.
+  3. Splice the summary, the harness's fact sheet (running task handles,
+     the team, files written -- facts the model can't lose) and the
+     pinned instruction, if any, in between the original task and the
+     recent band as a single `[archived summary]` user message.
 
 If the LLM call fails or returns nothing useful, we return the original
 messages unchanged. Caller is responsible for not retrying forever
@@ -31,6 +46,8 @@ messages unchanged. Caller is responsible for not retrying forever
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 from taskgenie.config import CONFIG
@@ -46,6 +63,13 @@ ARCHIVED_SUMMARY_PREFIX = "[archived summary"
 PINNED_INSTRUCTION_MARKER = (
     "\n\n[most recent instruction, kept verbatim from earlier in this conversation]:\n"
 )
+FACTS_MARKER = "\n\n[fact sheet from the harness, as of this compaction]:\n"
+# Opens the instruction that asks an agent to summarise itself.
+SELF_COMPACTION_MARKER = "[Context compaction]"
+
+# The agent's own model call: its history (plus the instruction) in, the
+# reply out. Sends the agent's tools so the request matches its cache.
+InContextChat = Callable[[list[dict[str, Any]]], Awaitable[dict[str, Any]]]
 
 ARCHIVIST_SYSTEM_PROMPT = (
     "You are an Archivist. An agent's context window is filling up, so you "
@@ -90,6 +114,10 @@ class CompactionSkipped(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+class _Overflow(Exception):
+    """The agent's own compaction request didn't fit its context window."""
 
 
 class CompactionTransientFailure(Exception):
@@ -198,29 +226,21 @@ def _format_messages_for_summary(
     return "\n".join(lines)
 
 
-async def compact_messages(
-    target_name: str,
-    messages: list[dict[str, Any]],
-    keep_recent: int | None = None,
-    *,
-    agent_id: str | None = None,
-) -> list[dict[str, Any]]:
-    """Return a compacted copy of `messages`.
+@dataclass
+class _Plan:
+    """What a compaction keeps and what it replaces."""
 
-    Raises `CompactionSkipped` when the history can't be safely compacted
-    (degenerate alternation, non-user original task, not enough middle).
-    Raises `CompactionTransientFailure` when the Archivist's own LLM call
-    failed in a way that could succeed on retry. Caller distinguishes
-    these so the repeat-compact floor only advances for genuine skips.
+    system_msg: dict[str, Any]
+    original_task: dict[str, Any]
+    first_real_idx: int
+    middle: list[dict[str, Any]]
+    recent: list[dict[str, Any]]
+    pinned_text: str | None
 
-    Does NOT publish bus events; the caller (Agent) emits
-    `compaction_start` / `compaction_end` around the await so the web UI
-    can route activity to the right target agent's display.
 
-    `agent_id` only labels the Archivist's place in the model queue.
-    """
-    if keep_recent is None:
-        keep_recent = CONFIG.compact_keep_recent
+def _plan(messages: list[dict[str, Any]], keep_recent: int) -> _Plan:
+    """Split the history into kept parts and the band to summarise, or
+    raise CompactionSkipped when it can't be compacted safely."""
     # Snap keep_recent forward if the slice would dangle a tool_call_id.
     adjusted_keep = _safe_recent_keep(messages, keep_recent)
     if len(messages) <= adjusted_keep + 2:
@@ -273,10 +293,103 @@ async def compact_messages(
     pinned_text = (
         None if any(_is_instruction(m) for m in recent) else _latest_instruction(middle)
     )
+    return _Plan(system_msg, original_task, first_real_idx, middle, recent, pinned_text)
 
+
+def _splice(plan: _Plan, summary: str, *, by: str, facts: str) -> list[dict[str, Any]]:
+    """The compacted history: system prompt, original task, one summary
+    message (summary, the harness's fact sheet, the pinned instruction --
+    in that order, so the pinned text stays last for the next compaction
+    to carry forward), then the recent band verbatim."""
+    author = "written by you" if by == "self" else "written by the Archivist"
+    content = (
+        f"{ARCHIVED_SUMMARY_PREFIX} of {len(plan.middle)} earlier messages, "
+        f"{author}]: {summary}"
+    )
+    if facts:
+        content += FACTS_MARKER + facts
+    if plan.pinned_text is not None:
+        content += PINNED_INSTRUCTION_MARKER + plan.pinned_text
+    summary_msg = {"role": "user", "content": content}
+    return [plan.system_msg, plan.original_task, summary_msg, *plan.recent]
+
+
+def self_compaction_instruction(
+    messages: list[dict[str, Any]], plan: _Plan, *, retry: bool = False
+) -> str:
+    """The message appended to the agent's own conversation to ask it for
+    its summary. Never stored: only the summary is."""
+    kept = ["your system prompt", "your original task"]
+    if plan.pinned_text is not None:
+        kept.append("the most recent instruction you were given")
+    kept.append(f"your last {len(plan.recent)} messages")
+    text = (
+        f"{SELF_COMPACTION_MARKER} Your context is nearly full (about "
+        f"{count_tokens(messages):,} of {CONFIG.ctx_window_tokens:,} tokens), so "
+        "the harness is about to replace most of your history with a summary that "
+        "YOU write now. Kept verbatim: "
+        + ", ".join(kept)
+        + f". Everything else -- {len(plan.middle)} messages -- is replaced by your "
+        "summary, and you will never see it again.\n\n"
+        "Write the summary now, as plain text. Do not call any tools. Length and "
+        "format are your call: as much as you need to carry on without redoing work "
+        "or dropping commitments, and no more.\n\n"
+        "KEEP: the task and where you are with it; every instruction from the user "
+        "or your manager, with its concrete constraints and choices; key decisions "
+        "and why; files you created, changed or read (paths); what failed and what "
+        "is still open -- be honest, a summary that hides a failure misleads you "
+        "later; results of code you ran that matter, and whether it ran in your "
+        "scratch dir (exec_code) or the workspace (exec_workspace).\n"
+        "DROP: narration, tool-call JSON, long file contents (note the path), dead "
+        "ends that don't matter any more.\n\n"
+        "The harness adds a fact sheet after your summary (your running task "
+        "handles, your team, the files you wrote), so those don't need copying "
+        "exactly."
+    )
+    if retry:
+        text += (
+            "\n\nYour last reply to this called a tool or was empty. Reply with the "
+            "summary itself, as plain text, and call no tools."
+        )
+    return text
+
+
+async def _summary_in_context(
+    chat: InContextChat, messages: list[dict[str, Any]], plan: _Plan
+) -> str:
+    """Ask the agent to summarise itself, in its own conversation: the
+    request is its history plus one instruction, so a server that caches
+    conversations only reads the instruction. Raises `_Overflow` when the
+    server says the request doesn't fit (the caller falls back to the
+    Archivist), `CompactionTransientFailure` when no summary came back."""
+    for retry in (False, True):
+        instruction = self_compaction_instruction(messages, plan, retry=retry)
+        try:
+            response = await chat([*messages, {"role": "user", "content": instruction}])
+        except Exception as e:
+            if is_context_length_error(e):
+                raise _Overflow(str(e)) from e
+            raise CompactionTransientFailure(
+                f"the agent's compaction call raised: {type(e).__name__}: {e}"
+            ) from e
+        summary = (response.get("content") or "").strip()
+        if summary and not response.get("tool_calls"):
+            return summary
+    raise CompactionTransientFailure(
+        "the agent didn't write a summary (it called a tool or replied empty, twice)"
+    )
+
+
+async def _summary_by_archivist(
+    target_name: str, messages: list[dict[str, Any]], plan: _Plan, agent_id: str | None
+) -> str:
+    """The Archivist (its own prompt, no tools) summarises the middle band
+    from a transcript. Reads the band afresh: nothing comes from a cache.
+    Used when the agent's context no longer fits a request of its own."""
+    middle = plan.middle
     header = (
         f"Summarize this stretch of history (messages "
-        f"{first_real_idx + 1}-{len(messages) - adjusted_keep - 1} "
+        f"{plan.first_real_idx + 1}-{len(messages) - len(plan.recent) - 1} "
         f"of {len(messages)} for agent {target_name!r}). It is roughly "
         f"{count_tokens(middle):,} tokens; the agent's whole context window "
         f"is {CONFIG.ctx_window_tokens:,} tokens."
@@ -303,10 +416,9 @@ async def compact_messages(
 
     # First attempt: every message in full, so the archivist can keep what
     # matters from long messages (a child's report is often the most
-    # valuable thing in a manager's history). The band usually fits -- we
-    # compact at compact_at_pct of the window -- but it may not when the
-    # archivist's model has a smaller window, or on the forced compaction
-    # after a context-length error. Only then fall back to excerpts.
+    # valuable thing in a manager's history). It's only used once the
+    # agent's own context overflowed, so the band may not fit the
+    # archivist either: then fall back to excerpts.
     try:
         response = await _summarize(_format_messages_for_summary(middle))
     except Exception as e:
@@ -331,9 +443,53 @@ async def compact_messages(
     summary = (response.get("content") or "").strip()
     if not summary:
         raise CompactionTransientFailure("archivist LLM returned empty content")
+    return summary
 
-    content = f"{ARCHIVED_SUMMARY_PREFIX} of {len(middle)} earlier messages]: {summary}"
-    if pinned_text is not None:
-        content += PINNED_INSTRUCTION_MARKER + pinned_text
-    summary_msg = {"role": "user", "content": content}
-    return [system_msg, original_task, summary_msg, *recent]
+
+async def compact_messages(
+    target_name: str,
+    messages: list[dict[str, Any]],
+    keep_recent: int | None = None,
+    *,
+    agent_id: str | None = None,
+    in_context: InContextChat | None = None,
+    facts: str = "",
+    outcome: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Return a compacted copy of `messages`.
+
+    With `in_context` (the agent's own model call), the agent writes the
+    summary itself, in its own conversation -- the default, see the module
+    docstring. Without it, or when the agent's request no longer fits its
+    context window, the Archivist writes it. `facts` (the harness's fact
+    sheet) is appended to the summary either way; `outcome["by"]` says who
+    wrote it ("self" / "archivist").
+
+    Raises `CompactionSkipped` when the history can't be safely compacted
+    (degenerate alternation, non-user original task, not enough middle).
+    Raises `CompactionTransientFailure` when the model call failed in a
+    way that could succeed on retry. Caller distinguishes these so the
+    repeat-compact floor only advances for genuine skips.
+
+    Does NOT publish bus events; the caller (Agent) emits
+    `compaction_start` / `compaction_end` around the await so the web UI
+    can route activity to the right target agent's display.
+
+    `agent_id` only labels the Archivist's place in the model queue.
+    """
+    if keep_recent is None:
+        keep_recent = CONFIG.compact_keep_recent
+    plan = _plan(messages, keep_recent)
+    by = "archivist"
+    summary: str | None = None
+    if in_context is not None:
+        try:
+            summary = await _summary_in_context(in_context, messages, plan)
+            by = "self"
+        except _Overflow:
+            summary = None  # too big for a request of its own: the Archivist
+    if summary is None:
+        summary = await _summary_by_archivist(target_name, messages, plan, agent_id)
+    if outcome is not None:
+        outcome["by"] = by
+    return _splice(plan, summary, by=by, facts=facts)

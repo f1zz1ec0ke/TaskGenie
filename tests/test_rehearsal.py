@@ -21,7 +21,9 @@ from aiohttp.test_utils import TestServer
 
 from taskgenie import agent as agent_module
 from taskgenie import archivist as archivist_module
+from taskgenie.agent import Agent
 from taskgenie.llm import LMStudioClient
+from taskgenie.prompts import worker_prompt
 from taskgenie.runner import RunOptions, SessionManager
 from taskgenie.session import Session
 from tests.helpers import quiet_console
@@ -101,6 +103,8 @@ async def test_company_with_chaos_finishes_within_the_slots(tmp_path: Path) -> N
     assert sum(stats["faults"].values()) >= 5, stats["faults"]
     # TaskGenie never sent the server more than its slots.
     assert stats["peak"] <= 4 and stats["queued_at_server"] == 0, stats
+    # The model's reasoning went back with its turns.
+    assert stats["reasoning_sent_back"] > 0, stats
     files = list(session.project_dir.rglob("*.md"))
     leaves = shape.depts * shape.workers
     errored = sum(1 for a in agents.values() if a["status"] == "error")
@@ -115,9 +119,82 @@ async def test_company_with_chaos_finishes_within_the_slots(tmp_path: Path) -> N
     )
 
 
+async def test_an_agent_compacts_itself_over_http(tmp_path: Path) -> None:
+    """A worker with a long history fills its window and summarises itself
+    in its own conversation -- through the real client, queue and
+    streaming, against the demo server -- then carries on and finishes.
+    The model's reasoning goes back with its turns."""
+    demo = _demo_module()
+    server = TestServer(demo.make_app(0, False, True, company=20))
+    await server.start_server()
+    url = f"http://{server.host}:{server.port}/v1"
+    with isolated(
+        tmp_path,
+        base_url=url,
+        api_key="x",
+        model="demo",
+        stream=True,
+        ctx_window_tokens=7400,
+    ):
+        client = LMStudioClient()
+        saved_archivist = archivist_module.LLM
+        agent_module.LLM = client
+        archivist_module.LLM = client
+        try:
+            worker = Agent(
+                name="Dept1W1",
+                role_type="worker",
+                system_prompt=worker_prompt(
+                    "Dept1W1", "Dept1", "Write the Dept1 notes."
+                ),
+            )
+            # An earlier assignment and thirty turns of reading notes.
+            worker.messages.append({"role": "user", "content": "Read the old notes."})
+            for i in range(30):
+                worker.messages.append(
+                    {
+                        "role": "assistant",
+                        "content": f"Reading part {i}.",
+                        "tool_calls": [
+                            {
+                                "id": f"r{i}",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": f'{{"path": "notes-{i}.md"}}',
+                                },
+                            }
+                        ],
+                    }
+                )
+                worker.messages.append(
+                    {"role": "tool", "tool_call_id": f"r{i}", "content": "z" * 600}
+                )
+            result = await worker.run("Deliver the Dept1W1 part of: rehearse")
+        finally:
+            archivist_module.LLM = saved_archivist
+        async with aiohttp.ClientSession() as http:
+            stats_url = f"http://{server.host}:{server.port}/demo/stats"
+            async with http.get(stats_url) as r:
+                stats = await r.json()
+    await server.close()
+    assert result.kind == "done", result
+    assert stats["compactions"] == 1, stats
+    summary = worker.messages[2]["content"]
+    assert summary.startswith("[archived summary of") and "written by you" in summary
+    assert worker.compaction_stats["count"] == 1, worker.compaction_stats
+    assert len(worker.messages) < 20, len(worker.messages)
+    assert any(m.get("reasoning_content") for m in worker.messages), "reasoning dropped"
+    print(
+        f"[an_agent_compacts_itself_over_http] OK ({len(worker.messages)} messages after)"
+    )
+
+
 def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="tg-rehearsal-"))
     asyncio.run(test_company_with_chaos_finishes_within_the_slots(root))
+    (root / "compact").mkdir()
+    asyncio.run(test_an_agent_compacts_itself_over_http(root / "compact"))
     print("\nRehearsal passed.")
     return 0
 

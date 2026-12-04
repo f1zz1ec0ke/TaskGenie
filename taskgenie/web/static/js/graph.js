@@ -237,6 +237,9 @@ export class OrgGraph {
   }
 
   destroy() {
+    // Anything still scheduled (a refit on the next frame, a store update
+    // in flight) must find the graph gone, not call a destroyed Cytoscape.
+    this.destroyed = true;
     clearInterval(this.pulseTimer);
     clearTimeout(this.fitTimer);
     this.resizeObserver.disconnect();
@@ -245,6 +248,7 @@ export class OrgGraph {
   }
 
   restyle() {
+    if (this.destroyed) return;
     this.cy.style(stylesheet());
     this.lastColorKey = null;
   }
@@ -294,6 +298,7 @@ export class OrgGraph {
   }
 
   fit(animate = true) {
+    if (this.destroyed) return;
     this.autoFit = true;
     const cy = this.cy;
     const eles = cy.elements();
@@ -320,6 +325,7 @@ export class OrgGraph {
   }
 
   focus(agentId) {
+    if (this.destroyed) return;
     const node = this._shownNode(agentId);
     if (!node.length) return;
     this.autoFit = false;
@@ -365,6 +371,7 @@ export class OrgGraph {
    *        selected, showFired, showWaits, collapsed: Set}
    */
   sync(agents, opts) {
+    if (this.destroyed) return;
     const cy = this.cy;
     const colors = palette().status;
     if (opts.rootId !== this.rootId) {

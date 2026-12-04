@@ -718,15 +718,12 @@ class ViewModel:
             return
         before = data.get("before_messages", 0)
         tokens = data.get("before_tokens", 0)
-        self._activity(
-            view,
-            "compaction",
-            f"archivist: compacting {before} messages (~{tokens:,} tokens)",
-            event.ts,
-        )
-        self._log(
-            event, "compaction", f"{view.name}: archivist compacting {before} messages"
-        )
+        if data.get("mode") == "self":
+            doing = f"summarising its own context: {before} messages"
+        else:
+            doing = f"archivist compacting {before} messages"
+        self._activity(view, "compaction", f"{doing} (~{tokens:,} tokens)", event.ts)
+        self._log(event, "compaction", f"{view.name}: {doing}")
 
     def _on_compaction_end(self, event: Event, data: dict[str, Any]) -> None:
         view = self._view(event)
@@ -743,8 +740,13 @@ class ViewModel:
             view.compaction_count += 1
             view.compaction_messages_compacted += max(0, before - after)
             view.compaction_tokens_saved += max(0, before_tok - after_tok)
+            who = (
+                "compacted itself"
+                if data.get("by") == "self"
+                else "archivist compacted"
+            )
             text = (
-                f"archivist: compacted {before}→{after} messages "
+                f"{who}: {before}→{after} messages "
                 f"({before_tok:,}→{after_tok:,} tokens, {secs:.1f}s)"
             )
             self._log(event, "compaction", f"{view.name}: {text}", "success")
@@ -754,7 +756,7 @@ class ViewModel:
                 view.compaction_failed += 1
             else:
                 view.compaction_skipped += 1
-            text = f"archivist: compaction skipped ({secs:.1f}s): {trunc(reason, 100)}"
+            text = f"compaction skipped ({secs:.1f}s): {trunc(reason, 100)}"
             self._log(event, "compaction", f"{view.name}: {text}", "warn")
         self._activity(view, "compaction", text, event.ts)
 
