@@ -295,7 +295,16 @@ class WebApp:
     async def _agent(self, request: web.Request) -> web.Response:
         aid = request.match_info["aid"]
         sid = request.query.get("session") or None
-        active = self._live(sid)
+        # `until`: the agent as it was after that many events (a replay --
+        # of a running session too, so this comes before the live answer).
+        until_raw = request.query.get("until")
+        until = None
+        if until_raw not in (None, ""):
+            try:
+                until = max(0, int(until_raw))
+            except ValueError as e:
+                raise web.HTTPBadRequest(text="until must be an integer") from e
+        active = self._live(sid) if until is None else None
         if active is not None and active.org is not None and aid in active.org.agents:
             agent = active.org.agents[aid]
             vm = self.hub.view(active.session_id)
@@ -312,10 +321,12 @@ class WebApp:
             return web.json_response(detail, dumps=_dumps)
         session = self._session(sid)
         saved = session.load_agent(aid)
-        vm = await asyncio.to_thread(self._replay, session)
+        vm = await asyncio.to_thread(self._replay, session, until)
         replayed = vm.agent_detail(aid)
         if saved is None and replayed is None:
             raise web.HTTPNotFound(text="no such agent")
+        if until is not None and replayed is None:
+            raise web.HTTPNotFound(text="not hired yet at this point of the replay")
         past: dict[str, Any] = replayed or {
             "id": aid,
             "name": (saved or {}).get("name", aid),
@@ -326,8 +337,9 @@ class WebApp:
                 messages=saved.get("messages", []),
                 compaction_stats=saved.get("compaction_stats", {}),
                 inbox=saved.get("inbox", []),
-                status=saved.get("status", past.get("status")),
             )
+            if until is None:  # the saved status is the end state
+                past["status"] = saved.get("status", past.get("status"))
         past["live"] = False
         return web.json_response(past, dumps=_dumps)
 

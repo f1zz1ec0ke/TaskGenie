@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import posixpath
+import re
 import time
 import uuid
 from typing import Any, Literal
@@ -100,6 +101,12 @@ _WRITE_TOOLS = {
 }
 
 
+def _slug(name: str) -> str:
+    """A filesystem- and URL-safe form of an agent name, for its id."""
+    slug = re.sub(r"[^A-Za-z0-9_]+", "-", name).strip("-")[:40].strip("-")
+    return slug or "agent"
+
+
 def _norm_rel(path: str) -> str:
     return posixpath.normpath(path.replace("\\", "/")).lstrip("/")
 
@@ -151,7 +158,9 @@ class Agent:
         if org is None:
             org = parent.org if parent is not None else current_org()
         self.org: Org = org
-        self.id = agent_id or f"{name}-{uuid.uuid4().hex[:6]}"
+        # The id names the agent's scratch dir and files: built from a safe
+        # slug of the name the model chose, never the raw name.
+        self.id = agent_id or f"{_slug(name)}-{uuid.uuid4().hex[:6]}"
         self.name = name
         self.role_type: RoleType = role_type
         self.system_prompt = system_prompt
@@ -471,7 +480,13 @@ class Agent:
         """State that only lives while the process runs (not saved)."""
         self.side_tasks: set[asyncio.Task[Any]] = set()  # reply runs
         self._mail_event: asyncio.Event | None = None
-        self._in_reply_run = False
+        # The one run of this agent that's scheduled or running (assigned
+        # work, or an answer to a message), claimed the moment it's
+        # created -- before its first line runs -- so nothing can start a
+        # second run of the same agent in the meantime. (The CEO's runs
+        # come from the session runner and show as status 'working'.)
+        self._run_task: asyncio.Task[Any] | None = None
+        self._run_answering = False
         self.current_task = ""
         self.status_since = time.time()
         # (tool, when, short args) of the last tool call; for check_status
@@ -721,13 +736,28 @@ class Agent:
     # still be awaitable.
     _TERMINAL_KINDS = frozenset({"done", "error", "exhausted"})
 
-    async def run(self, task: str) -> RunResult:
-        """Execute the agent loop: narrate, call LLM, dispatch tools, repeat until terminal."""
+    async def run(self, task: str, *, answering: bool = False) -> RunResult:
+        """Execute the agent loop: narrate, call LLM, dispatch tools, repeat until terminal.
+
+        `answering`: a short run to answer a message while the agent is
+        between assignments (see `_start_reply_run`). Afterwards the agent
+        is back where it was -- same status and task -- and the work its
+        team still has running is left alone (no drain)."""
         logger.debug(f"Agent {self.name} starting run")
+        before = (self.status, self.current_task)
         self.messages.append({"role": "user", "content": task})
         self.current_task = task
         self._set_status("working", task=task)
+        if answering:
+            try:
+                return await self._run_body(drain=False)
+            finally:
+                if self.status != "fired":
+                    self.current_task = before[1]
+                    self._set_status(before[0])
+        return await self._run_body()
 
+    async def _run_body(self, *, drain: bool = True) -> RunResult:
         result: RunResult | None = None
         try:
             result = await self._run_loop()
@@ -759,7 +789,7 @@ class Agent:
             # blocked) leave child tasks alive so the next run() can
             # await them. result is None iff an exception is propagating;
             # treat that as terminal too (the agent isn't coming back).
-            if result is None or result.kind in self._TERMINAL_KINDS:
+            if drain and (result is None or result.kind in self._TERMINAL_KINDS):
                 await self._drain_pending_assignments()
 
     async def _call_llm(
@@ -901,7 +931,28 @@ class Agent:
             t.cancel()
 
     def _busy(self) -> bool:
-        return self.status == "working" or self._in_reply_run
+        owned = self._run_task is not None and not self._run_task.done()
+        return owned or self.status == "working"
+
+    @property
+    def _in_reply_run(self) -> bool:
+        return (
+            self._run_answering
+            and self._run_task is not None
+            and not self._run_task.done()
+        )
+
+    def _own_run(self, task: asyncio.Task[Any], *, answering: bool = False) -> None:
+        """Make `task` this agent's run (see `_run_task`)."""
+        self._run_task = task
+        self._run_answering = answering
+
+        def release(done: asyncio.Task[Any]) -> None:
+            if self._run_task is done:
+                self._run_task = None
+                self._run_answering = False
+
+        task.add_done_callback(release)
 
     def _wake(self) -> None:
         if self._mail_event is None:
@@ -924,12 +975,11 @@ class Agent:
             "if you must), then call `complete`: your report is sent back to them "
             "as your reply. Keep it short."
         )
-        self._in_reply_run = True
 
         async def answer() -> None:
             stopped = False
             try:
-                result = await self.run(prompt)
+                result = await self.run(prompt, answering=True)
                 text = result.report or result.reason or result.error or "(no answer)"
             except asyncio.CancelledError:
                 # Fired (or the session is stopping): the sender still
@@ -938,8 +988,6 @@ class Agent:
                 text = f"(stopped before answering: {self.name} is {self.status})"
             except Exception as e:  # noqa: BLE001 -- the sender still hears back
                 text = f"(couldn't answer: {type(e).__name__}: {e})"
-            finally:
-                self._in_reply_run = False
             self._emit(
                 "mail", to_id=sender.id, to_name=sender.name, text=text, reply=True
             )
@@ -950,8 +998,11 @@ class Agent:
         task = asyncio.get_running_loop().create_task(
             answer(), name=f"reply-{self.name}"
         )
+        self._own_run(task, answering=True)
         self.side_tasks.add(task)
         task.add_done_callback(self.side_tasks.discard)
+        # The message is being read now (it's the run's prompt, not mail).
+        self._emit("mail_read", count=1)
 
     def _mail_label(self, entry: dict[str, Any]) -> str:
         """How a piece of mail introduces itself in the history."""
@@ -1341,8 +1392,21 @@ class Agent:
                 name = tc["name"]
                 try:
                     args = json.loads(tc["arguments"]) if tc["arguments"] else {}
-                except json.JSONDecodeError as e:
-                    err = f"[tool_args_error] Invalid JSON for {name}: {e}"
+                    if not isinstance(args, dict):
+                        raise TypeError(
+                            f"arguments must be a JSON object, not {type(args).__name__}"
+                        )
+                except (ValueError, TypeError) as e:  # JSONDecodeError is a ValueError
+                    # Keep valid JSON in the stored call: servers parse each
+                    # call's arguments into a dict for the chat template on
+                    # every later request, so a broken string left in the
+                    # history would fail all of them.
+                    self._replace_call_arguments(tc["id"], "{}")
+                    err = (
+                        f"[tool_args_error] Invalid arguments for {name}: {e}. You "
+                        f"sent: {_clip(str(tc['arguments']), 300)} -- call it again "
+                        "with a JSON object."
+                    )
                     self.messages.append(
                         {"role": "tool", "tool_call_id": tc["id"], "content": err}
                     )
@@ -1407,7 +1471,7 @@ class Agent:
                         follow_ups=self._take_follow_ups(),
                     )
 
-                if name == "ask_user":
+                if name == "ask_user" and self.role_type == "ceo":
                     question = args.get("question", "")
                     options = args.get("options", []) or []
                     qctx = args.get("context", "")
@@ -1588,6 +1652,15 @@ class Agent:
                 {"role": "tool", "tool_call_id": tc["id"], "content": content}
             )
 
+    def _replace_call_arguments(self, call_id: str, arguments: str) -> None:
+        """Rewrite one tool call's arguments in the newest assistant turn."""
+        for msg in reversed(self.messages):
+            if msg.get("role") == "assistant":
+                for call in msg.get("tool_calls") or []:
+                    if call.get("id") == call_id:
+                        call["function"]["arguments"] = arguments
+                return
+
     def _note_file_written(self, tool: str, args: dict[str, Any], result: str) -> None:
         spec = _WRITE_TOOLS.get(tool)
         if spec is None or result.startswith(("ERROR", "[")):
@@ -1624,6 +1697,14 @@ class Agent:
         return msg
 
     async def _execute_tool(self, name: str, args: dict[str, Any]) -> Any:
+        # Only the tools this agent was given: a model can name any tool,
+        # and every registered tool has a dispatcher.
+        own = {t["function"]["name"] for t in self.tools}
+        if name not in own:
+            return (
+                f"[unknown_tool] {name} is not one of your tools. "
+                f"Yours: {', '.join(sorted(own))}."
+            )
         if name == "hire":
             return self._tool_hire(**args)
         if name == "assign":
@@ -1697,7 +1778,7 @@ class Agent:
                     "moment (`wait_for_messages` wakes you when they answer)."
                 )
             }
-        if child.status == "working":
+        if child._busy():
             return {
                 "error": (
                     f"{child.name} is already running another task. "
@@ -1707,6 +1788,7 @@ class Agent:
 
         task_handle = f"task-{uuid.uuid4().hex[:6]}"
         coro_task = asyncio.create_task(child.run(task), name=task_handle)
+        child._own_run(coro_task)
         self.task_assignments[task_handle] = coro_task
         self.task_targets[task_handle] = child.id
         self._emit(
@@ -1837,7 +1919,7 @@ class Agent:
         # swapping the list underneath it would splice the old run's turns
         # into the new charter's history. Check the task too, not just the
         # status: a just-fired child is 'fired' but may still be unwinding.
-        still_running = child.status == "working" or any(
+        still_running = child._busy() or any(
             not t.done()
             for h, t in self.task_assignments.items()
             if self.task_targets.get(h) == child.id

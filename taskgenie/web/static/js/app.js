@@ -6,7 +6,8 @@ import {
 import { OrgGraph } from "./graph.js";
 import {
   api, closeReplay, isRunning, loadSessions, openReplay, queuePositions, runningSessions, selectAgent,
-  sessionQuery, sessionRunning, setPrefs, setView, socket, store, subscribe, toast, update, view, watchSession,
+  sessionQuery, sessionRunning, setPrefs, setView, setWatched, socket, store, subscribe, toast, update, view,
+  watchSession,
 } from "./store.js";
 import {
   PHASE, ROLE_LABEL, STATUS, ago, clip, fmtBytes, fmtCount, fmtDateTime, fmtDuration, fmtTime,
@@ -474,7 +475,6 @@ function closeInspector() {
     x.inspectorOpen = false;
     x.follow = false;
   });
-  socket.send({ t: "watch", agent_id: null });
 }
 
 function Inspector() {
@@ -1039,7 +1039,7 @@ function LogView() {
       (level === "all" || (level === "problems" ? e.level === "error" || e.level === "warn" : e.level === level)) &&
       (!ids || ids.has(e.agent_id)) &&
       (!needle || `${e.agent_name} ${e.text}`.toLowerCase().includes(needle))).slice(-800);
-  }, [v.log, v.log.length, q, level, scope, s.selected, v.agents]);
+  }, [v.log, v.logSeq, q, level, scope, s.selected, v.agents]);
   const selected = s.selected ? v.agents.get(s.selected) : null;
   useEffect(() => {
     if (stick && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
@@ -1299,14 +1299,16 @@ function ReplayBar() {
     if (r.playing) return update((x) => (x.replay.playing = false));
     update((x) => (x.replay.playing = true));
     const step = Math.max(1, Math.round(r.total / 120));
+    const stop = () => update((x) => x.replay && (x.replay.playing = false));
     const tick = async () => {
       if (!store.replay?.playing) return;
       const next = Math.min(store.replay.total, store.replay.until + step);
-      await openReplay(store.replay.sid, next);
-      if (next >= store.replay.total) return update((x) => x.replay && (x.replay.playing = false));
+      // A failed step stops playback (one error, not one every 350 ms).
+      if (!(await openReplay(store.replay.sid, next))) return stop();
+      if (next >= store.replay.total) return stop();
       setTimeout(tick, 350);
     };
-    if (r.until >= r.total) openReplay(r.sid, 0).then(() => setTimeout(tick, 350));
+    if (r.until >= r.total) openReplay(r.sid, 0).then((ok) => (ok ? setTimeout(tick, 350) : stop()));
     else tick();
   };
   const mark = r.marks?.reduce((best, m) => (m.i <= pos ? m : best), r.marks[0]);
@@ -1323,8 +1325,26 @@ function ReplayBar() {
 
 function MobileNav() {
   const s = useStore();
-  const items = [["chat", "Chat"], ["org", "Org"], ["log", "Log"], ["files", "Files"], ["sessions", "More"]];
-  return html`<nav class="mobilenav">${items.map(([id, label]) => html`<button class=${s.view === id ? "on" : ""} onClick=${() => setView(id)}>${label}</button>`)}</nav>`;
+  const [more, setMore] = useState(false);
+  const items = [["chat", "Chat"], ["org", "Org"], ["log", "Log"], ["files", "Files"]];
+  // Everything else (Story, Stats, Report, Sessions) lives under More.
+  const rest = VIEWS.filter(([id]) => !items.some(([i]) => i === id));
+  const inRest = rest.some(([id]) => id === s.view);
+  useEffect(() => {
+    if (!more) return undefined;
+    const onDoc = (e) => !e.target.closest(".mobilenav") && setMore(false);
+    document.addEventListener("click", onDoc);
+    return () => document.removeEventListener("click", onDoc);
+  }, [more]);
+  const go = (id) => {
+    setMore(false);
+    setView(id);
+  };
+  return html`<nav class="mobilenav">
+    ${more && html`<div class="menu more-menu" role="menu">${rest.map(([id, label]) => html`<button role="menuitem" class=${s.view === id ? "on" : ""} onClick=${() => go(id)}>${label}</button>`)}</div>`}
+    ${items.map(([id, label]) => html`<button class=${s.view === id ? "on" : ""} onClick=${() => go(id)}>${label}</button>`)}
+    <button class=${inRest ? "on" : ""} aria-haspopup="menu" aria-expanded=${more} onClick=${() => setMore(!more)}>${inRest ? rest.find(([id]) => id === s.view)[1] : "More"} ▴</button>
+  </nav>`;
 }
 
 function App() {
@@ -1383,6 +1403,10 @@ function App() {
   // (Follow alone would keep it open).
   const showInspector = !!view().session && !!s.selected && view().agents.has(s.selected)
     && (s.view !== "chat" || s.inspectorOpen);
+  // Stream the inspected agent's details and tokens only while it's on
+  // screen (on phones the inspector is a sheet that has to be opened).
+  const watchTarget = showInspector && !s.replay && (!small || s.inspectorOpen) ? s.selected : null;
+  useEffect(() => setWatched(watchTarget), [watchTarget]);
   const mainView = {
     chat: ChatView, org: OrgView, log: LogView, files: FilesView, story: StoryView, stats: StatsView, report: ReportView, sessions: SessionsView,
   }[s.view] || ChatView;

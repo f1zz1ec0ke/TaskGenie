@@ -240,6 +240,7 @@ def render_panel(stats: RunStats):
     from rich.console import Group
     from rich.panel import Panel
     from rich.table import Table
+    from rich.text import Text
 
     role_counts: Counter[str] = Counter(a.role_type for a in stats.agents.values())
     role_summary = ", ".join(f"{n} {r}" for r, n in sorted(role_counts.items()))
@@ -312,15 +313,17 @@ def render_panel(stats: RunStats):
         blocker_text = ""
         if agent.blocker:
             blocker_text = f"{agent.blocker.get('needs', '')[:60]}".strip()
+        # Names, tool names and blocker text come from the model: plain
+        # Text, never parsed as Rich markup ("needs [/data/in.csv]").
         per_agent.add_row(
-            agent.name,
+            Text(agent.name),
             agent.role_type,
-            f"[{style}]{agent.status}[/]",
+            Text(agent.status, style=style),
             str(agent.turns),
             str(agent.llm_calls),
             f"{fmt_count(agent.prompt_tokens)}/{fmt_count(agent.completion_tokens)}",
-            top_tools,
-            blocker_text or "—",
+            Text(top_tools),
+            Text(blocker_text or "—"),
         )
 
     return Panel(

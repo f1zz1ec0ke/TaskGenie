@@ -84,14 +84,24 @@ class Connection:
         self.writer: asyncio.Task[None] | None = None
 
     def send(self, msg: dict[str, Any]) -> None:
-        if self.needs_resync:
+        ack = msg.get("t") == "ack"
+        if self.needs_resync and not ack:
             return  # a snapshot is coming; don't queue patches it supersedes
+        data = json.dumps(msg, default=str)
         try:
-            self.out.put_nowait(json.dumps(msg, default=str))
+            self.out.put_nowait(data)
         except asyncio.QueueFull:
+            # Drop the queued updates (the snapshot replaces them) but keep
+            # replies to commands: the browser is waiting on those, and a
+            # command that ran but never answered invites a retry.
             self.needs_resync = True
+            kept = []
             while not self.out.empty():
-                self.out.get_nowait()
+                queued = self.out.get_nowait()
+                if queued.startswith('{"t": "ack"'):
+                    kept.append(queued)
+            for queued in [*kept, data] if ack else kept:
+                self.out.put_nowait(queued)
 
     async def write_loop(self) -> None:
         while True:
@@ -360,7 +370,9 @@ class WebHub:
                 conn.needs_resync = False
                 if conn.session_id not in snapshots:
                     snapshots[conn.session_id] = self.snapshot_message(conn.session_id)
-                conn.send(snapshots[conn.session_id])
+                conn.send(
+                    {**snapshots[conn.session_id], "pinned": not conn.follow_latest}
+                )
                 conn.live = []
                 if conn.watching:
                     self._send_watch_state(conn)
@@ -556,7 +568,7 @@ class WebHub:
             if not valid_session_id(sid):
                 raise CommandError("Invalid session id.")
             try:
-                active = self.manager.resume(sid)
+                active = await self.manager.resume_async(sid)
             except (RuntimeError, ValueError, FileNotFoundError) as e:
                 raise CommandError(str(e)) from e
             self._show(conn, active.session_id)

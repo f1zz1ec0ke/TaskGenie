@@ -179,6 +179,8 @@ async def test_a_tool_call_instead_of_a_summary_is_asked_again() -> None:
     }
     llm = RecordingLLM(tool_call, {"content": "The summary."})
     restore = _install(llm)
+    saved_archivist = archivist_module.LLM
+    archivist_module.LLM = RecordingLLM()  # the first part must not reach it
     try:
         w = _worker()
         history = copy.deepcopy(w.messages)
@@ -190,14 +192,22 @@ async def test_a_tool_call_instead_of_a_summary_is_asked_again() -> None:
         )
         assert "called a tool or was empty" in second["messages"][-1]["content"]
         assert "The summary." in w.messages[2]["content"]
-        # Twice no summary: a transient failure, history kept, retried later.
+        # Twice no summary: the Archivist writes it, rather than the agent
+        # being asked again (twice) on every later turn.
         llm.replies = [tool_call, {"content": ""}]
+        archivist_llm = RecordingLLM({"content": "The Archivist's summary."})
+        archivist_module.LLM = archivist_llm
         w2 = _worker()
-        before = copy.deepcopy(w2.messages)
         with _SmallWindow():
-            assert not await w2._maybe_compact()
-        assert w2.messages == before and w2.compaction_stats["failed"] == 1
+            assert await w2._maybe_compact()
+        assert len(archivist_llm.calls) == 1
+        assert (
+            "written by the Archivist]: The Archivist's summary."
+            in w2.messages[2]["content"]
+        )
+        assert w2.compaction_stats["count"] == 1 and w2.compaction_stats["failed"] == 0
     finally:
+        archivist_module.LLM = saved_archivist
         restore()
     print("[a_tool_call_instead_of_a_summary_is_asked_again] OK")
 

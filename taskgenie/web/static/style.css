@@ -467,8 +467,13 @@ pre.code { background: var(--code-bg); padding: 12px; border-radius: 8px; overfl
   .prompt { width: 100%; margin: 0; border-radius: 16px 16px 0 0; max-height: 62%; box-shadow: 0 -6px 20px rgba(0,0,0,0.12); }
   .prompt-pill { margin: 6px auto; }
   .mobilenav { display: flex; background: var(--panel); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
-  .mobilenav button { flex: 1; padding: 12px 4px; background: none; border: none; color: var(--muted); font: inherit; font-size: 13px; }
-  .mobilenav button.on { color: var(--accent); font-weight: 600; }
+  .mobilenav > button { flex: 1; padding: 12px 4px; background: none; border: none; color: var(--muted); font: inherit; font-size: 13px; }
+  .mobilenav > button.on { color: var(--accent); font-weight: 600; }
+  .mobilenav { position: relative; }
+  .more-menu { top: auto; bottom: calc(100% + 6px); right: 8px; min-width: 180px; z-index: 40; }
+  .more-menu button.on { color: var(--accent); font-weight: 600; }
+  /* The session menu can't hang off its button on a narrow screen. */
+  .switcher-menu { position: fixed; top: 56px; left: 8px; right: 8px; min-width: 0; max-width: none; z-index: 30; }
   .files { grid-template-columns: 1fr; }
   .files .preview { display: none; }
   .files.has-sel .filelist { display: none; }

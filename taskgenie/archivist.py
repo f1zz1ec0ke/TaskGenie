@@ -120,6 +120,12 @@ class _Overflow(Exception):
     """The agent's own compaction request didn't fit its context window."""
 
 
+class _NoSummary(Exception):
+    """Asked twice, the agent answered with a tool call or nothing. A model
+    that does it twice will likely keep doing it, so the Archivist writes
+    the summary instead of the harness asking again every turn."""
+
+
 class CompactionTransientFailure(Exception):
     """Raised by `compact_messages` when the Archivist's LLM call failed
     in a way that COULD succeed on retry (network, rate limit, empty
@@ -360,8 +366,9 @@ async def _summary_in_context(
     """Ask the agent to summarise itself, in its own conversation: the
     request is its history plus one instruction, so a server that caches
     conversations only reads the instruction. Raises `_Overflow` when the
-    server says the request doesn't fit (the caller falls back to the
-    Archivist), `CompactionTransientFailure` when no summary came back."""
+    server says the request doesn't fit and `_NoSummary` when no summary
+    came back (the caller falls back to the Archivist for both), and
+    `CompactionTransientFailure` when the call itself failed."""
     for retry in (False, True):
         instruction = self_compaction_instruction(messages, plan, retry=retry)
         try:
@@ -375,9 +382,7 @@ async def _summary_in_context(
         summary = (response.get("content") or "").strip()
         if summary and not response.get("tool_calls"):
             return summary
-    raise CompactionTransientFailure(
-        "the agent didn't write a summary (it called a tool or replied empty, twice)"
-    )
+    raise _NoSummary("the agent called a tool or replied empty, twice")
 
 
 async def _summary_by_archivist(
@@ -486,8 +491,10 @@ async def compact_messages(
         try:
             summary = await _summary_in_context(in_context, messages, plan)
             by = "self"
-        except _Overflow:
-            summary = None  # too big for a request of its own: the Archivist
+        except (_Overflow, _NoSummary):
+            # Too big for a request of its own, or it won't summarise:
+            # the Archivist writes it.
+            summary = None
     if summary is None:
         summary = await _summary_by_archivist(target_name, messages, plan, agent_id)
     if outcome is not None:

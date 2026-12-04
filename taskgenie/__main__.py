@@ -325,10 +325,10 @@ def _list_sessions(filter_text: str | None = None) -> int:
             r["session_id"],
             r["started_at"],
             duration,
-            f"[{style}]{status}[/]",
+            Text(status, style=style),
             str(agent_count) if agent_count else "-",
             token_str,
-            r["task"],
+            Text(r["task"]),  # the user's text: not Rich markup
         )
     console.print(table)
     return 0
@@ -414,10 +414,12 @@ def _show_tree(session_id: str) -> int:
         console.print("[red]Cannot determine root agent.[/]")
         return 1
 
-    def _label(a: dict) -> str:
-        return (
-            f"[bold]{a.get('name', '?')}[/]  "
-            f"[dim]{a.get('role_type', '?')}/{a.get('status', '?')}[/]"
+    def _label(a: dict) -> Text:
+        # Agent names come from the model: plain Text, not Rich markup.
+        return Text.assemble(
+            (str(a.get("name", "?")), "bold"),
+            "  ",
+            (f"{a.get('role_type', '?')}/{a.get('status', '?')}", "dim"),
         )
 
     rtree = RTree(_label(root_data))

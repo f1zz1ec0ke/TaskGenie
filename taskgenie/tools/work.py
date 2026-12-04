@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import hashlib
 import logging
 import os
 import re
@@ -1016,11 +1017,46 @@ def _kill_proc_tree(proc: asyncio.subprocess.Process, on_posix: bool) -> None:
         pass
 
 
+def _is_wsl_launcher(path: str) -> bool:
+    """WSL's bash.exe (in the Windows dir, or the WindowsApps alias) runs
+    the snippet inside a Linux VM, without our scrubbed environment."""
+    full = os.path.normcase(os.path.abspath(path))
+    windows = os.path.normcase(os.environ.get("SystemRoot", r"C:\Windows"))
+    return full.startswith(os.path.join(windows, "")) or "windowsapps" in full
+
+
+def _find_shell() -> str | None:
+    if os.name != "nt":
+        return shutil.which("bash") or shutil.which("sh")
+    # Git for Windows' bash: on PATH, next to git.exe, or where it installs.
+    candidates = [shutil.which("bash")]
+    git = shutil.which("git")
+    if git:
+        for up in Path(git).resolve().parents[:3]:
+            candidates += [
+                str(up / "bin" / "bash.exe"),
+                str(up / "usr" / "bin" / "bash.exe"),
+            ]
+    for var, sub in (
+        ("ProgramFiles", "Git"),
+        ("ProgramW6432", "Git"),
+        ("LOCALAPPDATA", os.path.join("Programs", "Git")),
+    ):
+        base = os.environ.get(var)
+        if base:
+            candidates.append(os.path.join(base, sub, "bin", "bash.exe"))
+    candidates.append(shutil.which("sh"))
+    for found in candidates:
+        if found and os.path.isfile(found) and not _is_wsl_launcher(found):
+            return found
+    return None
+
+
 def _resolve_argv(language: str, code: str) -> list[str] | None:
     if language == "python":
         return [sys.executable, "-c", code]
     if language == "shell":
-        shell = shutil.which("bash") or shutil.which("sh")
+        shell = _find_shell()
         if shell:
             return [shell, "-c", code]
         if os.name == "nt":
@@ -1113,8 +1149,15 @@ async def _exec_workspace(agent: Any, args: dict[str, Any]) -> str:
 
 
 def scratch_for(agent_id: str, root: str | None = None) -> str:
+    """The agent's private scratch dir, always directly inside `root`. New
+    ids are already safe (see Agent.__init__); an id from an older session
+    that isn't becomes a safe name plus a hash of the id."""
     base = root or str(CONFIG.scratch_dir)
-    path = os.path.join(base, agent_id)
+    name = agent_id
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", agent_id):
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "_", agent_id).strip("_")[:40] or "agent"
+        name = f"{safe}-{hashlib.sha256(agent_id.encode('utf-8')).hexdigest()[:8]}"
+    path = os.path.join(base, name)
     os.makedirs(path, exist_ok=True)
     return path
 

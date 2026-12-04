@@ -16,7 +16,11 @@ export const store = {
   session: null, // live session (without agents/log)
   agents: new Map(), // live agents by id
   log: [],
+  // Bumped on every change to `log`: at its cap the array keeps the same
+  // identity and length, so views memoising on it need this.
+  logSeq: 0,
   chat: [], // the conversation with the CEO (live session)
+  pinned: null, // the session this tab stays on (see onSnapshot)
   live: new Set(), // agent ids currently asking the model (queued or generating)
   sched: null, // the model queue: {slots, reserved, running, waiting, queue: [...]}
   selected: null,
@@ -68,6 +72,7 @@ export function view() {
       session: snap,
       agents: store.replay.agents,
       log: snap.log || [],
+      logSeq: 0,
       chat: snap.chat || [],
       live: new Set(),
     };
@@ -77,6 +82,7 @@ export function view() {
     session: store.session,
     agents: store.agents,
     log: store.log,
+    logSeq: store.logSeq,
     chat: store.chat,
     live: store.live,
   };
@@ -100,6 +106,16 @@ export function sessionRunning() {
 export function sessionQuery() {
   const sid = store.replay?.sid || store.session?.session_id;
   return sid ? `session=${encodeURIComponent(sid)}` : "";
+}
+
+// The agent whose details and live tokens this tab receives: only one the
+// inspector is actually showing (see App), so Follow mode on a view
+// without the inspector doesn't stream an agent nobody looks at.
+let watched = null;
+export function setWatched(id) {
+  if (id === watched) return;
+  watched = id;
+  socket.send({ t: "watch", agent_id: id });
 }
 
 /** Show another running session in this tab (null: follow the newest). */
@@ -139,7 +155,10 @@ class Socket {
     ws.onopen = () => {
       this.backoff = 500;
       update((s) => (s.conn = "open"));
-      if (store.selected && !store.replay) this.send({ t: "watch", agent_id: store.selected });
+      // A reconnect starts on the newest session: go back to the one this
+      // tab was showing (the next message typed must reach the same CEO).
+      if (store.pinned) this.send({ t: "watch_session", session_id: store.pinned });
+      if (watched) this.send({ t: "watch", agent_id: watched });
     };
     ws.onmessage = (ev) => {
       let msg;
@@ -269,16 +288,25 @@ function onSnapshot(msg) {
       s.session = rest;
       s.agents = new Map(Object.entries(agents || {}));
       s.log = (log || []).slice(-LOG_CAP);
+      s.logSeq += 1;
       s.chat = (chat || []).slice(-CHAT_CAP);
     } else {
       s.session = null;
       s.agents = new Map();
       s.log = [];
+      s.logSeq += 1;
       s.chat = [];
     }
     s.live = new Set(msg.live || []);
     s.sched = msg.sched || null;
-    if (newSession) {
+    // The session this tab is pinned to (picked, started or resumed here),
+    // or null when it follows the newest one.
+    s.pinned = msg.pinned ? s.session?.session_id || null : null;
+    // While a replay is open the selection is one of the replay's agents:
+    // live snapshots leave it alone.
+    if (s.replay) {
+      // nothing to reset
+    } else if (newSession) {
       s.selected = null;
       s.detail = null;
       s.gen = null;
@@ -306,6 +334,7 @@ function onPatch(msg) {
     if (msg.log?.length) {
       s.log.push(...msg.log);
       if (s.log.length > LOG_CAP) s.log.splice(0, s.log.length - LOG_CAP);
+      s.logSeq += 1;
       for (const e of msg.log) if (e.kind === "notice") toast(e.text, e.level === "warn" ? "warn" : "info", s);
     }
     // In a replay the inspector shows the replayed agent, not live activity.
@@ -397,23 +426,25 @@ export function selectAgent(id, opts = {}) {
   };
   if (opts.inPlace) apply(opts.inPlace);
   else update(apply);
-  if (store.replay) {
-    if (id) loadReplayDetail(id);
-  } else {
-    socket.send({ t: "watch", agent_id: id });
-  }
+  if (store.replay && id) loadReplayDetail(id);
 }
 
 async function loadReplayDetail(id) {
+  // The agent as it was at the scrub position, not at the end.
+  const { sid, until } = store.replay;
   try {
-    const detail = await api(`/api/agents/${encodeURIComponent(id)}?session=${encodeURIComponent(store.replay.sid)}`);
+    const detail = await api(`/api/agents/${encodeURIComponent(id)}?session=${encodeURIComponent(sid)}&until=${until}`);
     update((s) => {
-      if (s.selected === id) s.detail = detail;
+      if (s.selected === id && s.replay?.sid === sid && s.replay.until === until) s.detail = detail;
     });
   } catch (e) {
     toast(e.message, "error");
   }
 }
+
+// Bumped by every openReplay and closeReplay: a response that arrives
+// after a newer request (or after the replay was closed) is dropped.
+let replaySeq = 0;
 
 export function setView(v) {
   update((s) => {
@@ -435,12 +466,15 @@ export async function loadSessions() {
   }
 }
 
+/** Show session `sid` as it was after `until` events. Returns false if
+ * it couldn't be loaded, or a newer request replaced this one. */
 export async function openReplay(sid, until) {
+  const seq = ++replaySeq;
   try {
     const q = until === undefined ? "" : `?until=${until}`;
     const data = await api(`/api/sessions/${encodeURIComponent(sid)}/view${q}`);
+    if (seq !== replaySeq) return false;
     // Stop the live inspector stream: the replay has its own agent details.
-    if (!store.replay) socket.send({ t: "watch", agent_id: null });
     update((s) => {
       s.gen = null;
       const keepPlaying = s.replay?.sid === sid ? s.replay.playing : false;
@@ -463,12 +497,15 @@ export async function openReplay(sid, until) {
       }
     });
     if (store.selected) loadReplayDetail(store.selected);
+    return true;
   } catch (e) {
-    toast(e.message, "error");
+    if (seq === replaySeq) toast(e.message, "error");
+    return false;
   }
 }
 
 export function closeReplay() {
+  replaySeq++;
   update((s) => {
     s.replay = null;
     s.selected = null;

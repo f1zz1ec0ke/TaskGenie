@@ -706,10 +706,12 @@ class SessionRunner:
         notice = data.get("notice", "")
         while True:
             self.phase(phase)
-            reply = await self._ask(
-                "followup",
-                {**data, "notice": notice, "commands": list(FOLLOWUP_COMMANDS)},
-            )
+            reply = self._take_parked_messages()
+            if reply is None:
+                reply = await self._ask(
+                    "followup",
+                    {**data, "notice": notice, "commands": list(FOLLOWUP_COMMANDS)},
+                )
             notice = ""
             if reply is None:
                 return None
@@ -748,6 +750,18 @@ class SessionRunner:
                 self.notice(notice, "warn")
                 continue
             return text
+
+    def _take_parked_messages(self) -> str | None:
+        """What the user sent the CEO between its turn ending and this
+        prompt opening (it went to the CEO's inbox, the CEO wasn't
+        running): that's the follow-up they meant, not mail for later."""
+        mine = [m for m in self.ceo.inbox if not m.get("from_id")]
+        if not mine:
+            return None
+        self.ceo.inbox = [m for m in self.ceo.inbox if m.get("from_id")]
+        text = "\n\n".join(str(m.get("text", "")) for m in mine)
+        self.ceo._emit("user_message", text=text, delivered=True)
+        return text
 
     async def _resolve_resume(self, plan: ResumePlan) -> str | None:
         """Ask the question / guidance / follow-up a resumed session is waiting
@@ -911,6 +925,8 @@ class SessionManager:
         self.sessions: dict[str, ActiveSession] = {}
         self.latest: ActiveSession | None = None
         self._listeners: list[SessionListener] = []
+        # Sessions whose files are being read for a resume (resume_async).
+        self._resuming: set[str] = set()
 
     # -- looking up --------------------------------------------------------------
 
@@ -944,6 +960,8 @@ class SessionManager:
     def _check_capacity(self, session_id: str | None = None) -> None:
         if session_id is not None and self.is_running(session_id):
             raise RuntimeError("that session is already running")
+        if session_id is not None and session_id in self._resuming:
+            raise RuntimeError("that session is already being resumed")
         running = len(self.running())
         if running >= self.max_sessions:
             raise RuntimeError(
@@ -980,6 +998,22 @@ class SessionManager:
             if latest is None:
                 raise FileNotFoundError("no sessions to resume")
             session = latest
+        return self._resume_loaded(session)
+
+    async def resume_async(self, session_id: str) -> ActiveSession:
+        """`resume` for code on the event loop (the web UI): the session's
+        files are read in a thread -- with hundreds of agents and long
+        histories that takes seconds, which would freeze every session,
+        stream and browser in the meantime."""
+        self._check_capacity(session_id)
+        self._resuming.add(session_id)
+        try:
+            session = await asyncio.to_thread(Session.load, session_id)
+        finally:
+            self._resuming.discard(session_id)
+        return self._resume_loaded(session)
+
+    def _resume_loaded(self, session: Session) -> ActiveSession:
         self._check_capacity(session.session_id)
         if (
             session.data.ceo_id is None

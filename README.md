@@ -193,6 +193,9 @@ in `.env`):
   goes back with each turn, which templates that keep earlier turns'
   thinking need (and which keeps requests identical to what the server
   cached). Turn it off only for an API that rejects reasoning in requests.
+  If your template has a `preserve_thinking` switch (Qwen 3.6+ and Qwen 4
+  do, on by default), leave it on: with it off, every message to an agent
+  re-renders its earlier turns and the cache can't serve the request.
 
 ## Where files land
 

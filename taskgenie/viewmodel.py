@@ -250,6 +250,7 @@ class ViewModel:
         # The conversation: what the user said, the CEO's replies and
         # questions, its exchanges with the team, reports, session notes.
         self.chat: deque[dict[str, Any]] = deque(maxlen=CHAT_CAP)
+        self.chat_seq = 0  # ids for chat entries (the browser keys on them)
         self._new_chat: list[dict[str, Any]] = []
         # task handle -> the agent it was assigned to (for `waiting_on`)
         self.handles: dict[str, str] = {}
@@ -432,7 +433,8 @@ class ViewModel:
         self._new_log.append(entry)
 
     def _chat(self, event: Event, kind: str, **fields: Any) -> None:
-        entry = {"id": f"{event.ts:.6f}-{len(self.chat)}", "ts": event.ts, "kind": kind}
+        self.chat_seq += 1
+        entry = {"id": f"c{self.chat_seq}", "ts": event.ts, "kind": kind}
         entry.update(fields)
         self.chat.append(entry)
         self._new_chat.append(entry)

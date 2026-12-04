@@ -159,6 +159,11 @@ function stylesheet() {
   ];
 }
 
+/** Add or remove a class only if that changes anything. */
+function setClass(ele, cls, on) {
+  if (ele.hasClass(cls) !== on) ele.toggleClass(cls, on);
+}
+
 export class OrgGraph {
   constructor(container, { onSelect, onHover, onToggleCluster }) {
     this.container = container;
@@ -465,22 +470,25 @@ export class OrgGraph {
         if (a.paused) label = `⏸ ${label}`;
         if (a.inbox_pending) label = `${label} ✉`;
         if (collapsed) label = `${label}\n+${collapsed} in team`;
-        node.data("color", colors[a.status] || colors.idle);
+        // Only real changes: Cytoscape restyles on every write, and this
+        // runs for every agent on every update (10 times a second).
+        const color = colors[a.status] || colors.idle;
+        if (node.data("color") !== color) node.data("color", color);
         if (node.data("label") !== label) node.data("label", label);
         const queued = !!opts.queued?.has(id);
-        node.toggleClass("queued", queued && opts.live.has(id));
-        node.toggleClass("live", opts.live.has(id) && !queued);
-        node.toggleClass("paused", !!a.paused);
-        node.toggleClass("fired", a.status === "fired");
-        node.toggleClass("collapsed", !!collapsed);
-        node.toggleClass("selected", opts.selected === id);
+        setClass(node, "queued", queued && opts.live.has(id));
+        setClass(node, "live", opts.live.has(id) && !queued);
+        setClass(node, "paused", !!a.paused);
+        setClass(node, "fired", a.status === "fired");
+        setClass(node, "collapsed", !!collapsed);
+        setClass(node, "selected", opts.selected === id);
         // The selected agent is inside this collapsed team.
-        node.toggleClass("holds-selected", holder === id && opts.selected !== id);
+        setClass(node, "holds-selected", holder === id && opts.selected !== id);
         const fresh = now - (a.spawn_ts || 0) < 1.6;
-        node.toggleClass("fresh", fresh && !this.seen.has(id));
+        setClass(node, "fresh", fresh && !this.seen.has(id));
         if (!fresh) this.seen.add(id);
         const edge = cy.getElementById(`e:${id}`);
-        if (edge.length) edge.toggleClass("fired", a.status === "fired");
+        if (edge.length) setClass(edge, "fired", a.status === "fired");
         if (tree.clusters.has(id)) {
           const cluster = cy.getElementById(`c:${id}`);
           const text = clusterLabel(a, tree, agents);

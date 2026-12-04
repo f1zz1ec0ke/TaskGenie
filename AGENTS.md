@@ -41,7 +41,7 @@ Two storage zones per session:
 | `taskgenie/mcp_client.py` | MCP server subprocess management; per-call `wait_for` timeout. |
 | `taskgenie/artifacts.py` | `final.{md,html,json}` writer; project-dir `README.md` copy. |
 | `taskgenie/__main__.py` | CLI entry: argument parsing, `--list/--stats/--tree/--delete`, and `_main` wiring the session manager, prompt broker, web server and terminal together. |
-| `taskgenie/runner.py` | `SessionRunner` (one session's turn loop: CEO turn -> prompt -> artifacts -> snapshot), `SessionManager` (one session at a time, run mode and `--serve`), resume planning, `/reset`. |
+| `taskgenie/runner.py` | `SessionRunner` (one session's turn loop: CEO turn -> prompt -> artifacts -> snapshot), `SessionManager` (one session in run mode, up to `TASKGENIE_MAX_SESSIONS` in `--serve`; `resume_async` reads a session's files in a thread), resume planning, `/reset`. |
 | `taskgenie/interaction.py` | `PromptBroker` (the single open question/blocker/follow-up prompt, answered by browser or terminal) and `TerminalInput` (stdin reader thread). |
 | `taskgenie/terminal.py` | Terminal output: event lines, prompt panels, end-of-turn panels. Agent text is printed as plain `Text`, never Rich markup. |
 | `taskgenie/live.py` | `LIVE`: each agent's in-progress streamed reply (tokens never go on the bus). |
@@ -140,11 +140,19 @@ Two storage zones per session:
   work resumable (`await_results` doesn't mark `still_running` handles
   delivered). Mail is read only at the turn boundary (`_deliver_mail`).
 
-- **Reply runs only go downhill.** An idle agent woken to answer a
-  message runs in `side_tasks`; a reply never wakes anyone, and an agent
-  in a reply run may only wake its own team. Keep both rules, or two
-  agents can wake each other forever. Anything that cancels an agent's
-  tasks (fire, shutdown) must cancel `side_tasks` too.
+- **One run per agent, claimed when it's scheduled.** Start an
+  agent's run only through a task registered with `_own_run`, and check
+  `_busy()` (not `status`) before starting another: a task created this
+  turn hasn't set `status` yet. Two runs of one agent interleave their
+  messages and leave tool calls unanswered.
+
+- **Reply runs only go downhill, and leave the agent as it was.** An idle
+  agent woken to answer a message runs in `side_tasks` with
+  `run(..., answering=True)`: status and task are restored afterwards and
+  its team isn't drained. A reply never wakes anyone, and an agent in a
+  reply run may only wake its own team. Keep both rules, or two agents can
+  wake each other forever. Anything that cancels an agent's tasks (fire,
+  shutdown) must cancel `side_tasks` too.
 
 - **Never put tokens on the bus.** Streaming pieces go through
   `live.LIVE`; the bus is bounded and every bus event is written to

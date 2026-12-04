@@ -918,6 +918,9 @@ class _FakeManager:
     def resume(self, sid):
         raise FileNotFoundError(f"no session: {sid}")
 
+    async def resume_async(self, sid):
+        return self.resume(sid)
+
     async def stop(self, session_id):
         if session_id in self.sessions:
             self.sessions[session_id].running = False
