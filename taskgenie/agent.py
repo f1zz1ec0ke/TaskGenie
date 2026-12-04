@@ -163,9 +163,21 @@ def _fit_args(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | No
     schema = REGISTRY.get(name)
     if schema is None:
         return args, None
-    props = ((schema.get("function") or {}).get("parameters") or {}).get(
-        "properties"
-    ) or {}
+    params = (schema.get("function") or {}).get("parameters") or {}
+    props = params.get("properties") or {}
+    missing = [k for k in params.get("required") or [] if args.get(k) is None]
+    if missing:
+        needed = ", ".join(f"`{k}`" for k in missing)
+        if not args:
+            # Seen when a very long call (a whole file in one argument) doesn't
+            # survive the server's tool-call parsing: it arrives empty.
+            return args, (
+                f"the call arrived with no arguments, but it needs {needed}. If "
+                "it carried a long text (a whole file), it didn't come through: "
+                "send it in smaller parts (several files, or write the first part "
+                "and append the rest)"
+            )
+        return args, f"missing {needed}"
     out = dict(args)
     for key, spec in props.items():
         if key not in out or not isinstance(spec, dict):
@@ -1722,6 +1734,9 @@ class Agent:
                     )
                     self._emit("error", message=err)
                     continue
+                if name == "complete" and args.get("report") is None and content:
+                    # (The report written as the reply's text: that's fine.)
+                    args = {**args, "report": content}
                 args, problem = _fit_args(name, args)
                 if problem is not None:
                     err = (

@@ -106,6 +106,7 @@ class Smoke:
                 "PYTHONPATH": str(ROOT),
                 "PYTHONIOENCODING": "utf-8",
                 "TASKGENIE_BASE_URL": f"http://127.0.0.1:{model_port}/v1",
+                "TASKGENIE_ENV_FILE": "",  # not the checkout's .env
                 "TASKGENIE_API_KEY": "x",
                 "TASKGENIE_MODEL": "demo",
                 "TASKGENIE_MCP_CONFIG": str(self.tmp / "none.json"),

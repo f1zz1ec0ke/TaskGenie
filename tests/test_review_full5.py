@@ -472,6 +472,37 @@ def test_browsers_get_a_compact_queue(tmp_path: Path) -> None:
     print("[browsers_get_a_compact_queue] OK")
 
 
+async def test_a_call_without_its_arguments_is_explained() -> None:
+    """A long write_file call arrived empty from a real server: the agent got
+    `KeyError: 'path'` instead of being told what went missing."""
+
+    def dev(n: int, messages: list) -> dict[str, Any]:
+        if n == 0:
+            return reply(tc("w0", "write_file"))  # no arguments at all
+        if n == 1:
+            return reply(tc("w1", "write_file", path="a.txt"))  # no content
+        return reply(tc("c", "complete", report="ok"))
+
+    restore = _install(ScriptLLM({"Dev": dev}))
+    try:
+        _boss, _mgr, worker = _team()
+        result = await worker.run("write a file")
+        assert result.kind == "done", result
+        replies = [
+            str(m["content"]) for m in worker.messages if m.get("role") == "tool"
+        ]
+        assert "arrived with no arguments" in replies[0] and "`path`" in replies[0], (
+            replies[0]
+        )
+        assert "smaller parts" in replies[0]
+        assert "missing `content`" in replies[1] and "KeyError" not in replies[1], (
+            replies[1]
+        )
+    finally:
+        restore()
+    print("[a_call_without_its_arguments_is_explained] OK")
+
+
 async def _async_tests(root: Path) -> None:
     for name in ("outage", "mcp", "late"):
         (root / name).mkdir()
@@ -485,6 +516,7 @@ async def _async_tests(root: Path) -> None:
     await test_waiting_turns_dont_use_up_the_limit()
     await test_compaction_counts_are_per_assignment()
     await test_copy_from_workspace_records_on_the_loop()
+    await test_a_call_without_its_arguments_is_explained()
 
 
 def main() -> int:

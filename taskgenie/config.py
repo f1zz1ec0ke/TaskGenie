@@ -8,8 +8,12 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
-# Load .env from cwd at import time so all downstream reads see it.
-load_dotenv(Path.cwd() / ".env", override=False)
+# Load .env from cwd at import time so all downstream reads see it
+# (TASKGENIE_ENV_FILE: another file; empty: none -- the tests, so a
+# developer's .env doesn't change what they test). Set variables win.
+_ENV_FILE = os.environ.get("TASKGENIE_ENV_FILE", ".env")
+if _ENV_FILE:
+    load_dotenv(Path.cwd() / _ENV_FILE, override=False)
 
 
 def _env(key: str, default: str) -> str:

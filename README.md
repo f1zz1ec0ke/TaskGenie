@@ -249,6 +249,7 @@ full list with comments. Key vars:
 
 | var | default | meaning |
 |---|---|---|
+| `TASKGENIE_ENV_FILE` | `.env` | The settings file read at start (relative to the current directory; empty = none). Variables already set win over it |
 | `TASKGENIE_BASE_URL` | `http://localhost:1234/v1` | OpenAI-compatible endpoint |
 | `TASKGENIE_API_KEY` | `lm-studio` | Bearer token (falls back to `OPENAI_API_KEY` for OpenAI's API or the `OPENAI_BASE_URL` endpoint only) |
 | `TASKGENIE_MODEL` | (auto-detect) | Model name (empty = first model at endpoint) |

@@ -1,7 +1,8 @@
 """TaskGenie's tests (a package, so `tests.helpers` resolves even when another
 `tests` package is installed).
 
-Set before taskgenie.config is imported (a .env file doesn't override them):
+Set before taskgenie.config is imported (a .env file doesn't override them,
+and the tests don't read one: TASKGENIE_ENV_FILE is empty):
 
 - The default model endpoint is a closed port. Tests never talk to a real
   model -- they mock it, or run scripts/demo_llm.py and point the client at
@@ -19,6 +20,9 @@ import shutil
 import tempfile
 
 os.environ["TASKGENIE_BASE_URL"] = "http://127.0.0.1:9/v1"
+# No .env: a developer's settings (their server's slots, timeouts, model)
+# must not change what the tests test.
+os.environ["TASKGENIE_ENV_FILE"] = ""
 _scratch = tempfile.mkdtemp(prefix="taskgenie-tests-")
 os.environ["TASKGENIE_DATA_DIR"] = os.path.join(_scratch, "data")
 os.environ["TASKGENIE_PROJECTS_DIR"] = os.path.join(_scratch, "projects")

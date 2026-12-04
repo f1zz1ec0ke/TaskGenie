@@ -312,6 +312,9 @@ Two storage zones per session:
   tripped on this).
 - Mutating `CONFIG.data_dir` in a test: wrap in try/finally to
   restore. Otherwise within-process test pollution.
+- Tests don't read `.env` (`tests/__init__.py` sets `TASKGENIE_ENV_FILE`
+  empty; a subprocess a test starts inherits it): a developer's own
+  settings must not change what's tested.
 - Tests never talk to a real model. Mock `agent_module.LLM`, and turn
   the narrator off (`CONFIG.narrator`) in anything that starts a
   session through `SessionManager` -- it calls the configured endpoint.
