@@ -2,10 +2,13 @@
 
 Task in, working software (or research, or report) out.
 
-A 100%-local hierarchical multi-agent system. A CEO hires managers, who
-hire workers (or sub-managers), who do the actual work. Every agent is the
-same `Agent` class -- what differs is the tailored role prompt the parent
-writes when hiring them.
+"A datacenter full of agents", as a real, 100%-local harness. A CEO hires
+managers, who hire sub-managers and workers -- spec writers, builders,
+reviewers, whatever the task needs -- who do the actual work. The CEO
+delegates everything, and an org of hundreds of agents is the point, not
+an accident: TaskGenie queues the model calls, saves the agents and draws
+the org chart with that in mind. Every agent is the same `Agent` class --
+what differs is the tailored role prompt its manager writes when hiring it.
 
 You run the company by **talking to the CEO**: a chat in the web UI
 (or your terminal) where you give it the task, ask how it's going, change
@@ -21,25 +24,23 @@ the hood.
 
 ## Highlights
 
-- **Recursive hierarchy** -- CEO, manager, worker are one class with different prompts and tools.
-- **Parallel departments** -- CEO fans out independent facets to concurrent managers.
-- **Required Reviewer pattern** -- Teams hire a Reviewer; manager iterates until it signs off.
-- **Shared workspace** -- Workers write real files via `write_workspace`, modify via `edit_workspace` with conflict detection. Files land in `./TaskGenie/<project>/`.
-- **Talk to the CEO, any time** -- Ask "how's it going?" mid-run: the CEO reads its team's live status (`check_status`), messages the managers involved, and answers you in the chat. Waiting on its team doesn't stop it hearing you.
+- **Talk to the CEO, any time** -- The chat is home. Ask "how's it going?" mid-run: the CEO reads its team's live status (`check_status`), messages the managers involved, and answers you. Change the plan, answer its questions, give follow-ups -- waiting on its team doesn't stop it hearing you.
 - **Agents message each other** -- Any agent can `message` anyone below it or its own manager. A message wakes an agent that's waiting on its team; an idle one is woken just to answer.
-- **Blockers + user questions** -- Agents can `report_blocker` (propagates up) or `ask_user` (CEO only).
-- **Session persistence** -- Ctrl+C saves state; `--resume` picks up where you left off.
-- **Web UI** -- Live org chart, per-agent live generation (including model "thinking"), activity, history, files with who-wrote-what, stats, sarcastic Story Mode narrator, replay of past sessions. Works on a phone.
-- **Steer any agent** -- Message an agent (delivered at its next turn), pause it, or fire it; its manager is told.
-- **MCP tools** -- Drop a `mcp.json` and workers get external tools automatically.
-- **Context management** -- Agents compact themselves near the end of their context window: the request is their own conversation plus one instruction, so a server that caches conversations reads almost nothing new. Large tool outputs go to files. The model's reasoning stays in the history for templates that keep it.
+- **Recursive hierarchy** -- CEO, manager and worker are one class with different prompts and tools. Managers hire sub-managers as deep as the work needs.
+- **Parallel teams, real review** -- Independent work runs concurrently; teams hire a Reviewer for their deliverables and iterate until it signs off.
+- **Shared workspace** -- Workers write real files via `write_workspace`, modify via `edit_workspace` with conflict detection. Files land in `./TaskGenie/<project>/`.
 - **Its own model queue** -- Never sends your server more requests than it has slots, and serves the CEO and managers first: a lead is never stuck behind hundreds of workers.
-- **Built for big orgs** -- Several sessions at once in `--serve`; each agent saved to its own file (only the ones that changed are rewritten); event-log checkpoints keep resume and replay fast.
+- **Long-running agents** -- Agents compact themselves near the end of their context window, in their own conversation, so a server that caches conversations reads almost nothing new. A fact sheet from the harness (running tasks, team, files) rides along. Large tool outputs go to files.
+- **Built for big orgs** -- Several sessions at once in `--serve`; each agent saved to its own file (only the ones that changed are rewritten); event-log checkpoints keep resume and replay fast. Ctrl+C saves; `--resume` picks up where you left off.
+- **Web UI** -- Chat, live org chart, per-agent live generation (including the model's "thinking"), activity, history, files with who-wrote-what, stats, a sarcastic Story Mode narrator, replay of past sessions. Works on a phone.
+- **Steer any agent** -- Message an agent, pause it, or fire it (its manager is told).
+- **Blockers + questions** -- Agents `report_blocker` up the chain; only the CEO asks you (`ask_user`).
+- **MCP tools** -- Drop a `mcp.json` and workers get external tools automatically.
 
 ## Requirements
 
 - Python 3.11+
-- An OpenAI-compatible endpoint (LM Studio, vLLM, llama.cpp, etc.) with a tool-calling model loaded.
+- An OpenAI-compatible endpoint (LM Studio, vLLM, llama.cpp, etc.) with a tool-calling model loaded. Parallel slots and conversation (prefix) caching help a lot -- see [Setting it up for your server](#setting-it-up-for-your-server).
 - `npx` / `uvx` on PATH for the default MCP servers (optional but recommended).
 
 ## Install
@@ -169,6 +170,30 @@ report replaces the old one; a question ("did the tests pass?") just gets
 an answer, and the report stays. Commands: `/done`, `/status`, `/retry`,
 `/reset`, `/export`.
 
+## Setting it up for your server
+
+Four settings matter most once you point TaskGenie at a real model (all
+in `.env`):
+
+- **`TASKGENIE_MAX_CONCURRENT_LLM`** -- the number of parallel slots
+  your server runs (LM Studio: max concurrent predictions; llama.cpp:
+  `--parallel`; vLLM: `max-num-seqs`). TaskGenie never sends more than
+  that and queues the rest itself, CEO and managers first, with a quarter
+  of the slots kept for them (`TASKGENIE_PRIORITY_SLOTS`). With 8 slots,
+  2 are reserved.
+- **`TASKGENIE_CTX_WINDOW`** -- the context window your server gives each
+  conversation. Agents compact themselves at `TASKGENIE_COMPACT_AT_PCT`
+  (80%) of it.
+- **Conversation caching** -- every request an agent makes, compaction
+  included, extends the one before it, so a server that keeps each
+  conversation's cache between turns only reads what's new. Without one,
+  each turn re-reads the agent's whole history; with long windows that
+  dominates the run time.
+- **`TASKGENIE_RESEND_REASONING`** -- on by default: the model's thinking
+  goes back with each turn, which templates that keep earlier turns'
+  thinking need (and which keeps requests identical to what the server
+  cached). Turn it off only for an API that rejects reasoning in requests.
+
 ## Where files land
 
 ```
@@ -203,6 +228,10 @@ full list with comments. Key vars:
 | `TASKGENIE_WORKER_MODEL` | (none) | Override model for workers |
 | `TASKGENIE_MAX_DEPTH` | `8` | Max hierarchy depth |
 | `TASKGENIE_MAX_TURNS` | `1000` | Max LLM turns per agent |
+| `TASKGENIE_MAX_SESSION_TOKENS` | `0` | Stop a session past this many tokens in total (`0` = no limit) |
+| `TASKGENIE_CTX_WINDOW` | `128000` | Context window per agent (tokens): set it to your server's |
+| `TASKGENIE_COMPACT_AT_PCT` | `0.8` | Agents compact themselves at this fraction of the window |
+| `TASKGENIE_EXEC_TIMEOUT` | `60` | Seconds a worker's `exec_code` / `exec_workspace` may run |
 | `TASKGENIE_MAX_CONCURRENT_LLM` | `2` | Requests in flight at the model server: set it to the server's parallel slots. The rest wait in TaskGenie's queue, CEO and managers first |
 | `TASKGENIE_PRIORITY_SLOTS` | a quarter of the slots | Slots only the CEO, managers and the Archivist may use (`-1` = auto: 8 slots → 2; under 4 slots → none, and leads only go first in the queue) |
 | `TASKGENIE_RESEND_REASONING` | `true` | Send the model's reasoning back with each turn (under the field the server used). Needed by templates that keep earlier turns' thinking; turn off for an API that rejects it |
@@ -233,7 +262,9 @@ on the UI's origin).
 Everything listed above is implemented and tested. See
 [ARCHITECTURE.md](ARCHITECTURE.md) for internals.
 
-**Known limitations**: one session runs at a time per process; bus queues
-drop oldest on overflow (the web UI resyncs when that happens); MCP uses
-stdio transport only; agents interrupted by a restart are not resumed
-automatically -- the CEO is told who was interrupted and re-assigns them.
+**Known limitations**: agents interrupted by a restart are not resumed
+automatically -- the CEO is told who was interrupted and re-assigns them;
+bus queues drop oldest on overflow (the web UI resyncs when that
+happens); MCP uses stdio transport only. The scripted demo model can't
+show self-compaction succeeding: its agents never build a long enough
+history.
