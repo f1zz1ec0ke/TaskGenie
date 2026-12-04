@@ -1,8 +1,10 @@
-"""Story Mode narrator: sarcastic running commentary on the agent run.
+"""Story Mode narrator: running commentary on the agent run.
 
 A background asyncio task that periodically feeds recent events to the
-LLM and gets back 2-3 sentences of dry, sarcastic narration, published as
-`story` events that the web UI shows on its Story Mode panel.
+LLM and gets back a short narration in the session's voice -- or an
+exchange between two voices, a commentary duo (see taskgenie/voices.py) --
+published as `story` events that the web UI shows on its Story panel. A
+`narrator` event says which voices are on.
 """
 
 from __future__ import annotations
@@ -10,8 +12,11 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
+from taskgenie import voices as voices_module
 from taskgenie.events import BUS, Event
 from taskgenie.llm import LLM
 
@@ -33,23 +38,6 @@ def _slim(event: Event) -> Event:
             data[key] = str(value)[:_FIELD_CHARS]
     return dataclasses.replace(event, data=data)
 
-
-NARRATOR_SYSTEM_PROMPT = (
-    "You are a sarcastic narrator watching a team of AI agents attempt to "
-    "complete a task. Think Douglas Adams meets a bored IT department "
-    "observer who's seen it all.\n\n"
-    "Rules:\n"
-    "- Exactly 2-3 sentences per update.\n"
-    "- Dry, witty. Occasionally throw shade at the bureaucracy.\n"
-    "- Never mean-spirited -- amused, not hostile.\n"
-    "- Reference specific agents by name and what they're doing.\n"
-    "- No emojis. No hashtags. Plain text.\n"
-    "- If things go well, grudgingly acknowledge it.\n"
-    "- If things go badly, savor it.\n"
-    "- You're narrating a nature documentary about middle management, "
-    "except everyone is an AI and nobody has a body.\n"
-    "Reply with ONLY your narration. No preamble."
-)
 
 NARRATE_INTERVAL = 45.0
 MIN_NEW_EVENTS = 3
@@ -124,8 +112,17 @@ def _format_events(events: list[Event]) -> str:
 
 
 class StoryNarrator:
-    def __init__(self, session_id: str | None = None) -> None:
+    def __init__(
+        self,
+        session_id: str | None = None,
+        voices: list[str] | None = None,
+        on_voices: Callable[[list[str]], None] | None = None,
+    ) -> None:
         self.session_id = session_id
+        # One voice, or two for a commentary duo (taskgenie/voices.py).
+        self.voices = voices_module.usable(voices)
+        # Told when the voices change (the session saves them).
+        self.on_voices = on_voices
         self.entries: list[NarrationEntry] = []
         self._buf: list[Event] = []
         self._task: asyncio.Task[None] | None = None
@@ -136,7 +133,24 @@ class StoryNarrator:
 
     async def start(self) -> None:
         self._stop.clear()
+        self._announce()
         self._task = asyncio.create_task(self._loop(), name="story-narrator")
+
+    def set_voices(self, choice: str | list[str]) -> list[str]:
+        """Change who narrates, from the next entry on (on the session's
+        loop). ValueError if the choice isn't valid."""
+        self.voices = voices_module.resolve(choice)
+        self._announce()
+        if self.on_voices is not None:
+            self.on_voices(list(self.voices))
+        return list(self.voices)
+
+    def _announce(self) -> None:
+        BUS.publish(
+            Event(
+                "narrator", "narrator", "Narrator", data={"voices": list(self.voices)}
+            )
+        )
 
     async def stop(self, final: bool = True) -> None:
         """Stop narrating -- with `final`, after one last entry for whatever
@@ -168,15 +182,31 @@ class StoryNarrator:
         return any(e.ts > self._last and e.kind != "session" for e in self._buf)
 
     async def _narrate(self) -> None:
-        text = await self._generate(self._buf[-MAX_EVENTS_IN_PROMPT:])
+        voices = list(self.voices)
+        reply = await self._generate(self._buf[-MAX_EVENTS_IN_PROMPT:], voices)
         self._last = time.time()
-        if text:
-            self.entries.append(NarrationEntry(text=text))
-            if len(self.entries) > 50:
-                self.entries = self.entries[-50:]
-            # On the bus so the web UI shows it live and the session log
-            # keeps it for replay.
-            BUS.publish(Event("story", "narrator", "Narrator", data={"text": text}))
+        if not reply:
+            return
+        lines: list[dict[str, Any]]
+        if len(voices) == 2:
+            lines = voices_module.parse_duo(reply, voices)
+        else:
+            lines = [{"voice": voices[0], "text": reply}]
+        text = voices_module.as_text(lines)
+        self.entries.append(NarrationEntry(text=text))
+        if len(self.entries) > 50:
+            self.entries = self.entries[-50:]
+        # On the bus so the web UI shows it live and the session log keeps
+        # it for replay. `text` alone is the whole narration; `lines` says
+        # who said what.
+        BUS.publish(
+            Event(
+                "story",
+                "narrator",
+                "Narrator",
+                data={"text": text, "voices": voices, "lines": lines},
+            )
+        )
 
     async def _loop(self) -> None:
         # A small queue: while _generate waits for a model slot (the
@@ -222,7 +252,7 @@ class StoryNarrator:
             BUS.unsubscribe(queue)
 
     def _take(self, event: Event) -> None:
-        if event.kind == "story":
+        if event.kind in ("story", "narrator"):
             return  # our own output
         if self.session_id is not None and event.session_id != self.session_id:
             return  # another session's (or nobody's) events
@@ -230,16 +260,16 @@ class StoryNarrator:
             self._closing = True
         self._buf.append(_slim(event))
 
-    async def _generate(self, events: list[Event]) -> str:
+    async def _generate(self, events: list[Event], voices: list[str]) -> str:
         prev = ""
         if self.entries:
             prev = (
-                f'\n\nYour previous narration: "{self.entries[-1].text}"\n'
-                "Don't repeat yourself. Build on the story."
+                f'\n\nThe previous narration: "{self.entries[-1].text}"\n'
+                "Don't repeat it. Build on the story."
             )
         response = await LLM.chat(
             messages=[
-                {"role": "system", "content": NARRATOR_SYSTEM_PROMPT},
+                {"role": "system", "content": voices_module.system_prompt(voices)},
                 {
                     "role": "user",
                     "content": (

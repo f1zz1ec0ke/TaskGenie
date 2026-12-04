@@ -253,6 +253,8 @@ class ViewModel:
         # path -> list of {agent_id, agent_name, tool, ts, mode}
         self.files: dict[str, list[dict[str, Any]]] = {}
         self.story: list[dict[str, Any]] = []
+        # Who narrates (voice ids; two for a duo): from `narrator` events.
+        self.narrator_voices: list[str] = []
         # The conversation: what the user said, the CEO's replies and
         # questions, its exchanges with the team, reports, session notes.
         self.chat: deque[dict[str, Any]] = deque(maxlen=CHAT_CAP)
@@ -860,8 +862,16 @@ class ViewModel:
                 self.prompt = None
         self._session_dirty = True
 
+    def _on_narrator(self, event: Event, data: dict[str, Any]) -> None:
+        self.narrator_voices = [str(v) for v in data.get("voices") or []]
+        self._session_dirty = True
+
     def _on_story(self, event: Event, data: dict[str, Any]) -> None:
-        self.story.append({"ts": event.ts, "text": data.get("text", "")})
+        entry: dict[str, Any] = {"ts": event.ts, "text": data.get("text", "")}
+        if isinstance(data.get("lines"), list):
+            # Who said what (a duo's exchange). Older entries have text only.
+            entry["lines"] = data["lines"]
+        self.story.append(entry)
         self.story = self.story[-STORY_CAP:]
         self._session_dirty = True
         self._story_dirty = True
@@ -973,6 +983,7 @@ class ViewModel:
             "prompt": self.prompt,
             "report": self.report,
             "story": list(self.story),
+            "narrator_voices": list(self.narrator_voices),
         }
 
     def snapshot(self, log_tail: int = 300) -> dict[str, Any]:

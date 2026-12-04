@@ -48,6 +48,8 @@ EventKind = Literal[
     "report",
     # Story Mode narration (agent_id "narrator").
     "story",
+    # Which voices narrate (one, or two for a duo): at start and on a change.
+    "narrator",
 ]
 # Note: all kinds the agent emits via `_emit` should be in this Literal.
 # If you add a new emit call site, add the kind here too -- otherwise

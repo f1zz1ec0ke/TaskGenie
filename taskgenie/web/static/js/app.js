@@ -1261,9 +1261,59 @@ function StoryView() {
   const s = useStore();
   const v = view();
   const story = v.session?.story || [];
+  const current = v.session?.narrator_voices || [];
   if (!s.server?.narrator && !story.length) return html`<${Empty} title="Story Mode is off">Set TASKGENIE_NARRATOR=true to get running commentary.</${Empty}>`;
-  if (!story.length) return html`<${Empty} title="The narrator is warming up…">A dry, sarcastic take on the run appears here every minute or so.</${Empty}>`;
-  return html`<div class="story">${story.map((e) => html`<p><span class="muted small">${fmtTime(e.ts)}</span> ${e.text}</p>`)}</div>`;
+  const voices = s.server?.narrator_voices || [];
+  const nameOf = (id) => voices.find((x) => x.id === id)?.name || id || "Narrator";
+  return html`<div class="story">
+    ${s.server?.narrator && html`<${VoicePicker} current=${current} live=${sessionRunning()} />`}
+    ${!story.length
+      ? html`<${Empty} title="The narrator is warming up…">Running commentary on the run appears here every minute or so.</${Empty}>`
+      : story.map((e) => html`<${StoryEntry} entry=${e} nameOf=${nameOf} />`)}
+  </div>`;
+}
+
+// One narration: a single voice's paragraph, or a duo's exchange.
+function StoryEntry({ entry, nameOf }) {
+  const lines = entry.lines?.length ? entry.lines : [{ voice: null, text: entry.text }];
+  const speakers = [...new Set(lines.map((l) => l.voice))];
+  if (speakers.length < 2) {
+    const who = lines[0].voice ? ` · ${nameOf(lines[0].voice)}` : "";
+    return html`<p class="story-p"><span class="muted small">${fmtTime(entry.ts)}${who}</span> ${lines.map((l) => l.text).join("\n")}</p>`;
+  }
+  return html`<div class="story-duo">
+    <div class="muted small">${fmtTime(entry.ts)}</div>
+    ${lines.map((l) => html`<p class="story-line"><span class=${`speaker speaker-${speakers.indexOf(l.voice) === 0 ? "a" : "b"}`}>${nameOf(l.voice)}</span> ${l.text}</p>`)}
+  </div>`;
+}
+
+// Who narrates the running session: a voice, plus a co-host for a duo.
+function VoicePicker({ current, live }) {
+  const voices = useStore().server?.narrator_voices || [];
+  const [a, b] = [current[0] || "", current[1] || ""];
+  const choose = async (first, second) => {
+    const next = [first, second].filter(Boolean);
+    if (next.length === 2 && next[0] === next[1]) next.pop();
+    if (!next.length) return;
+    try {
+      await socket.request({ t: "narrator_voices", voices: next });
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+  const options = (selected) => [
+    ...voices.map((x) => html`<option value=${x.id} selected=${x.id === selected} title=${x.blurb}>${x.name}</option>`),
+    html`<option value="surprise">Surprise me</option>`,
+  ];
+  const blurb = (id) => voices.find((x) => x.id === id)?.blurb || "";
+  return html`<div class="story-bar">
+    <label class="row gap small">Narrator
+      <select disabled=${!live} onChange=${(e) => choose(e.target.value, b)}>${options(a)}</select></label>
+    <label class="row gap small">Co-host
+      <select disabled=${!live} onChange=${(e) => choose(a, e.target.value)}>
+        <option value="" selected=${!b}>None</option>${options(b)}</select></label>
+    <span class="muted small">${live ? [blurb(a), blurb(b)].filter(Boolean).join(" · ") : "Change the voices while a session runs."}</span>
+  </div>`;
 }
 
 function StatsView() {

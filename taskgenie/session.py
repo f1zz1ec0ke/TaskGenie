@@ -225,6 +225,8 @@ class SessionData:
     # next report replaces it only while it's unchanged (a README a worker
     # wrote is a deliverable).
     readme_digest: str | None = None
+    # Who narrates this session's story (voice ids; two for a duo).
+    narrator_voices: list[str] | None = None
 
     def add_history(self, entry: HistoryEntry) -> None:
         self.history.append(asdict(entry))

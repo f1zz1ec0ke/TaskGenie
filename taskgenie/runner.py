@@ -49,6 +49,7 @@ from taskgenie.result import RunResult
 from taskgenie.session import Session, _atomic_write_bytes, _atomic_write_text
 from taskgenie.tools.registry import REGISTRY
 from taskgenie.tools.work import is_link, walk_files, zip_workspace
+from taskgenie.voices import usable as usable_voices
 
 logger = logging.getLogger(__name__)
 
@@ -1073,6 +1074,8 @@ class ActiveSession:
     task: asyncio.Task[int | None] | None = None  # on the session's loop
     org: Org | None = None  # set once the session's task has started
     ceo: Agent | None = None
+    # Story Mode's narrator, while the session runs with it on.
+    narrator: StoryNarrator | None = None
     loop: asyncio.AbstractEventLoop | None = None
     # The session's context (its id, its org), for calls made into it.
     context: contextvars.Context | None = None
@@ -1336,7 +1339,16 @@ class SessionManager:
                 ceo, message, plan = await open_session(org)
                 active.ceo = ceo
                 if not self.options.headless and CONFIG.narrator:
-                    narrator = StoryNarrator(session_id=session.session_id)
+                    voices = usable_voices(session.data.narrator_voices)
+                    session.data.narrator_voices = voices
+
+                    def keep(chosen: list[str]) -> None:
+                        session.data.narrator_voices = chosen  # saved with the session
+
+                    narrator = StoryNarrator(
+                        session_id=session.session_id, voices=voices, on_voices=keep
+                    )
+                    active.narrator = narrator
                     await narrator.start()
                 runner = SessionRunner(
                     session,
@@ -1354,6 +1366,7 @@ class SessionManager:
                 self._crashed(session, exc)
                 return 1
             finally:
+                active.narrator = None
                 if narrator is not None:
                     # A closing entry -- unless the session is being cancelled
                     # (Ctrl+C, a stop): then nobody waits on the model.

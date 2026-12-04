@@ -136,6 +136,11 @@ class Config:
     # Chromium): workers are told to test web pages in it. The container
     # image built with WITH_BROWSER=true sets it.
     exec_browser: bool = _env_bool("TASKGENIE_EXEC_BROWSER", False)
+    # Who narrates new sessions (taskgenie/voices.py): a voice ("cynic"),
+    # "surprise" (one at random), or two for a duo ("sports+nature").
+    narrator_style: str = _env("TASKGENIE_NARRATOR_STYLE", "cynic")
+    # A JSON file of more voices: {"id": {"name", "blurb", "style"}}.
+    narrator_voices_file: str = _env("TASKGENIE_NARRATOR_VOICES", "")
     mcp_call_timeout_seconds: int = _env_int("TASKGENIE_MCP_CALL_TIMEOUT", 60)
     # Context-window management knobs (see taskgenie/context.py + archivist.py).
     # Default ctx_window matches Claude 3.5+ / many local models; smaller

@@ -28,6 +28,7 @@ from taskgenie.mcp_client import MCPClient
 from taskgenie.runner import RunOptions, SessionManager
 from taskgenie.session import Session
 from taskgenie.utils import fmt_duration
+from taskgenie.voices import catalog as voice_catalog
 
 
 async def _main(
@@ -187,6 +188,8 @@ async def _start_web(
             "priority_slots": CONFIG.reserved_priority_slots,
             "stream": CONFIG.stream,
             "narrator": CONFIG.narrator,
+            # Story Mode's voices, for the Story tab's picker.
+            "narrator_voices": voice_catalog(),
             "mcp_tools": mcp.registered_tools,
             "mcp_errors": mcp.connect_errors,
             "cost_per_million": CONFIG.token_cost_per_million,

@@ -626,6 +626,8 @@ class WebHub:
             return await self._agent_command(conn, kind, msg)
         if kind == "chat_send":
             return await self._chat_send(conn, msg)
+        if kind == "narrator_voices":
+            return await self._narrator_voices(conn, msg)
         if kind == "start_session":
             self._require_serve()
             task = _text(msg.get("task"), "Describe the task first.")
@@ -711,6 +713,38 @@ class WebHub:
             raise CommandError(str(e)) from e
         self._show(conn, active.session_id)
         return {"routed": "started", "session_id": active.session_id}
+
+    async def _narrator_voices(
+        self, conn: Connection, msg: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Change who narrates the running session shown: one voice, or two
+        for a commentary duo. From its next entry on."""
+        active = self.manager.get(conn.session_id)
+        narrator = getattr(active, "narrator", None) if active is not None else None
+        if active is None or not active.running or narrator is None:
+            raise CommandError(
+                "The narrator only talks while a session runs (with Story Mode on)."
+            )
+        raw = msg.get("voices")
+        if (
+            not isinstance(raw, list)
+            or not 1 <= len(raw) <= 2
+            or not all(isinstance(v, str) for v in raw)
+        ):
+            raise CommandError("Pick one narrator, or two for a commentary duo.")
+
+        def run() -> dict[str, Any]:
+            try:
+                return {"voices": narrator.set_voices(raw)}
+            except ValueError as e:
+                raise CommandError(str(e)) from e
+
+        try:
+            # On the session's loop, in its context: the narrator lives there,
+            # and the event it publishes belongs to the session.
+            return await active.call(run)
+        except RuntimeError as e:
+            raise CommandError(str(e)) from e
 
     def _show(self, conn: Connection, session_id: str) -> None:
         """Point the browser that started / resumed a session at it (its
