@@ -54,12 +54,32 @@ NARRATOR_SYSTEM_PROMPT = (
 NARRATE_INTERVAL = 45.0
 MIN_NEW_EVENTS = 3
 MAX_EVENTS_IN_PROMPT = 100
+# Session phases that end the CEO's turn (it's done, asks the user, is
+# blocked, ...): the story so far is told then, not at the next tick -- that
+# may be the last one. (Any phase but "running".)
+_TURN_OVER = frozenset(
+    {"awaiting_followup", "asking", "blocked", "interrupted", "ended", "error"}
+)
+# The closing narration when a session stops waits at most this long.
+FINAL_SECONDS = 60.0
 
 
 @dataclass
 class NarrationEntry:
     text: str
     ts: float = field(default_factory=time.time)
+
+
+# What a session phase change means, for the narration prompt.
+_PHASES = {
+    "running": "the team is at work",
+    "awaiting_followup": "the job is delivered; the CEO waits for the user's next word",
+    "asking": "the CEO asked the user a question and waits for the answer",
+    "blocked": "the CEO is blocked and waits for the user",
+    "interrupted": "the session was interrupted",
+    "ended": "the session is over",
+    "error": "the session stopped on an error",
+}
 
 
 def _format_events(events: list[Event]) -> str:
@@ -92,6 +112,11 @@ def _format_events(events: list[Event]) -> str:
             detail = f"{verdict} work"
         elif e.kind == "rehire":
             detail = "got a second chance"
+        elif e.kind == "chat":
+            # The user's messages and the CEO's replies to them.
+            detail = f'said: "{str(d.get("text", ""))[:200]}"'
+        elif e.kind == "session" and d.get("phase"):
+            detail = _PHASES.get(str(d["phase"]), f"the session is now {d['phase']}")
         else:
             detail = e.kind
         lines.append(f"- {e.agent_name}: {detail}")
@@ -105,12 +130,18 @@ class StoryNarrator:
         self._buf: list[Event] = []
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
+        self._queue: asyncio.Queue[Event] | None = None
+        self._last = 0.0  # when the latest narration was made
+        self._closing = False  # the turn ended: narrate now
 
     async def start(self) -> None:
         self._stop.clear()
         self._task = asyncio.create_task(self._loop(), name="story-narrator")
 
-    async def stop(self) -> None:
+    async def stop(self, final: bool = True) -> None:
+        """Stop narrating -- with `final`, after one last entry for whatever
+        happened since the latest (at most FINAL_SECONDS; not when the
+        session is being cancelled: nobody should wait on the model then)."""
         self._stop.set()
         if self._task and not self._task.done():
             self._task.cancel()
@@ -118,14 +149,41 @@ class StoryNarrator:
                 await self._task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110 -- stopping our own background task at session end; its errors don't matter
                 pass
+        if self._queue is not None:
+            # What arrived after the loop's last look.
+            while True:
+                try:
+                    self._take(self._queue.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+        if final and self._untold():
+            try:
+                await asyncio.wait_for(self._narrate(), FINAL_SECONDS)
+            except (TimeoutError, Exception):  # noqa: BLE001, S110 -- narration is cosmetic
+                pass
+
+    def _untold(self) -> bool:
+        """Something happened since the latest narration (beyond the
+        session's own phase changes)."""
+        return any(e.ts > self._last and e.kind != "session" for e in self._buf)
+
+    async def _narrate(self) -> None:
+        text = await self._generate(self._buf[-MAX_EVENTS_IN_PROMPT:])
+        self._last = time.time()
+        if text:
+            self.entries.append(NarrationEntry(text=text))
+            if len(self.entries) > 50:
+                self.entries = self.entries[-50:]
+            # On the bus so the web UI shows it live and the session log
+            # keeps it for replay.
+            BUS.publish(Event("story", "narrator", "Narrator", data={"text": text}))
 
     async def _loop(self) -> None:
         # A small queue: while _generate waits for a model slot (the
         # background lane runs only when nobody else is waiting -- that can be
         # a long time) the bus drops the oldest events, instead of this
         # holding thousands of full ones (tool results, file contents).
-        queue = BUS.subscribe(maxsize=_QUEUE_EVENTS)
-        last_narration = 0.0
+        queue = self._queue = BUS.subscribe(maxsize=_QUEUE_EVENTS)
         try:
             while not self._stop.is_set():
                 try:
@@ -146,28 +204,18 @@ class StoryNarrator:
                     pass
 
                 now = time.time()
-                new_count = sum(1 for e in self._buf if e.ts > last_narration)
-                if (
-                    now - last_narration >= NARRATE_INTERVAL
+                new_count = sum(1 for e in self._buf if e.ts > self._last)
+                due = (
+                    now - self._last >= NARRATE_INTERVAL
                     and new_count >= MIN_NEW_EVENTS
                     and len(self._buf) >= 3
-                ):
+                )
+                closing, self._closing = self._closing, False
+                if due or (closing and self._untold()):
                     try:
-                        text = await self._generate(self._buf[-MAX_EVENTS_IN_PROMPT:])
-                        if text:
-                            self.entries.append(NarrationEntry(text=text))
-                            if len(self.entries) > 50:
-                                self.entries = self.entries[-50:]
-                            # On the bus so the web UI shows it live and the
-                            # session log keeps it for replay.
-                            BUS.publish(
-                                Event(
-                                    "story", "narrator", "Narrator", data={"text": text}
-                                )
-                            )
-                    except Exception:  # noqa: BLE001, S110 -- narration is cosmetic; skip this update
-                        pass
-                    last_narration = time.time()
+                        await self._narrate()
+                    except Exception:  # noqa: BLE001 -- narration is cosmetic; skip this update
+                        self._last = time.time()
         except asyncio.CancelledError:
             pass
         finally:
@@ -178,6 +226,8 @@ class StoryNarrator:
             return  # our own output
         if self.session_id is not None and event.session_id != self.session_id:
             return  # another session's (or nobody's) events
+        if event.kind == "session" and event.data.get("phase") in _TURN_OVER:
+            self._closing = True
         self._buf.append(_slim(event))
 
     async def _generate(self, events: list[Event]) -> str:

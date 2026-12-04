@@ -1355,7 +1355,10 @@ class SessionManager:
                 return 1
             finally:
                 if narrator is not None:
-                    await narrator.stop()
+                    # A closing entry -- unless the session is being cancelled
+                    # (Ctrl+C, a stop): then nobody waits on the model.
+                    me = asyncio.current_task()
+                    await narrator.stop(final=not (me and me.cancelling()))
                 await event_logger.stop()
                 LIVE.clear(org.agents)
                 session.release_run_lock()
