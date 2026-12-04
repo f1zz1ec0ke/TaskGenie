@@ -1,0 +1,50 @@
+# TaskGenie in a container (see Dockerfile and README.md: Safety).
+#
+#   docker compose up -d --build
+#   docker compose logs taskgenie     # the sign-in link (with its token)
+#
+# Open http://127.0.0.1:8765/?token=... from that log. Settings come from
+# .env (if there is one) and the environment; the model server is the one
+# on your machine (LM Studio: http://host.docker.internal:1234/v1).
+services:
+  taskgenie:
+    build: .
+    image: taskgenie
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Overrides for running in here (the rest of .env applies as is).
+      TASKGENIE_BASE_URL: ${TASKGENIE_CONTAINER_BASE_URL:-http://host.docker.internal:1234/v1}
+      TASKGENIE_DATA_DIR: /data/.taskgenie
+      TASKGENIE_PROJECTS_DIR: /projects
+      TASKGENIE_MCP_CONFIG: /config/mcp.json
+      TASKGENIE_WEB_HOST: 0.0.0.0
+      TASKGENIE_WEB_PORT: "8765"
+      TASKGENIE_WEB_OPEN_BROWSER: "false"
+      TASKGENIE_EXEC_SANDBOX: none
+    volumes:
+      - taskgenie-data:/data
+      # Deliverables land here, on your machine.
+      - ${TASKGENIE_PROJECTS_HOST_DIR:-./TaskGenie-projects}:/projects
+      # MCP servers (optional): mount your mcp.json.
+      # - ./mcp.json:/config/mcp.json:ro
+    ports:
+      # This machine only. For your phone over the VPN, add your VPN address:
+      # - "100.x.y.z:8765:8765"
+      - "127.0.0.1:8765:8765"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # Agents' code runs in here: keep it small and unprivileged.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - "no-new-privileges:true"
+    mem_limit: 8g
+    pids_limit: 1024
+    restart: unless-stopped
+
+volumes:
+  taskgenie-data:

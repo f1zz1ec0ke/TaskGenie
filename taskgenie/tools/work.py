@@ -57,6 +57,9 @@ _WINDOWS_PASSTHROUGH = {
 
 # After killing a timed-out snippet, wait at most this long for it.
 _KILL_WAIT_SECONDS = 5.0
+_CREATE_SUSPENDED = 0x00000004
+# Snippets running at once, in the whole process.
+_EXEC_SLOTS = threading.BoundedSemaphore(max(1, CONFIG.exec_concurrency))
 # A snippet's output: the first and last this-many bytes of each stream are
 # kept; past _EXEC_OUTPUT_KILL_BYTES in total the snippet is stopped.
 _EXEC_KEEP_BYTES = 128 * 1024
@@ -322,8 +325,10 @@ _EXEC_CODE_SCHEMA = {
             "Env is scrubbed (PATH/HOME/LANG-style only, plus $TASKGENIE_WORKSPACE / "
             "$TASKGENIE_SCRATCH as escape hatches if you need to reach the other dir). "
             "State does NOT persist between calls — write to a file via write_file if "
-            "you need to keep something. This is timeout-and-cwd protection, NOT a "
-            "security sandbox; the operator runs TaskGenie on their own machine."
+            "you need to keep something. Anything the snippet starts (a server, a "
+            "background job) is stopped when it returns: start and test it within one "
+            "snippet. The operator may run snippets in a sandbox with no network: if a "
+            "download fails, say so in your report instead of retrying."
         ),
         "parameters": {
             "type": "object",
@@ -476,9 +481,8 @@ def _safe_open(p: Path, base: Path, base_flags: int, perm: int = 0o600) -> int:
     and the parent check uses the handle's final path
     (`GetFinalPathNameByHandle`) instead of /proc. On other systems
     without `/proc/self/fd` (macOS) the parent-component check is skipped;
-    we still get hardlink + leaf-symlink protection. (The threat model is
-    "operator runs TaskGenie on their own machine", so this is best-
-    effort hardening, not a security boundary.)
+    we still get hardlink + leaf-symlink protection. (This confines the
+    file tools; agents' code is a different matter: README, Safety.)
     """
     flags = base_flags
     if hasattr(os, "O_NOFOLLOW"):
@@ -1236,31 +1240,103 @@ def _scrubbed_env(agent: Any | None = None) -> dict[str, str]:
             env["TASKGENIE_WORKSPACE"] = str(agent.workspace_dir)
         if getattr(agent, "scratch_dir", None):
             env["TASKGENIE_SCRATCH"] = str(agent.scratch_dir)
+            env.update(
+                _session_home_env(Path(agent.scratch_dir).parent.parent / "home")
+            )
     return env
+
+
+def _session_home_env(home: Path) -> dict[str, str]:
+    """A home of the session's own for its snippets: profile, app data,
+    temp and Python's user base. A `pip install` (falling back to --user:
+    the system site-packages isn't writable), an `npm -g` or a tool's
+    config lands there -- never in the user site-packages TaskGenie itself
+    runs from, or your real profile. Tidiness, not security: a snippet can
+    still name any path."""
+    dirs = {
+        "HOME": home,
+        "USERPROFILE": home,
+        "APPDATA": home / "AppData" / "Roaming",
+        "LOCALAPPDATA": home / "AppData" / "Local",
+        "TEMP": home / "tmp",
+        "TMP": home / "tmp",
+        "TMPDIR": home / "tmp",
+        "XDG_CONFIG_HOME": home / ".config",
+        "XDG_CACHE_HOME": home / ".cache",
+        "XDG_DATA_HOME": home / ".local" / "share",
+        "PYTHONUSERBASE": home / ".local",
+    }
+    for d in dirs.values():
+        d.mkdir(parents=True, exist_ok=True)
+    return {k: str(v) for k, v in dirs.items()}
 
 
 class _WindowsJob:
     """A Windows job object holding a snippet's process and everything it
-    starts, so a timeout or a cancel ends all of it. Killing only the
-    snippet's own process leaves its children holding the output pipes,
-    and the call then waits for them -- possibly forever (a dev server,
-    test workers)."""
+    starts. The snippet is started suspended and only resumed once it's in
+    the job, so nothing it does escapes it. The job:
+
+    - kills every process in it when it's closed -- when the call returns,
+      times out or is cancelled (nothing a snippet starts outlives it);
+    - caps how many processes it may have and how much memory they use
+      together (TASKGENIE_EXEC_MAX_PROCESSES, TASKGENIE_EXEC_MEMORY_MB);
+    - keeps it off other programs' windows, the clipboard, system settings
+      and logging off / shutting down."""
 
     handle: Any = None  # the job's HANDLE
     _k32: Any = None
 
-    def __init__(self, pid: int) -> None:
+    # JOBOBJECT_BASIC_LIMIT_INFORMATION.LimitFlags
+    _LIMIT_ACTIVE_PROCESS = 0x0008
+    _LIMIT_JOB_MEMORY = 0x0200
+    _LIMIT_DIE_ON_UNHANDLED_EXCEPTION = 0x0400
+    _LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    # JOBOBJECT_BASIC_UI_RESTRICTIONS: other processes' window handles,
+    # the clipboard, system parameters, display settings, global atoms,
+    # desktops, logging off / shutting down.
+    _UI_RESTRICTIONS = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40 | 0x80
+
+    def __init__(
+        self, process_handle: int, *, max_processes: int, memory_mb: int
+    ) -> None:
         if sys.platform != "win32":
             raise OSError("job objects are Windows-only")
         # pylint: disable=no-member -- Windows-only ctypes names (pylint doesn't narrow on sys.platform)
         import ctypes
         from ctypes import wintypes
 
+        class _Basic(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _Extended(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _Basic),
+                ("IoInfo", ctypes.c_uint64 * 6),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateJobObjectW.restype = wintypes.HANDLE
         k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
-        k32.OpenProcess.restype = wintypes.HANDLE
-        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        ]
         k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -1268,26 +1344,59 @@ class _WindowsJob:
         self.handle = k32.CreateJobObjectW(None, None)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
-        process_set_quota, process_terminate = 0x0100, 0x0001
-        process = k32.OpenProcess(process_set_quota | process_terminate, False, pid)
-        if not process:
-            self.close()
-            raise ctypes.WinError(ctypes.get_last_error())
         try:
+            limits = _Extended()
+            limits.BasicLimitInformation.LimitFlags = (
+                self._LIMIT_KILL_ON_JOB_CLOSE
+                | self._LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+                | (self._LIMIT_ACTIVE_PROCESS if max_processes > 0 else 0)
+                | (self._LIMIT_JOB_MEMORY if memory_mb > 0 else 0)
+            )
+            limits.BasicLimitInformation.ActiveProcessLimit = max(0, max_processes)
+            limits.JobMemoryLimit = max(0, memory_mb) * 1024 * 1024
+            extended_limit_information = 9
+            if not k32.SetInformationJobObject(
+                self.handle,
+                extended_limit_information,
+                ctypes.byref(limits),
+                ctypes.sizeof(limits),
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            ui = wintypes.DWORD(self._UI_RESTRICTIONS)
+            basic_ui_restrictions = 4
+            if not k32.SetInformationJobObject(
+                self.handle, basic_ui_restrictions, ctypes.byref(ui), ctypes.sizeof(ui)
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
             # Children started from here on join the job too.
-            if not k32.AssignProcessToJobObject(self.handle, process):
+            if not k32.AssignProcessToJobObject(self.handle, process_handle):
                 raise ctypes.WinError(ctypes.get_last_error())
         except OSError:
             self.close()
             raise
-        finally:
-            k32.CloseHandle(process)
+
+    @staticmethod
+    def resume(process_handle: int) -> None:
+        """Resume a process started suspended (CREATE_SUSPENDED)."""
+        if sys.platform != "win32":
+            raise OSError("job objects are Windows-only")
+        # pylint: disable=no-member -- Windows-only ctypes names
+        import ctypes
+        from ctypes import wintypes
+
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        status = ntdll.NtResumeProcess(process_handle)
+        if status != 0:
+            raise OSError(f"NtResumeProcess failed (NTSTATUS {status & 0xFFFFFFFF:#x})")
 
     def kill(self) -> None:
         if self.handle:
             self._k32.TerminateJobObject(self.handle, 1)
 
     def close(self) -> None:
+        """Close the job -- and, with kill-on-close, end what's left in it."""
         if self.handle:
             self._k32.CloseHandle(self.handle)
             self.handle = None
@@ -1400,6 +1509,8 @@ def _resolve_file_argv(language: str, path: str) -> list[str] | None:
 async def _run_subprocess(
     agent: Any, args: dict[str, Any], cwd: str, label: str
 ) -> str:
+    if CONFIG.exec_sandbox == "docker":
+        return await _run_sandboxed(agent, args, cwd, label)
     language = args["language"]
     code = args["code"]
     argv = _resolve_argv(language, code)
@@ -1419,9 +1530,108 @@ async def _run_subprocess(
             snippet.unlink(missing_ok=True)
 
 
-async def _run_argv(agent: Any, argv: list[str], cwd: str, label: str) -> str:
+async def _run_sandboxed(agent: Any, args: dict[str, Any], cwd: str, label: str) -> str:
+    """Run the snippet in a fresh Docker container (taskgenie/sandbox.py)
+    that sees only the workspace, the agent's scratch and a home of the
+    session's own. Never on the host instead: if Docker isn't there, the
+    snippet doesn't run."""
+    from taskgenie.events import SESSION_ID
+    from taskgenie.sandbox import HOME, SANDBOX, SCRATCH, WORKSPACE
+
+    error = await SANDBOX.ensure_ready()
+    if error:
+        return (
+            f"[{label} error] the sandbox isn't available, so the snippet didn't run "
+            f"(TASKGENIE_EXEC_SANDBOX=docker): {error}"
+        )
+    language = args["language"]
+    if language == "python":
+        ext, interpreter = ".py", "python"
+    elif language == "shell":
+        ext, interpreter = ".sh", "bash"
+    else:
+        return f"[{label} error] no interpreter found for language={language!r}"
+    scratch = Path(agent.scratch_dir)
+    scratch.mkdir(parents=True, exist_ok=True)
+    home = scratch.parent.parent / "home-sandbox"
+    home.mkdir(parents=True, exist_ok=True)
+    tag = uuid.uuid4().hex[:12]
+    snippet = scratch / f".tg-snippet-{tag}{ext}"
+    snippet.write_text(args["code"], encoding="utf-8", newline="\n")
+    mounts = [(str(scratch), SCRATCH), (str(home), HOME)]
+    workspace = getattr(agent, "workspace_dir", None)
+    if workspace and Path(workspace).is_dir():
+        mounts.append((str(workspace), WORKSPACE))
+    in_scratch = Path(cwd).resolve() == scratch.resolve()
+    env = {
+        "HOME": HOME,
+        "PYTHONUSERBASE": f"{HOME}/.local",
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+        "TMPDIR": "/tmp",
+        "TASKGENIE_WORKSPACE": WORKSPACE,
+        "TASKGENIE_SCRATCH": SCRATCH,
+    }
+    # What the operator chose to pass on (TASKGENIE_EXEC_ENV_PASSTHROUGH).
+    for key in os.environ.get("TASKGENIE_EXEC_ENV_PASSTHROUGH", "").split(","):
+        key = key.strip()
+        if key and key in os.environ:
+            env[key] = os.environ[key]
+    name = f"taskgenie-snip-{tag}"
+    argv, client_env = SANDBOX.snippet_argv(
+        name=name,
+        workdir=SCRATCH if in_scratch else WORKSPACE,
+        mounts=mounts,
+        env=env,
+        command=[interpreter, f"{SCRATCH}/{snippet.name}"],
+        session=SESSION_ID.get(),
+    )
+    try:
+        return await _run_argv(
+            agent, argv, str(scratch), label, env=client_env, container=name
+        )
+    finally:
+        snippet.unlink(missing_ok=True)
+
+
+async def _run_argv(
+    agent: Any,
+    argv: list[str],
+    cwd: str,
+    label: str,
+    *,
+    env: dict[str, str] | None = None,
+    container: str | None = None,
+) -> str:
+    # At most TASKGENIE_EXEC_CONCURRENCY snippets at once, across every
+    # session (each on its own thread: a threading semaphore, polled).
+    while not _EXEC_SLOTS.acquire(blocking=False):
+        await asyncio.sleep(0.05)
+    try:
+        return await _run_confined(
+            agent, argv, cwd, label, env=env, container=container
+        )
+    finally:
+        _EXEC_SLOTS.release()
+
+
+async def _run_confined(
+    agent: Any,
+    argv: list[str],
+    cwd: str,
+    label: str,
+    *,
+    env: dict[str, str] | None = None,
+    container: str | None = None,
+) -> str:
+    """Run `argv` with its output capped and a timeout. `env`: the process's
+    environment (default: the scrubbed one). `container`: the snippet's
+    Docker container, removed if the run doesn't end by itself (stopping
+    the docker client alone would leave it running)."""
     Path(cwd).mkdir(parents=True, exist_ok=True)
-    env = _scrubbed_env(agent)
+    if env is None:
+        env = _scrubbed_env(agent)
 
     # start_new_session puts the child in its own process group on POSIX so
     # we can kill the whole group on timeout. Without this, a snippet like
@@ -1441,6 +1651,9 @@ async def _run_argv(agent: Any, argv: list[str], cwd: str, label: str) -> str:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=on_posix,
+            # Windows: suspended until it's in its job (below), so not even
+            # its first instruction runs unconfined.
+            creationflags=_CREATE_SUSPENDED if sys.platform == "win32" else 0,
         )
     except FileNotFoundError as e:
         return f"[{label} error] could not launch {argv[0]}: {e}"
@@ -1449,10 +1662,21 @@ async def _run_argv(agent: Any, argv: list[str], cwd: str, label: str) -> str:
 
     job: _WindowsJob | None = None
     if sys.platform == "win32":
+        popen = proc._transport.get_extra_info("subprocess")  # type: ignore[attr-defined]
         try:
-            job = _WindowsJob(proc.pid)
-        except OSError:
-            logger.debug("no job object for pid %s; taskkill on timeout", proc.pid)
+            job = _WindowsJob(
+                int(popen._handle),
+                max_processes=CONFIG.exec_max_processes,
+                memory_mb=CONFIG.exec_memory_mb,
+            )
+            _WindowsJob.resume(int(popen._handle))
+        except OSError as e:
+            # Not confined: it doesn't run at all.
+            if job is not None:
+                job.close()
+            proc.kill()
+            await proc.wait()
+            return f"[{label} error] couldn't confine the snippet to a job object: {e}"
     assert proc.stdout is not None and proc.stderr is not None
     # Read as it comes, keeping only the head and tail of each stream: a
     # snippet printing in a loop must not fill this process's memory (every
@@ -1469,6 +1693,7 @@ async def _run_argv(agent: Any, argv: list[str], cwd: str, label: str) -> str:
     # or asyncio logs "exception was never retrieved".
     finished.add_done_callback(lambda f: f.cancelled() or f.exception())
     note = ""
+    ended = False  # by itself (not killed, cancelled or cut off)
     try:
         try:
             waiters: set[asyncio.Future[Any]] = {finished, flood}
@@ -1477,6 +1702,7 @@ async def _run_argv(agent: Any, argv: list[str], cwd: str, label: str) -> str:
                 timeout=CONFIG.exec_timeout_seconds,
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            ended = finished in done
             if finished not in done:
                 _kill_proc_tree(proc, on_posix, job)
                 if flood in done:
@@ -1507,6 +1733,19 @@ async def _run_argv(agent: Any, argv: list[str], cwd: str, label: str) -> str:
             finished.cancel()
             for r in readers:
                 r.cancel()
+        if container is not None and not ended:
+            from taskgenie.sandbox import SANDBOX
+
+            # Shielded: if this task is cancelled meanwhile, the removal
+            # still finishes (and the cancellation goes on).
+            await asyncio.shield(SANDBOX.remove(container))
+        if on_posix and sys.platform != "win32":
+            # Whatever it left running in its group ends with it (Windows:
+            # the job's kill-on-close does this).
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)  # pylint: disable=no-member -- POSIX-only
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
         # Close the pipes now rather than at garbage collection (Windows
         # warns about, and leaks, transports left open).
         transport = getattr(proc, "_transport", None)

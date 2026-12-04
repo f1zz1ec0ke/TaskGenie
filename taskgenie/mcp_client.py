@@ -74,12 +74,28 @@ class MCPClient:
                 self._connect_errors[name] = f"{type(e).__name__}: {e}"
 
     async def _connect_server(self, name: str, spec: dict[str, Any]) -> None:
-        params = StdioServerParameters(
-            command=spec["command"],
-            args=spec.get("args", []),
-            env=spec.get("env"),
-            cwd=spec.get("cwd"),
-        )
+        if spec.get("docker"):
+            # In a container (taskgenie/sandbox.py): it sees none of this
+            # machine's files and only its own `env`.
+            from taskgenie.sandbox import SANDBOX
+
+            error = await SANDBOX.ensure_ready(
+                snippets=False,
+                egress=(spec["docker"] or {}).get("network") == "packages",
+            )
+            if error:
+                raise RuntimeError(error)
+            docker_args, client_env = SANDBOX.mcp_argv(spec, spec.get("env"))
+            params = StdioServerParameters(
+                command=SANDBOX.docker or "docker", args=docker_args, env=client_env
+            )
+        else:
+            params = StdioServerParameters(
+                command=spec["command"],
+                args=spec.get("args", []),
+                env=spec.get("env"),
+                cwd=spec.get("cwd"),
+            )
         read, write = await self._stack.enter_async_context(stdio_client(params))
         session = await self._stack.enter_async_context(ClientSession(read, write))
         await session.initialize()

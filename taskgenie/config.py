@@ -104,6 +104,30 @@ class Config:
     # of compactions can't take over the priority slots.
     max_concurrent_system_llm: int = _env_int("TASKGENIE_MAX_CONCURRENT_SYSTEM_LLM", 1)
     exec_timeout_seconds: int = _env_int("TASKGENIE_EXEC_TIMEOUT", 60)
+    # Limits on what one exec_* snippet (and everything it starts) may use:
+    # processes and memory (a Windows job object, or the container), and
+    # how many snippets run at once in the whole process.
+    exec_max_processes: int = _env_int("TASKGENIE_EXEC_MAX_PROCESSES", 64)
+    exec_memory_mb: int = _env_int("TASKGENIE_EXEC_MEMORY_MB", 4096)
+    exec_concurrency: int = _env_int(
+        "TASKGENIE_EXEC_CONCURRENCY", max(2, min(8, os.cpu_count() or 4))
+    )
+    # Where exec_* snippets run: "none" = on this machine, as you (a job
+    # object or process group bounds resources, nothing bounds files or the
+    # network); "docker" = each in a fresh container that sees only the
+    # workspace and its scratch (see taskgenie/sandbox.py).
+    exec_sandbox: str = _env("TASKGENIE_EXEC_SANDBOX", "none").strip().lower()
+    exec_image: str = _env("TASKGENIE_EXEC_IMAGE", "python:3.12-slim")
+    # A sandboxed snippet's network: "none", "packages" (HTTPS to
+    # exec_allowed_hosts only, through an egress proxy) or "full".
+    exec_network: str = _env("TASKGENIE_EXEC_NETWORK", "none").strip().lower()
+    exec_allowed_hosts: str = _env(
+        "TASKGENIE_EXEC_ALLOWED_HOSTS",
+        "pypi.org,files.pythonhosted.org,registry.npmjs.org,github.com,"
+        "codeload.github.com,objects.githubusercontent.com,"
+        "raw.githubusercontent.com",
+    )
+    exec_cpus: float = _env_float("TASKGENIE_EXEC_CPUS", 2.0)
     mcp_call_timeout_seconds: int = _env_int("TASKGENIE_MCP_CALL_TIMEOUT", 60)
     # Context-window management knobs (see taskgenie/context.py + archivist.py).
     # Default ctx_window matches Claude 3.5+ / many local models; smaller
@@ -170,6 +194,14 @@ class Config:
             )
         if self.max_depth < 1:
             errors.append(f"max_depth must be >= 1, got {self.max_depth}")
+        if self.exec_sandbox not in ("none", "docker"):
+            errors.append(
+                f"exec_sandbox must be none or docker, got {self.exec_sandbox!r}"
+            )
+        if self.exec_network not in ("none", "packages", "full"):
+            errors.append(
+                f"exec_network must be none, packages or full, got {self.exec_network!r}"
+            )
         if self.request_timeout_seconds <= 0:
             errors.append(
                 f"request_timeout_seconds must be > 0, got {self.request_timeout_seconds}"

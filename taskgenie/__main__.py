@@ -46,6 +46,12 @@ async def _main(
     """Run TaskGenie: one session (`task` or `resume`), or the persistent
     server (`serve`). Returns the process exit code."""
     console = Console(stderr=True) if headless else Console()
+    _announce_exec_mode(console)
+    if CONFIG.exec_sandbox == "docker":
+        from taskgenie.sandbox import SANDBOX
+
+        # Snippet containers a run that was killed left behind.
+        await asyncio.to_thread(SANDBOX.remove_leftovers)
     mcp = await MCPClient.from_config(CONFIG.mcp_config_path)
     broker = None if headless else PromptBroker()
     manager = SessionManager(
@@ -267,6 +273,28 @@ def _wire_terminal(
     if read_stdin:
         TerminalInput(on_line).start()
     return on_line
+
+
+def _announce_exec_mode(console: Console) -> None:
+    """Say where agents' code runs: on this machine, as you, unless it's
+    sandboxed (or TaskGenie itself runs in a container)."""
+    if CONFIG.exec_sandbox == "docker":
+        console.print(
+            Text(
+                f"Agents' code runs in Docker containers ({CONFIG.exec_image}, "
+                f"network: {CONFIG.exec_network}).",
+                style="dim",
+            )
+        )
+    elif not Path("/.dockerenv").exists():
+        console.print(
+            Text(
+                "Agents' code (exec_code / exec_workspace) runs on this machine as "
+                "you: it can read and change anything you can. Set "
+                "TASKGENIE_EXEC_SANDBOX=docker to run it in containers (README: Safety).",
+                style="yellow",
+            )
+        )
 
 
 def _version() -> str:

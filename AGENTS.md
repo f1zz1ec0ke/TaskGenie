@@ -52,7 +52,10 @@ Two storage zones per session:
 | `taskgenie/web/static/` | No-build frontend: `index.html`, `style.css`, `js/{app,store,graph,util}.js`, `vendor/` (Preact+htm, Cytoscape, qrcode-generator, with licenses). |
 | `scripts/demo_llm.py` | Scripted OpenAI-compatible server (streams, reasoning, a small company) for demos and end-to-end tests without a model. `--company N` / `--chaos P` / `--slots K` make it a scale and fault rehearsal; `GET /demo/stats`. |
 | `scripts/web_smoke.py` | Headless-browser smoke test of the web UI (Playwright) against the demo model; a CI job. |
-| `taskgenie/tools/work.py` | Worker tool schemas + dispatchers (read/write/edit/exec on scratch + workspace). |
+| `taskgenie/tools/work.py` | Worker tool schemas + dispatchers (read/write/edit/exec on scratch + workspace). Snippets: `_run_argv` (the process-wide cap), `_run_confined` (job object / process group, output cap, timeout), `_run_sandboxed` (Docker). |
+| `taskgenie/sandbox.py` | `SANDBOX`: running snippets and MCP servers in Docker containers (`TASKGENIE_EXEC_SANDBOX=docker`): one-time setup, the `docker run` command lines, removing containers. |
+| `taskgenie/sandbox_proxy.py` | The egress proxy sandboxed snippets reach the network through with `TASKGENIE_EXEC_NETWORK=packages` (runs in its own container; standard library only). |
+| `Dockerfile`, `compose.yaml` | All of TaskGenie in a container. |
 | `taskgenie/tools/management.py` | Manager + CEO tool schemas (hire/assign/await/review/rehire/fire/ask_user/complete/...). Dispatched directly by `Agent._execute_tool`. |
 | `taskgenie/tools/registry.py` | Tool registration, signature hashing for resume-time diff. |
 
@@ -189,6 +192,15 @@ Two storage zones per session:
   `Text` stops markup but not control characters: an agent could write the
   clipboard or redraw the prompt being answered. Anything an agent wrote
   (names, reports, file names) printed to the terminal is `clean()`ed.
+
+- **Agents' code runs only through `_run_argv`.** Anything that runs
+  code an agent wrote (or a command it chose) starts through it: that's
+  where the concurrency cap, the job object (Windows: started suspended,
+  joined, then resumed), the process group, the session home and the
+  Docker sandbox apply. With `TASKGENIE_EXEC_SANDBOX=docker` a snippet
+  that can't get a container doesn't run -- never fall back to the host.
+  Pass values into a container in the client's environment (`-e NAME`),
+  never on its command line, and never pass TaskGenie's own environment.
 
 - **Walk the workspace with `walk_files` / `is_link`** (tools/work.py),
   never `rglob` or bare `os.walk`: both follow Windows junctions out of it.

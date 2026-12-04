@@ -42,6 +42,7 @@ the hood.
 - Python 3.11+
 - An OpenAI-compatible endpoint (LM Studio, vLLM, llama.cpp, etc.) with a tool-calling model loaded. Parallel slots and conversation (prefix) caching help a lot -- see [Setting it up for your server](#setting-it-up-for-your-server).
 - `npx` / `uvx` on PATH for the default MCP servers (optional but recommended).
+- Docker, to keep agents' code off your machine (recommended: see [Safety](#safety)).
 
 ## Install
 
@@ -50,6 +51,10 @@ pip install -e .
 cp .env.example .env             # edit your endpoint and keys
 cp mcp.example.json mcp.json     # edit BRAVE_API_KEY or remove servers
 ```
+
+Agents run code. Before you start it on your own computer, read
+[Safety](#safety): the safe ways are TaskGenie in a container
+(`docker compose up -d --build`) or `TASKGENIE_EXEC_SANDBOX=docker`.
 
 ## Run
 
@@ -258,6 +263,14 @@ full list with comments. Key vars:
 | `TASKGENIE_COMPACT_AT_PCT` | `0.8` | Agents compact themselves at this fraction of the window |
 | `TASKGENIE_AUTOSAVE_SECONDS` | `30` | Save this often while a session runs, when something changed -- during turns and while the CEO waits on you (`0` = only between turns) |
 | `TASKGENIE_EXEC_TIMEOUT` | `60` | Seconds a worker's `exec_code` / `exec_workspace` may run |
+| `TASKGENIE_EXEC_SANDBOX` | `none` | Where snippets run: `none` (this machine, as you) or `docker` (a fresh container each, see [Safety](#safety)) |
+| `TASKGENIE_EXEC_NETWORK` | `none` | A sandboxed snippet's network: `none`, `packages` (HTTPS to `TASKGENIE_EXEC_ALLOWED_HOSTS` only) or `full` |
+| `TASKGENIE_EXEC_ALLOWED_HOSTS` | PyPI, npm, GitHub | Hosts `packages` lets snippets reach (comma-separated; subdomains included) |
+| `TASKGENIE_EXEC_IMAGE` | `python:3.12-slim` | The sandbox's image (a bigger one, with node or build tools, if your agents need them) |
+| `TASKGENIE_EXEC_MEMORY_MB` | `4096` | Memory one snippet and everything it starts may use together (`0` = no limit) |
+| `TASKGENIE_EXEC_MAX_PROCESSES` | `64` | Processes one snippet may have at once |
+| `TASKGENIE_EXEC_CPUS` | `2` | CPUs a sandboxed snippet may use |
+| `TASKGENIE_EXEC_CONCURRENCY` | CPUs, 2..8 | Snippets running at once, across all sessions (more wait their turn) |
 | `TASKGENIE_MAX_CONCURRENT_LLM` | `2` | Requests in flight at the model server: set it to the server's parallel slots. The rest wait in TaskGenie's queue, CEO and managers first |
 | `TASKGENIE_PRIORITY_SLOTS` | a quarter of the slots | Slots only the CEO, managers and the Archivist may use (`-1` = auto: 8 slots → 2; under 4 slots → none, and leads only go first in the queue) |
 | `TASKGENIE_RESEND_REASONING` | `true` | Send the model's reasoning back with each turn (under the field the server used). Needed by templates that keep earlier turns' thinking; turn off for an API that rejects it |
@@ -277,10 +290,87 @@ full list with comments. Key vars:
 
 ## Safety
 
-`exec_code` / `exec_workspace` run real subprocesses with a timeout
-and env scrub but are **not a security sandbox**. Run this in a VM. (On
-Windows each snippet runs in a job object, so a timeout ends everything
-it started.)
+Workers run code (`exec_code` / `exec_workspace`), and they decide what
+code from what they read: the task, files, web pages an MCP tool fetched,
+each other's messages. Text that tricks one agent (a prompt injection), or
+a model that's simply wrong, gets to run code. Managers and the CEO can't
+run code themselves, but they can hire a worker and tell it what to run.
+
+**By default that code runs on your computer, as you.** It can read and
+change anything you can -- your files, SSH keys, browser profiles and
+saved logins, other tools' tokens -- start programs at login, reach your
+network, and read TaskGenie's own web token to drive its UI. The file
+tools themselves are confined to the workspace; code isn't. TaskGenie
+says so when it starts.
+
+Pick one of these instead:
+
+1. **TaskGenie in a container** (simplest; no code runs on your machine):
+
+   ```bash
+   docker compose up -d --build
+   docker compose logs taskgenie    # the sign-in link
+   ```
+
+   It sees only the projects folder you mount (`./TaskGenie-projects` by
+   default, `TASKGENIE_PROJECTS_HOST_DIR` to change it); sessions live in a
+   Docker volume. The model server stays on your machine
+   (`host.docker.internal:1234`). The UI is published on 127.0.0.1 only:
+   for your phone over a VPN, add your VPN address in `compose.yaml`.
+   `--build-arg WITH_NODE=true` gives agents node and npm. MCP servers run
+   in the container too (mount your `mcp.json` at `/config/mcp.json`;
+   `npx` servers need node).
+   *What's still exposed:* everything inside the container -- including
+   TaskGenie's own token and sessions, so an agent's code can still drive
+   the UI -- and the network (the internet, your LAN, your model server).
+
+2. **The snippet sandbox** (`TASKGENIE_EXEC_SANDBOX=docker`; TaskGenie
+   runs on your machine, agents' code doesn't): each snippet runs in a
+   fresh container that sees only the session's workspace, the agent's
+   scratch and a home of the session's own (what `pip install` adds stays
+   for the session). Not your files, not TaskGenie's data or token, not
+   its environment (only `TASKGENIE_EXEC_ENV_PASSTHROUGH` names go in). It
+   runs unprivileged, with a read-only system, no capabilities and capped
+   memory, processes and CPU; a timeout removes the container. The
+   network is `TASKGENIE_EXEC_NETWORK`: `none` by default; `packages`
+   lets it reach `TASKGENIE_EXEC_ALLOWED_HOSTS` (PyPI, npm, GitHub) over
+   HTTPS through a proxy that refuses everything else and every private
+   address (your LAN, this machine, a VPN); `full` is Docker's own. If
+   Docker isn't running, snippets don't run -- never on the machine
+   instead. Needs Docker Desktop (Windows, macOS) or Docker; the image is
+   pulled on first use. A snippet takes about a second longer to start.
+   *What's still exposed:* the workspace (an agent can wreck or poison
+   the deliverables: treat them as untrusted code until you've read
+   them), other agents (through what they read), and with `packages`,
+   anything the allowed hosts accept (an agent could upload to GitHub).
+   Escaping takes a container or kernel exploit.
+
+MCP servers run as you too. Run them in containers: give a server a
+`"docker"` entry in `mcp.json` and TaskGenie starts it with `docker run`
+(no files of yours, only its `env`, capped resources):
+
+```json
+"fetch": {"docker": {"image": "mcp/fetch", "network": "full"}}
+```
+
+`"network"` is `none`, `packages` or `full` (default); `command` / `args`,
+if given, run in the image. A server that fetches or searches the web is
+still a way for data to leave, wherever it runs. Pin versions rather than
+letting `npx -y` / `uvx` fetch the latest at every start.
+
+Whatever the mode, each snippet runs in a Windows job object (or its own
+process group): nothing it starts outlives the call, and its processes and
+memory are capped (`TASKGENIE_EXEC_MAX_PROCESSES`, `_MEMORY_MB`); on
+Windows it can't touch other programs' windows or the clipboard. On the
+machine, snippets get a home of the session's own (profile, app data,
+temp, Python's user site), so a `pip install` or `npm -g` doesn't land in
+your profile or the site-packages TaskGenie runs from -- which also means
+they don't see packages you installed with `pip install --user`.
+`TASKGENIE_EXEC_CONCURRENCY` limits how many run at once. These limit
+accidents, not attacks.
+
+And: never start TaskGenie from an administrator terminal (every snippet
+would be admin), and keep secrets it doesn't need out of its `.env`.
 
 The web UI can steer agents that run shell commands, so it is locked down:
 token sign-in swapped for an HttpOnly SameSite=Strict cookie, private
