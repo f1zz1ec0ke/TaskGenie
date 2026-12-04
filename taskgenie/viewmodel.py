@@ -32,6 +32,8 @@ ACTIVITY_LOG_CAP = 200
 IDLE_GAP_SECONDS = 300.0
 EVENT_LOG_CAP = 1000
 STORY_CAP = 50
+# The conversation with the user (chat view): entries kept per session.
+CHAT_CAP = 500
 _TRIM_CHARS = 200
 _SUMMARY_CHARS = 300
 
@@ -245,6 +247,10 @@ class ViewModel:
         # path -> list of {agent_id, agent_name, tool, ts, mode}
         self.files: dict[str, list[dict[str, Any]]] = {}
         self.story: list[dict[str, Any]] = []
+        # The conversation: what the user said, the CEO's replies and
+        # questions, its exchanges with the team, reports, session notes.
+        self.chat: deque[dict[str, Any]] = deque(maxlen=CHAT_CAP)
+        self._new_chat: list[dict[str, Any]] = []
         # task handle -> the agent it was assigned to (for `waiting_on`)
         self.handles: dict[str, str] = {}
         # agent_id -> (tool, args) of the call awaiting its result
@@ -355,6 +361,7 @@ class ViewModel:
         patch."""
         state = {k: v for k, v in vars(self).items() if not k.startswith("_")}
         state["log"] = list(self.log)
+        state["chat"] = list(self.chat)
         state["agents"] = {aid: dict(vars(view)) for aid, view in self.agents.items()}
         state["pending_call"] = {
             aid: [tool, args] for aid, (tool, args) in self._pending_call.items()
@@ -368,10 +375,11 @@ class ViewModel:
         vm = cls(state.get("session_id"))
         pending = state.get("pending_call") or {}
         for key, value in state.items():
-            if key in ("agents", "log", "pending_call"):
+            if key in ("agents", "log", "chat", "pending_call"):
                 continue
             setattr(vm, key, value)
         vm.log = deque(state.get("log") or [], maxlen=EVENT_LOG_CAP)
+        vm.chat = deque(state.get("chat") or [], maxlen=CHAT_CAP)
         for aid, fields in (state.get("agents") or {}).items():
             view = AgentView(
                 aid,
@@ -422,6 +430,15 @@ class ViewModel:
         }
         self.log.append(entry)
         self._new_log.append(entry)
+
+    def _chat(self, event: Event, kind: str, **fields: Any) -> None:
+        entry = {"id": f"{event.ts:.6f}-{len(self.chat)}", "ts": event.ts, "kind": kind}
+        entry.update(fields)
+        self.chat.append(entry)
+        self._new_chat.append(entry)
+
+    def _is_root(self, view: AgentView | None) -> bool:
+        return view is not None and (view.role_type == "ceo" or view.id == self.root_id)
 
     def _on_spawn(self, event: Event, data: dict[str, Any]) -> None:
         aid = event.agent_id
@@ -484,6 +501,8 @@ class ViewModel:
         view.tool_calls += 1
         self.tool_calls_total += 1
         self._pending_call[view.id] = (tool, args)
+        if tool == "check_status" and self._is_root(view):
+            self._chat(event, "system", text=f"{view.name} is checking on the team")
         if tool == "await_results":
             handles = args.get("task_handles") or []
             view.waiting_on = [
@@ -550,6 +569,8 @@ class ViewModel:
         text = f"hired {data.get('child_name')} as {data.get('role_type')}"
         self._activity(view, "hire", text, event.ts)
         self._log(event, "hire", f"{view.name} {text}", "success")
+        if self._is_root(view):
+            self._chat(event, "system", text=f"{view.name} {text}")
 
     def _on_assign(self, event: Event, data: dict[str, Any]) -> None:
         view = self._view(event)
@@ -650,6 +671,10 @@ class ViewModel:
                 f"{view.name} BLOCKED: {trunc(view.blocker_reason, 70)}",
                 "warn",
             )
+            if self._is_root(view):
+                self._chat(
+                    event, "blocker", text=view.blocker_reason, needs=view.blocker_needs
+                )
         self._touch(view, event.ts)
 
     def _on_question(self, event: Event, data: dict[str, Any]) -> None:
@@ -660,6 +685,14 @@ class ViewModel:
         view.question_options = list(data.get("options", []) or [])
         view.question_context = data.get("context", "")
         view.status = "asking"
+        if self._is_root(view):
+            self._chat(
+                event,
+                "question",
+                text=view.question,
+                options=list(view.question_options),
+                context=view.question_context,
+            )
         self._activity(view, "question", trunc(view.question, 200), event.ts)
         self._log(
             event, "question", f"{view.name} asks: {trunc(view.question, 90)}", "warn"
@@ -735,6 +768,10 @@ class ViewModel:
             self._activity(view, "user_message", f"you: {trunc(text, 300)}", event.ts)
         else:
             view.inbox_pending += 1
+            if self._is_root(view):
+                self._chat(event, "user", text=text)
+            else:
+                self._chat(event, "user", text=text, to_id=view.id, to_name=view.name)
             self._log(
                 event,
                 "user_message",
@@ -770,6 +807,7 @@ class ViewModel:
         if "notice" in data and "phase" not in data:
             level = "warn" if data.get("level") == "warn" else "session"
             self._log(event, "notice", str(data.get("notice", "")), level)
+            self._chat(event, "system", text=str(data.get("notice", "")), level=level)
             return
         phase = data.get("phase")
         if phase:
@@ -780,6 +818,11 @@ class ViewModel:
                 self.info[key] = data[key]
         if phase:
             self._log(event, "session", f"session {phase}", "session")
+            if phase == "ended":
+                outcome = data.get("outcome") or "ended"
+                self._chat(event, "system", text=f"Session ended ({outcome}).")
+            elif phase == "interrupted":
+                self._chat(event, "system", text="Session stopped; resume it any time.")
         self._session_dirty = True
 
     def _on_prompt(self, event: Event, data: dict[str, Any]) -> None:
@@ -803,6 +846,78 @@ class ViewModel:
         self.report = dict(data)
         self._session_dirty = True
         self._report_dirty = True
+        from taskgenie.artifacts import render_markdown
+
+        text = str(data.get("report") or "")
+        # An excerpt, cut at a line so a table or list isn't cut mid-row,
+        # rendered like the report itself (raw HTML off).
+        excerpt = text if len(text) <= 1500 else text[:1500].rsplit("\n", 1)[0]
+        self._chat(
+            event,
+            "report",
+            text=excerpt,
+            html=render_markdown(excerpt),
+            full=len(excerpt) < len(text),
+        )
+
+    def _on_chat(self, event: Event, data: dict[str, Any]) -> None:
+        text = data.get("text")
+        if data.get("role") == "ceo":
+            self._chat(event, "ceo", text=str(text or ""), agent_id=event.agent_id)
+            view = self._view(event)
+            if view is not None:
+                self._activity(view, "chat", f"to you: {trunc(text, 300)}", event.ts)
+                self._log(
+                    event, "chat", f"{view.name} → you: {trunc(text, 100)}", "success"
+                )
+        elif text is None:
+            self._chat(event, "system", text="You ended it here.")
+        else:
+            self._chat(
+                event, "user", text=str(text), prompt_kind=data.get("prompt_kind")
+            )
+
+    def _on_mail(self, event: Event, data: dict[str, Any]) -> None:
+        sender = self._view(event)
+        recipient = self.agents.get(data.get("to_id") or "")
+        text = str(data.get("text") or "")
+        reply = bool(data.get("reply"))
+        to_name = data.get("to_name") or (recipient.name if recipient else "?")
+        if sender is not None:
+            self._activity(
+                sender,
+                "mail",
+                f"→ {to_name}: {trunc(text, 300)}",
+                event.ts,
+                target_id=data.get("to_id"),
+            )
+        if recipient is not None:
+            recipient.inbox_pending += 1
+            self._activity(
+                recipient,
+                "mail",
+                f"← {event.agent_name}: {trunc(text, 300)}",
+                event.ts,
+                target_id=event.agent_id,
+            )
+        self._log(event, "mail", f"{event.agent_name} → {to_name}: {trunc(text, 100)}")
+        if self._is_root(sender) or self._is_root(recipient):
+            self._chat(
+                event,
+                "mail",
+                text=trunc(text, 800),
+                from_id=event.agent_id,
+                from_name=event.agent_name,
+                to_id=data.get("to_id"),
+                to_name=to_name,
+                reply=reply,
+            )
+
+    def _on_mail_read(self, event: Event, data: dict[str, Any]) -> None:
+        view = self._view(event)
+        if view is not None:
+            view.inbox_pending = 0
+            self._dirty_agents.add(view.id)
 
     # -- reading ------------------------------------------------------------
 
@@ -839,6 +954,7 @@ class ViewModel:
         out = self.session_json()
         out["agents"] = {aid: v.summary() for aid, v in self.agents.items()}
         out["log"] = list(self.log)[-log_tail:]
+        out["chat"] = list(self.chat)
         return out
 
     def agent_detail(self, agent_id: str) -> dict[str, Any] | None:
@@ -854,6 +970,7 @@ class ViewModel:
             self._dirty_agents
             or self._new_log
             or self._new_activity
+            or self._new_chat
             or self._session_dirty
         ):
             return None
@@ -865,6 +982,7 @@ class ViewModel:
             ],
             "log": self._new_log,
             "activity": self._new_activity,
+            "chat": self._new_chat,
         }
         if self._session_dirty or self._dirty_agents:
             session = self.session_json()
@@ -877,6 +995,7 @@ class ViewModel:
         self._dirty_agents = set()
         self._new_log = []
         self._new_activity = []
+        self._new_chat = []
         self._session_dirty = False
         return out
 

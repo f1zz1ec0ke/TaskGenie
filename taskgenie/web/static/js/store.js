@@ -7,6 +7,7 @@
 import { storageGet, storageSet } from "./util.js";
 
 const LOG_CAP = 2000;
+const CHAT_CAP = 500;
 const ACTIVITY_CAP = 200;
 
 export const store = {
@@ -15,13 +16,15 @@ export const store = {
   session: null, // live session (without agents/log)
   agents: new Map(), // live agents by id
   log: [],
+  chat: [], // the conversation with the CEO (live session)
   live: new Set(), // agent ids currently asking the model (queued or generating)
   sched: null, // the model queue: {slots, reserved, running, waiting, queue: [...]}
   selected: null,
   follow: true, // selection follows the most recently active agent
   detail: null, // view-model detail of the selected agent (activity...)
   gen: null, // live generation of the selected agent
-  view: storageGet("tg.view", "org"),
+  // The conversation is the default view (the key changed when it became so).
+  view: storageGet("tg.view2", "chat"),
   replay: null, // {sid, total, until, marks, snapshot, agents: Map, files, ...}
   showFired: storageGet("tg.showFired", true),
   showWaits: storageGet("tg.showWaits", false),
@@ -65,6 +68,7 @@ export function view() {
       session: snap,
       agents: store.replay.agents,
       log: snap.log || [],
+      chat: snap.chat || [],
       live: new Set(),
     };
   }
@@ -73,6 +77,7 @@ export function view() {
     session: store.session,
     agents: store.agents,
     log: store.log,
+    chat: store.chat,
     live: store.live,
   };
 }
@@ -260,14 +265,16 @@ function onSnapshot(msg) {
     const sess = msg.session;
     const newSession = (sess?.session_id || null) !== (s.session?.session_id || null);
     if (sess) {
-      const { agents, log, ...rest } = sess;
+      const { agents, log, chat, ...rest } = sess;
       s.session = rest;
       s.agents = new Map(Object.entries(agents || {}));
       s.log = (log || []).slice(-LOG_CAP);
+      s.chat = (chat || []).slice(-CHAT_CAP);
     } else {
       s.session = null;
       s.agents = new Map();
       s.log = [];
+      s.chat = [];
     }
     s.live = new Set(msg.live || []);
     s.sched = msg.sched || null;
@@ -292,6 +299,10 @@ function onPatch(msg) {
   const prevReport = store.session?.report?.ts;
   update((s) => {
     for (const a of msg.agents || []) s.agents.set(a.id, a);
+    if (msg.chat?.length) {
+      s.chat.push(...msg.chat);
+      if (s.chat.length > CHAT_CAP) s.chat.splice(0, s.chat.length - CHAT_CAP);
+    }
     if (msg.log?.length) {
       s.log.push(...msg.log);
       if (s.log.length > LOG_CAP) s.log.splice(0, s.log.length - LOG_CAP);
@@ -408,7 +419,7 @@ export function setView(v) {
   update((s) => {
     s.view = v;
   });
-  storageSet("tg.view", v === "sessions" ? "org" : v);
+  storageSet("tg.view2", v === "sessions" ? "chat" : v);
   if (v === "sessions") loadSessions();
 }
 
@@ -445,7 +456,7 @@ export async function openReplay(sid, until) {
         finalReportHtml: data.final_report_html || null,
         playing: keepPlaying,
       };
-      if (s.view === "sessions") s.view = "org";
+      if (s.view === "sessions") s.view = "chat";
       if (s.selected && !s.replay.agents.has(s.selected)) {
         s.selected = null;
         s.detail = null;

@@ -53,7 +53,12 @@ logger = logging.getLogger(__name__)
 def build_followup_message(user_text: str) -> str:
     # Kept terse on purpose: the CEO prompt's FOLLOW-UPS section already
     # explains team persistence and workspace reuse.
-    return f"USER FOLLOW-UP: {user_text}\n\nCall `complete` when this follow-up is addressed."
+    return (
+        f"USER FOLLOW-UP: {user_text}\n\n"
+        "If this asks for new work, do it and `complete` with an updated report. If "
+        "it's only a question or conversation, answer with `reply_to_user`, then "
+        "`stand_by` (that keeps the report the user already has)."
+    )
 
 
 def build_unblock_message(user_response: str, tool_diff: str | None) -> str:
@@ -206,7 +211,7 @@ async def cancel_tree_tasks(org: Org, timeout: float = 2.0) -> None:
     pending = [
         t
         for a in list(org.agents.values())
-        for t in a.task_assignments.values()
+        for t in [*a.task_assignments.values(), *a.side_tasks]
         if not t.done()
     ]
     for t in pending:
@@ -307,7 +312,15 @@ def plan_resume(session: Session) -> ResumePlan:
     # were already handled; only a pause after it is current.
     resolved_idx = -1
     for i, h in enumerate(history):
-        if h["kind"] in ("answer", "unblock", "done", "followup", "abandoned", "error"):
+        if h["kind"] in (
+            "answer",
+            "unblock",
+            "done",
+            "standby",
+            "followup",
+            "abandoned",
+            "error",
+        ):
             resolved_idx = i
     last_pause = next(
         (
@@ -485,6 +498,9 @@ class SessionRunner:
                 self.phase("ended", outcome="resume cancelled")
                 return 0
             message = resolved
+        else:
+            # A new session: its task opens the conversation.
+            self._publish("chat", role="user", text=message, prompt_kind="task")
         assert message is not None
 
         while True:
@@ -498,6 +514,23 @@ class SessionRunner:
                     {"report": result.report or "", "title": "Done: your turn"},
                     last_followup,
                 )
+                if nxt is None:
+                    self.phase("ended", outcome="done")
+                    self._resume_hint()
+                    return 0
+                last_followup = nxt
+                self.session.mark_followup(nxt)
+                await self._save()
+                message = build_followup_message(nxt)
+                continue
+
+            if result.kind == "standby":
+                # A conversational turn: no new report, no artifacts.
+                self.session.mark_standby(result.report)
+                await self._save()
+                if self.options.headless:
+                    return 0
+                nxt = await self._followup_loop({"title": "Your turn"}, last_followup)
                 if nxt is None:
                     self.phase("ended", outcome="done")
                     self._resume_hint()

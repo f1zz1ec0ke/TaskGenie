@@ -377,6 +377,7 @@ class WebHub:
                                 for aid, entry in change["activity"]
                                 if aid == conn.watching
                             ],
+                            "chat": change.get("chat", []),
                             "session": change.get("session"),
                         }
                     )
@@ -537,6 +538,8 @@ class WebHub:
             return None
         if kind in ("agent_message", "agent_pause", "agent_resume", "agent_fire"):
             return self._agent_command(conn, kind, msg)
+        if kind == "chat_send":
+            return self._chat_send(conn, msg)
         if kind == "start_session":
             self._require_serve()
             task = _text(msg.get("task"), "Describe the task first.")
@@ -565,6 +568,42 @@ class WebHub:
             await self.manager.stop(sid)
             return None
         raise CommandError(f"Unknown request {kind!r}.")
+
+    def _chat_send(self, conn: Connection, msg: dict[str, Any]) -> dict[str, Any]:
+        """What the user typed in the conversation, routed by the session's
+        state: it answers the CEO's open question / blocker, or is the next
+        follow-up between turns; mid-run it's a message to the CEO (which
+        wakes it); with no session yet it starts one (serve mode)."""
+        text = _text(msg.get("text"), "Say something first.")
+        if len(text) > MAX_MESSAGE_CHARS:
+            raise CommandError(
+                f"Messages are limited to {MAX_MESSAGE_CHARS:,} characters."
+            )
+        sid = conn.session_id
+        prompt = self.broker.pending_for(sid) if sid else None
+        if prompt is not None:
+            self.broker.reply(prompt.id, text)
+            return {"routed": prompt.kind}
+        active = self.manager.get(sid)
+        if active is not None and active.running and active.ceo is not None:
+            token = SESSION_ID.set(active.session_id)
+            try:
+                delivery = active.ceo.post_user_message(text)
+            finally:
+                SESSION_ID.reset(token)
+            return {"routed": "message", "delivery": delivery}
+        if sid is not None and self.view(sid) is not None:
+            raise CommandError(
+                "This session has ended. Resume it from Sessions to keep talking, "
+                "or start a new one."
+            )
+        self._require_serve()
+        try:
+            active = self.manager.start_new(text)
+        except (RuntimeError, ValueError, OSError) as e:
+            raise CommandError(str(e)) from e
+        self._show(conn, active.session_id)
+        return {"routed": "started", "session_id": active.session_id}
 
     def _show(self, conn: Connection, session_id: str) -> None:
         """Point the browser that started / resumed a session at it (its
@@ -600,11 +639,7 @@ class WebHub:
                     raise CommandError(
                         f"Messages are limited to {MAX_MESSAGE_CHARS:,} characters."
                     )
-                agent.post_user_message(text)
-                running = agent.status == "working"
-                return {
-                    "delivery": "next turn" if running else "when it next runs",
-                }
+                return {"delivery": agent.post_user_message(text)}
             if kind == "agent_pause":
                 for a in targets:
                     a.pause()

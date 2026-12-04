@@ -84,9 +84,10 @@ def _is_task(msg: dict[str, Any]) -> bool:
     if msg.get("role") != "user":
         return False
     text = str(msg.get("content", ""))
-    return not text.startswith(
-        ("[Message from the user", "[archived summary", "You did not call")
-    )
+    if text.startswith(("[Message from", "[Reply from")):
+        # Mail -- unless it's what woke an idle agent to answer it.
+        return "You're between assignments" in text
+    return not text.startswith(("[archived summary", "You did not call"))
 
 
 def _since_task(
@@ -126,7 +127,15 @@ def _call(tool: str, /, **args: Any) -> dict[str, Any]:
 
 def _plan(who: str, messages: list[dict[str, Any]], ask: bool) -> dict[str, Any]:
     """Next reply for `who`: {reasoning, content, calls}."""
-    turns, task, after = _since_task(messages)
+    step = _mail_step(
+        who, messages, worker=who in ALL_DOERS or who.endswith("Reviewer")
+    )
+    if step is not None:
+        return step
+    _turns, task, after = _since_task(messages)
+    turns = _script_turns(after)
+    if who == "CEO" and (chat := _chat_followup(task)) is not None:
+        return chat
     results = _results(after)
     handles = [r["task_handle"] for r in results if "task_handle" in r]
     hired = {
@@ -404,6 +413,199 @@ def _report(followup: bool = False) -> str:
     )
 
 
+# -- messages (the chat with the CEO, agent-to-agent mail) ---------------------------
+#
+# Mail arrives as a `user` message starting "[Message from ..." / "[Reply
+# from ...". The CEO answers the user (check_status, ask a manager, reply);
+# managers and workers answer whoever wrote. These turns don't advance the
+# scripts above, and neither does an `await_results` a message cut short.
+
+_MAIL_PREFIXES = ("[Message from", "[Reply from")
+_MAIL_TOOLS = {"check_status", "message", "reply_to_user", "wait_for_messages"}
+
+
+def _is_mail(msg: dict[str, Any]) -> bool:
+    return msg.get("role") == "user" and str(msg.get("content", "")).startswith(
+        _MAIL_PREFIXES
+    )
+
+
+def _tool_names(msg: dict[str, Any]) -> list[str]:
+    return [
+        (tc.get("function") or {}).get("name", "") for tc in msg.get("tool_calls") or []
+    ]
+
+
+def _partial(value: Any) -> bool:
+    return isinstance(value, dict) and any(
+        isinstance(v, dict) and v.get("status") == "still_running"
+        for v in value.values()
+    )
+
+
+def _script_turns(after: list[dict[str, Any]]) -> int:
+    """Assistant turns that moved the script on: not ones spent on mail,
+    nor an await_results a message cut short."""
+    replies = {
+        m.get("tool_call_id"): _safe_json(m.get("content"))
+        for m in after
+        if m.get("role") == "tool"
+    }
+    count = 0
+    for m in after:
+        if m.get("role") != "assistant":
+            continue
+        calls = m.get("tool_calls") or []
+        names = {(tc.get("function") or {}).get("name", "") for tc in calls}
+        if names and names <= _MAIL_TOOLS:
+            continue
+        if "await_results" in names and any(
+            (tc.get("function") or {}).get("name") == "await_results"
+            and _partial(replies.get(tc.get("id")))
+            for tc in calls
+        ):
+            continue
+        count += 1
+    return count
+
+
+def _open_handles(after: list[dict[str, Any]]) -> list[str]:
+    assigned = [r["task_handle"] for r in _results(after) if "task_handle" in r]
+    finished = {
+        h
+        for r in _results(after)
+        for h, v in r.items()
+        if isinstance(v, dict)
+        and v.get("status") not in (None, "still_running", "woken")
+    }
+    return [h for h in assigned if h not in finished]
+
+
+def _reawait(handles: list[str]) -> list[dict[str, Any]]:
+    return [_call("await_results", task_handles=handles)] if handles else []
+
+
+def _mail_step(
+    who: str, messages: list[dict[str, Any]], worker: bool
+) -> dict[str, Any] | None:
+    """A reply if `who` has mail to deal with, else None."""
+    _turns, task, after = _since_task(messages)
+    open_handles = _open_handles(after)
+    if task.startswith(_MAIL_PREFIXES):
+        # Woken between assignments to answer: answer, done.
+        if not any(m.get("role") == "assistant" for m in after):
+            state = "my file is written" if worker else "my team's work is delivered"
+            return {
+                "content": "Answering.",
+                "calls": [
+                    _call("complete", report=f"All good: {state}; nothing pending.")
+                ],
+            }
+        return None
+    last = messages[-1] if messages else {}
+    text = str(last.get("content", ""))
+    if _is_mail(last):
+        body = text.split("]:", 1)[-1].strip()
+        if who == "CEO":
+            if "[Message from the user" in text:
+                managers = [aid for name, aid in _known(messages).items()]
+                if body.rstrip().endswith("?"):
+                    calls = [_call("check_status")]
+                    if managers:
+                        calls.append(
+                            _call(
+                                "message",
+                                to=managers[0],
+                                text="The user is asking how it's going. Where are you at?",
+                            )
+                        )
+                    return {
+                        "reasoning": "The user wants an update: check the team, ask a manager.",
+                        "content": "Let me check on the team.",
+                        "calls": calls,
+                    }
+                return {
+                    "content": "Noted.",
+                    "calls": [
+                        _call(
+                            "reply_to_user",
+                            text=f'Got it: "{body[:80]}". I\'ll pass it on to the team.',
+                        ),
+                        *_reawait(open_handles),
+                    ],
+                }
+            sender = re.match(r"\[(?:Reply|Message) from ([^,(\]]+)", text)
+            name = sender.group(1).strip() if sender else "A manager"
+            return {
+                "content": "Passing that on.",
+                "calls": [
+                    _call("reply_to_user", text=f"{name} says: {body[:300]}"),
+                    *_reawait(open_handles),
+                ],
+            }
+        sender_id = re.search(r"\(id ([^)]+)\)\]", text)
+        to = sender_id.group(1) if sender_id else "manager"
+        if worker:
+            answer = "On it, my file is nearly done."
+        else:
+            assigned = [r for r in _results(after) if "task_handle" in r]
+            done = len(assigned) - len(open_handles)
+            answer = f"{done} of {len(assigned)} done, the rest are working."
+        return {
+            "content": "Answering.",
+            "calls": [_call("message", to=to, text=answer), *_reawait(open_handles)],
+        }
+    prev = next((m for m in reversed(messages) if m.get("role") == "assistant"), None)
+    if (
+        who == "CEO"
+        and prev is not None
+        and "check_status" in _tool_names(prev)
+        and last.get("role") == "tool"
+    ):
+        status = next(
+            (
+                str(m.get("content"))
+                for m in reversed(messages)
+                if m.get("role") == "tool"
+                and str(m.get("content", "")).startswith("Status at")
+            ),
+            "",
+        )
+        summary = (
+            status.splitlines()[0].split("--", 1)[-1].strip() if status else "busy"
+        )
+        return {
+            "content": "Here's where we are.",
+            "calls": [
+                _call(
+                    "reply_to_user",
+                    text=f"Quick update: {summary} I've asked a manager for detail and will pass it on.",
+                ),
+                *_reawait(open_handles),
+            ],
+        }
+    return None
+
+
+def _chat_followup(task: str) -> dict[str, Any] | None:
+    """A follow-up that's just a question: answer it and stand by."""
+    if not task.startswith("USER FOLLOW-UP"):
+        return None
+    question = task.split("\n", 1)[0].replace("USER FOLLOW-UP: ", "")
+    if not question.rstrip().endswith("?"):
+        return None
+    return {
+        "content": "That's a question, not new work.",
+        "calls": [
+            _call(
+                "reply_to_user",
+                text="Everything is delivered and reviewed; the report and files are up to date.",
+            ),
+            _call("stand_by", note="answered a question"),
+        ],
+    }
+
+
 # -- a big company (--company N) ---------------------------------------------------
 #
 # The CEO hires departments; in a big company each department hires teams;
@@ -478,7 +680,12 @@ def _outcomes(after: list[dict[str, Any]]) -> list[tuple[str, Any, bool]]:
 def _company_plan(
     who: str, messages: list[dict[str, Any]], company: Company
 ) -> dict[str, Any]:
+    step = _mail_step(who, messages, worker=company.is_worker(who))
+    if step is not None:
+        return step
     _turns, task, after = _since_task(messages)
+    if who == "CEO" and (chat := _chat_followup(task)) is not None:
+        return chat
     outcomes = _outcomes(after)
     note = _user_note(messages)
     prefix = f'Noted your message ("{note[:80]}"). ' if note else ""
@@ -544,7 +751,9 @@ def _company_plan(
                 for k in todo
             ],
         }
-    if not any(tool == "await_results" and ok for tool, _v, ok in outcomes):
+    if not any(
+        tool == "await_results" and ok and not _partial(v) for tool, v, ok in outcomes
+    ):
         return {
             "content": f"Waiting on {len(handles)}.",
             "calls": [_call("await_results", task_handles=list(handles.values()))],

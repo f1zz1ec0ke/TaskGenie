@@ -36,7 +36,7 @@ from typing import Any
 from taskgenie.config import CONFIG
 from taskgenie.context import count_tokens
 from taskgenie.llm import LLM, is_context_length_error
-from taskgenie.prompts import NO_TOOL_CALL_NUDGE
+from taskgenie.prompts import MAIL_PREFIXES, NO_TOOL_CALL_NUDGE
 
 # Per-message cap used ONLY when the full transcript overflows the
 # archivist's context window (see compact_messages).
@@ -136,6 +136,9 @@ def _is_instruction(msg: dict[str, Any]) -> bool:
     if not isinstance(content, str):
         return False
     if content.startswith(ARCHIVED_SUMMARY_PREFIX):
+        return False
+    # Mail ("how's it going?") is conversation, not the task to keep.
+    if content.startswith(MAIL_PREFIXES):
         return False
     return content != NO_TOOL_CALL_NUDGE
 

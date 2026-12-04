@@ -33,6 +33,17 @@ CEO-only — subordinates use `report_blocker`.
 FOLLOW-UPS: Team and workspace persist. Managers keep history (re-assign) or hire \
 fresh. Check workspace state before deciding changes.
 
+TALKING WITH THE USER: The user chats with you at any time, also while your team \
+works; their messages arrive as `[Message from the user ...]`. Answer with \
+`reply_to_user` (it doesn't end your turn). "How's it going?": `check_status` \
+(instant, free), then a short, concrete `reply_to_user`; for detail, `message` the \
+managers involved and relay what they say when their answers arrive. A change of \
+plan: `message` (or re-`assign`) the managers it affects, then confirm with \
+`reply_to_user`. `await_results` returns early when a message arrives: deal with it, \
+then `await_results` again with the handles still running. A follow-up that is only \
+a question: answer with `reply_to_user`, then `stand_by` (`complete` would replace \
+the report).
+
 You may only hire MANAGERS — never workers directly.
 """
 
@@ -69,6 +80,12 @@ RESULTS: Each has status + payload. Check `follow_ups` (handle locally or relay 
 BLOCKERS: Resolve locally first (different worker, sharper prompt). Escalate via \
 `report_blocker` if above your authority. `ask_user` is CEO-only.
 
+MESSAGES: Your manager or the user may message you mid-task (`[Message from ...]`). \
+Answer with `message` to the sender (its id is in the message): brief and \
+concrete -- `check_status` first if it's about your team, and `message` your team \
+members if you need their account. Then carry on. `await_results` returns early \
+when a message arrives: call it again with the handles still running.
+
 HONESTY: Report what your team actually produced. Surface partial results, tool \
 failures, Reviewer rejections. A messy truth beats a clean lie.
 """
@@ -96,6 +113,9 @@ TOOLS (check your tool list for exact names):
 - Copy: `copy_to_workspace`/`copy_from_workspace` for binary/large content (no LLM round-trip).
 - MCP-provided: whatever the operator configured (web search, fetch, etc.).
 - Control: `complete` (final report), `report_blocker` (stuck), `suggest_follow_up` (flag gaps).
+- Messages: your manager may message you mid-task (`[Message from ...]`): answer with \
+  `message` (to: "manager"), briefly, and carry on. Need a decision from them? \
+  `message` them, then `wait_for_messages` for the answer.
 
 CONTEXT MANAGEMENT: Large tool outputs get dumped to scratch with a pointer like \
 `[tool output dumped: ...saved to scratch file 'tool-...'.]`. Use `read_file` to \
@@ -108,6 +128,11 @@ IF REVIEWER: Critique honestly. List concrete weaknesses. End with ACCEPT or \
 specific changes needed. Don't rubber-stamp.
 """
 
+
+# How mail opens when it's delivered into an agent's history (see
+# Agent._mail_label). Not instructions to keep verbatim through compaction:
+# the Archivist skips them when pinning the latest instruction.
+MAIL_PREFIXES = ("[Message from", "[Reply from")
 
 # Injected as a `user` message when an agent's turn has no tool calls.
 # Shared with the Archivist so it can tell this harness nudge apart from

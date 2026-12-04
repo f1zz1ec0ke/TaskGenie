@@ -7,11 +7,14 @@ hire workers (or sub-managers), who do the actual work. Every agent is the
 same `Agent` class -- what differs is the tailored role prompt the parent
 writes when hiring them.
 
-You watch and steer the whole company from a **web UI**: the org chart
-fans out into a box per team as agents are hired, and clicking any agent
-shows what it is generating right now -- token by token -- plus its
-activity, full message history and charter. You can message, pause or
-fire any agent mid-run, and answer the CEO from your phone.
+You run the company by **talking to the CEO**: a chat in the web UI
+(or your terminal) where you give it the task, ask how it's going, change
+the plan or answer its questions -- also while the team works. The CEO
+checks on its team, asks the managers, and tells you. Behind the chat, the
+org chart fans out into a box per team as agents are hired, and clicking
+any agent shows what it is generating right now -- token by token -- plus
+its activity, full message history and charter. You can message, pause or
+fire any agent mid-run, from your phone too.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for how everything works under
 the hood.
@@ -22,6 +25,8 @@ the hood.
 - **Parallel departments** -- CEO fans out independent facets to concurrent managers.
 - **Required Reviewer pattern** -- Teams hire a Reviewer; manager iterates until it signs off.
 - **Shared workspace** -- Workers write real files via `write_workspace`, modify via `edit_workspace` with conflict detection. Files land in `./TaskGenie/<project>/`.
+- **Talk to the CEO, any time** -- Ask "how's it going?" mid-run: the CEO reads its team's live status (`check_status`), messages the managers involved, and answers you in the chat. Waiting on its team doesn't stop it hearing you.
+- **Agents message each other** -- Any agent can `message` anyone below it or its own manager. A message wakes an agent that's waiting on its team; an idle one is woken just to answer.
 - **Blockers + user questions** -- Agents can `report_blocker` (propagates up) or `ask_user` (CEO only).
 - **Session persistence** -- Ctrl+C saves state; `--resume` picks up where you left off.
 - **Web UI** -- Live org chart, per-agent live generation (including model "thinking"), activity, history, files with who-wrote-what, stats, sarcastic Story Mode narrator, replay of past sessions. Works on a phone.
@@ -86,6 +91,13 @@ Prompts can be answered in the browser **or** typed in the terminal.
 
 ### The web UI
 
+- **Chat** (the default view) -- your conversation with the CEO: the task,
+  what you said, its replies, questions and blockers (answer right there),
+  each report as it lands, and its exchanges with the managers. Type at any
+  time: mid-run it's a message the CEO answers between steps; when the CEO
+  is asking you something it's your answer; after a report it's your
+  follow-up (a question gets an answer, new work gets done). Click a name
+  to inspect that agent.
 - **Org chart** -- every manager's team is a box; boxes nest for sub-teams.
   A glowing ring means the agent is generating right now; a dotted ring
   means it's waiting for a model slot (the header shows `6/8 slots · 37
@@ -106,11 +118,12 @@ Prompts can be answered in the browser **or** typed in the terminal.
   (start / resume / stop / replay with a timeline scrubber).
 - With several sessions running, the header switches between them and
   flags any that needs you.
-- When the CEO asks a question, gets blocked, or finishes a turn, a card
-  appears for your answer or follow-up (with Retry / Reset team / Export /
-  End session), plus an alert sound and a flashing tab title.
+- When the CEO asks a question, gets blocked, or finishes a turn, the
+  chat asks for your answer or follow-up (with Retry / Reset team / Export
+  / End session), plus an alert sound and a flashing tab title; on the
+  other views a card appears for it.
 
-Keyboard: `1`-`7` views, `j`/`k` next/previous agent, `g` follow, `f`
+Keyboard: `1`-`8` views, `j`/`k` next/previous agent, `g` follow, `f`
 hide fired agents, `w` waits, `.` fit, `m` message the selected agent, `/` search the
 log, `?` help, `Esc` close.
 
@@ -151,8 +164,10 @@ reports it all. `tests/test_rehearsal.py` runs a small version in CI, and
 ### Follow-ups
 
 When the CEO completes a turn you stay in the session: send a follow-up
-from the card in the browser (or type it in the terminal). Commands:
-`/done`, `/status`, `/retry`, `/reset`, `/export`.
+in the chat (or type it in the terminal). New work gets done and a new
+report replaces the old one; a question ("did the tests pass?") just gets
+an answer, and the report stays. Commands: `/done`, `/status`, `/retry`,
+`/reset`, `/export`.
 
 ## Where files land
 

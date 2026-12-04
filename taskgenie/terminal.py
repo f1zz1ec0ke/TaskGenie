@@ -41,6 +41,8 @@ _EVENT_KINDS = frozenset(
         "fire",
         "user_message",
         "control",
+        "chat",
+        "mail",
     }
 )
 
@@ -78,6 +80,13 @@ def format_event(event: Event) -> str | None:
         if data.get("delivered"):
             return None
         detail = f"message from you queued: {_clip(data.get('text'))}"
+    elif kind == "chat":
+        if data.get("role") != "ceo":
+            return None  # what the user said: they know
+        detail = f"(to you) {_clip(data.get('text'), 400)}"
+    elif kind == "mail":
+        verb = "replied to" if data.get("reply") else "->"
+        detail = f"{verb} {data.get('to_name', '?')}: {_clip(data.get('text'), 120)}"
     else:  # control
         detail = f"{data.get('action', '?')} by you"
     ts = datetime.fromtimestamp(event.ts).strftime("%H:%M:%S")
@@ -139,6 +148,8 @@ class EventPrinter:
                     "fire": "red",
                     "user_message": "magenta",
                     "control": "magenta",
+                    "chat": "bold cyan",
+                    "mail": "dim",
                 }.get(event.kind, "dim")
                 self._console.print(Text(line, style=style))
             else:

@@ -89,6 +89,35 @@ def seal_unanswered_tool_calls(messages: list[dict[str, Any]]) -> int:
     return added
 
 
+def _short_args(args: dict[str, Any]) -> str:
+    parts = []
+    for k, v in (args or {}).items():
+        sv = str(v)
+        parts.append(f"{k}={sv if len(sv) <= 40 else sv[:37] + '...'}")
+    return ", ".join(parts)
+
+
+def _clip(text: str, n: int) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= n else text[: n - 1] + "..."
+
+
+def _ago(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m{seconds % 60:02d}s"
+    return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
+
+
+def _subtree(agent: Agent) -> list[Agent]:
+    out = [agent]
+    for child in agent.children:
+        out.extend(_subtree(child))
+    return out
+
+
 class Agent:
     """Recursive agent: CEO, manager, and worker are all this class with different prompts/tools."""
 
@@ -171,6 +200,7 @@ class Agent:
         self._resume_event: asyncio.Event | None = None
         # Bumped by every event this agent emits (see save_fingerprint).
         self._revision: int = 0
+        self._init_runtime()
         self.scratch_dir = scratch_for(self.id, root=org.scratch_root)
         # Shared workspace for deliverables: workers write here via
         # write_workspace; everyone can read it.
@@ -272,6 +302,7 @@ class Agent:
         agent.paused = False
         agent._resume_event = None
         agent._revision = 0
+        agent._init_runtime()
         agent.blocker_reason = d.get("blocker_reason", "")
         agent.blocker_needs = d.get("blocker_needs", "")
         agent.follow_ups = d.get("follow_ups", [])
@@ -411,8 +442,23 @@ class Agent:
         )
 
     def _set_status(self, status: Status, **extra: Any) -> None:
+        if status != self.status:
+            self.status_since = time.time()
         self.status = status
         self._emit("state", status=status, **extra)
+
+    def _init_runtime(self) -> None:
+        """State that only lives while the process runs (not saved)."""
+        self.side_tasks: set[asyncio.Task[Any]] = set()  # reply runs
+        self._mail_event: asyncio.Event | None = None
+        self._in_reply_run = False
+        self.current_task = ""
+        self.status_since = time.time()
+        # (tool, when, short args) of the last tool call; for check_status
+        self.last_tool: tuple[str, float, str] | None = None
+        self.last_said = ""
+        # Agent ids this one is blocked on in await_results.
+        self.waiting_on: list[str] = []
 
     def _result(self, **kwargs: Any) -> RunResult:
         """Build a RunResult with THIS agent's compaction telemetry attached.
@@ -646,6 +692,7 @@ class Agent:
         """Execute the agent loop: narrate, call LLM, dispatch tools, repeat until terminal."""
         logger.debug(f"Agent {self.name} starting run")
         self.messages.append({"role": "user", "content": task})
+        self.current_task = task
         self._set_status("working", task=task)
 
         result: RunResult | None = None
@@ -704,12 +751,308 @@ class Agent:
 
     # -- user controls (web UI) -------------------------------------------
 
-    def post_user_message(self, text: str) -> None:
-        """Queue a message from the user. It is added to this agent's
-        history at the start of its next turn -- immediately if it's
-        running, otherwise whenever it is next assigned work."""
-        self.inbox.append({"text": text, "ts": time.time()})
+    # -- mail -----------------------------------------------------------------
+    #
+    # Every agent has a mailbox (`inbox`): messages from the user and from
+    # other agents (`message`). Mail is read at the start of the agent's next
+    # turn, and it wakes an agent that's waiting -- in `await_results` or
+    # `wait_for_messages` -- so a manager blocked on its team still answers.
+    # An idle agent (between assignments) that gets a message from another
+    # agent is woken just to answer it: a short run whose `complete` report
+    # goes back to the sender as a reply.
+
+    def post_user_message(self, text: str) -> str:
+        """Queue a message from the user. Returns when it'll be read."""
         self._emit("user_message", text=text, delivered=False)
+        self.inbox.append({"text": text, "ts": time.time()})
+        self._wake()
+        return "next turn" if self._busy() else "when it next runs"
+
+    def receive_mail(self, text: str, sender: Agent, *, reply: bool = False) -> str:
+        """Deliver a message from another agent. Returns when it'll be read."""
+        entry = {
+            "text": text,
+            "ts": time.time(),
+            "from_id": sender.id,
+            "from_name": sender.name,
+            "reply": reply,
+        }
+        if self._busy():
+            self.inbox.append(entry)
+            self._wake()
+            return "at their next step"
+        # Only a message (not a reply) wakes anyone, and an agent that was
+        # itself woken to answer may only wake its own team: chains of
+        # wake-ups run down the tree and end at the leaves.
+        if (
+            not reply
+            and self.role_type != "ceo"
+            and self.status != "fired"
+            and (not sender._in_reply_run or sender._is_ancestor_of(self))
+        ):
+            self._start_reply_run(entry, sender)
+            return "now (they were idle and have been woken to answer)"
+        self.inbox.append(entry)
+        self._wake()
+        return "when they next run"
+
+    def _cancel_side_tasks(self) -> None:
+        """Stop a reply this agent is in the middle of (it was fired)."""
+        for t in list(self.side_tasks):
+            t.cancel()
+
+    def _busy(self) -> bool:
+        return self.status == "working" or self._in_reply_run
+
+    def _wake(self) -> None:
+        if self._mail_event is None:
+            self._mail_event = asyncio.Event()
+        self._mail_event.set()
+
+    def _mail_waiter(self) -> asyncio.Event:
+        if self._mail_event is None:
+            self._mail_event = asyncio.Event()
+        return self._mail_event
+
+    def _start_reply_run(self, entry: dict[str, Any], sender: Agent) -> None:
+        """Wake an idle agent to answer `sender`'s message: its `complete`
+        report is mailed back as the reply. A reply never starts another
+        reply run, so two agents can't ping-pong forever."""
+        prompt = (
+            f"{self._mail_label(entry)}: {entry['text']}\n\n"
+            f"You're between assignments and {sender.name} is waiting for your "
+            "answer. Do only what the message asks (check your files or your team "
+            "if you must), then call `complete`: your report is sent back to them "
+            "as your reply. Keep it short."
+        )
+        self._in_reply_run = True
+
+        async def answer() -> None:
+            stopped = False
+            try:
+                result = await self.run(prompt)
+                text = result.report or result.reason or result.error or "(no answer)"
+            except asyncio.CancelledError:
+                # Fired (or the session is stopping): the sender still
+                # hears back, then the cancellation goes on.
+                stopped = True
+                text = f"(stopped before answering: {self.name} is {self.status})"
+            except Exception as e:  # noqa: BLE001 -- the sender still hears back
+                text = f"(couldn't answer: {type(e).__name__}: {e})"
+            finally:
+                self._in_reply_run = False
+            self._emit(
+                "mail", to_id=sender.id, to_name=sender.name, text=text, reply=True
+            )
+            sender.receive_mail(text, self, reply=True)
+            if stopped:
+                raise asyncio.CancelledError
+
+        task = asyncio.get_running_loop().create_task(
+            answer(), name=f"reply-{self.name}"
+        )
+        self.side_tasks.add(task)
+        task.add_done_callback(self.side_tasks.discard)
+
+    def _mail_label(self, entry: dict[str, Any]) -> str:
+        """How a piece of mail introduces itself in the history."""
+        sender_id = entry.get("from_id")
+        if not sender_id:
+            return "[Message from the user, who is supervising this run]"
+        sender = self.org.agents.get(sender_id)
+        name = entry.get("from_name") or sender_id
+        if self.parent is not None and sender_id == self.parent.id:
+            who = f"{name}, your manager"
+        elif any(c.id == sender_id for c in self.children):
+            who = f"{name}, your direct report"
+        elif sender is not None and self._is_ancestor_of(sender):
+            who = f"{name}, in your team"
+        else:
+            who = name
+        kind = "Reply from" if entry.get("reply") else "Message from"
+        return f"[{kind} {who} (id {sender_id})]"
+
+    def _deliver_mail(self) -> None:
+        """Turn the mailbox into one `user` message (start of a turn)."""
+        if self._mail_event is not None:
+            self._mail_event.clear()
+        if not self.inbox:
+            return
+        pending, self.inbox = self.inbox, []
+        self.messages.append(
+            {
+                "role": "user",
+                "content": "\n\n".join(
+                    f"{self._mail_label(m)}: {m['text']}" for m in pending
+                ),
+            }
+        )
+        from_user = [m["text"] for m in pending if not m.get("from_id")]
+        if from_user:
+            self._emit("user_message", text="\n\n".join(from_user), delivered=True)
+        if len(from_user) < len(pending):
+            self._emit("mail_read", count=len(pending) - len(from_user))
+
+    def _is_ancestor_of(self, other: Agent) -> bool:
+        node = other.parent
+        while node is not None:
+            if node is self:
+                return True
+            node = node.parent
+        return False
+
+    def _resolve_recipient(self, to: str) -> Agent | str:
+        """Someone this agent may message: anyone below it, or its manager."""
+        key = (to or "").strip()
+        if key.lower() in ("manager", "parent", "boss"):
+            if self.parent is None:
+                return "you have no manager; to talk to the user, use `reply_to_user`"
+            return self.parent
+        target = self.org.agents.get(key)
+        if target is None:
+            named = [
+                a for a in self.org.agents.values() if a.name == key and a is not self
+            ]
+            target = named[0] if len(named) == 1 else None
+        if target is None:
+            return (
+                f"no agent with id {key!r} (use the id from `check_status` or `hire`)"
+            )
+        if target is self:
+            return "that's you"
+        if target is not self.parent and not self._is_ancestor_of(target):
+            return (
+                f"{target.name} isn't in your team: you can message anyone below you "
+                "and your own manager"
+            )
+        if target.status == "fired":
+            return f"{target.name} was fired"
+        return target
+
+    async def _tool_message(self, to: str, text: str) -> str:
+        target = self._resolve_recipient(to)
+        if isinstance(target, str):
+            return f"[error] {target}"
+        text = (text or "").strip()
+        if not text:
+            return "[error] the message is empty"
+        self._emit("mail", to_id=target.id, to_name=target.name, text=text)
+        how = target.receive_mail(text, self)
+        return (
+            f"Sent to {target.name} ({target.status}); they'll read it {how}. "
+            "Their answer will arrive as a message: `await_results` and "
+            "`wait_for_messages` wake for it."
+        )
+
+    async def _tool_wait_for_messages(self, seconds: int = 120) -> str:
+        if self.inbox:
+            return "You have new messages; they're shown next."
+        limit = max(1, min(int(seconds or 120), 900))
+        self.waiting_on = ["(messages)"]
+        try:
+            await asyncio.wait_for(self._mail_waiter().wait(), timeout=limit)
+        except TimeoutError:
+            return f"No messages arrived in {limit}s."
+        finally:
+            self.waiting_on = []
+        return "New messages arrived; they're shown next."
+
+    def _tool_reply_to_user(self, text: str) -> str:
+        if self.role_type != "ceo":
+            return (
+                "[error] only the CEO talks to the user: `message` your manager instead"
+            )
+        text = (text or "").strip()
+        if not text:
+            return "[error] the reply is empty"
+        self._emit("chat", role="ceo", text=text)
+        return "Sent to the user."
+
+    def _tool_check_status(
+        self, agent_ids: list[str] | None = None, depth: int = 2
+    ) -> str:
+        depth = max(1, min(int(depth or 2), 4))
+        if agent_ids:
+            roots: list[Agent] = []
+            for aid in agent_ids:
+                target = self.org.agents.get(aid)
+                if target is None or not self._is_ancestor_of(target):
+                    return f"[error] {aid} isn't in your team"
+                roots.append(target)
+        else:
+            roots = list(self.children)
+        if not roots:
+            return "You have no team yet: `hire` someone first."
+        scheduler = getattr(LLM, "scheduler", None)  # absent on test doubles
+        waiting_list = scheduler.snapshot().get("queue", []) if scheduler else []
+        queue = {
+            q["agent_id"]: (i + 1, q["lane"])
+            for i, q in enumerate(waiting_list)
+            if q.get("agent_id")
+        }
+        queue_len = len(waiting_list)
+        generating = set(LIVE.active())
+        now = time.time()
+        everyone: list[Agent] = []
+        lines: list[str] = []
+
+        def describe(agent: Agent, level: int) -> None:
+            everyone.append(agent)
+            pad = "  " * (level - 1)
+            bits = [
+                f"{pad}- {agent.name} ({agent.role_type}, id {agent.id}): {agent.status}"
+            ]
+            if agent.status in ("working", "blocked", "idle", "done", "interrupted"):
+                bits[0] += f" for {_ago(now - agent.status_since)}"
+            if agent.current_task:
+                bits.append(f'task: "{_clip(agent.current_task, 140)}"')
+            waiting = [
+                self.org.agents[w].name
+                for w in agent.waiting_on
+                if w in self.org.agents
+            ]
+            if waiting:
+                bits.append("waiting on " + ", ".join(waiting))
+            elif "(messages)" in agent.waiting_on:
+                bits.append("waiting for a message")
+            elif agent.id in queue:
+                pos, _lane = queue[agent.id]
+                bits.append(f"waiting for a model slot (#{pos} of {queue_len})")
+            elif agent.id in generating:
+                bits.append("thinking right now")
+            if agent.last_tool is not None:
+                tool, ts, args = agent.last_tool
+                bits.append(f"last tool {tool}({args}) {_ago(now - ts)} ago")
+            if agent.last_said:
+                bits.append(f'last said: "{_clip(agent.last_said, 160)}"')
+            if agent.status == "blocked" and agent.blocker_reason:
+                bits.append(f"blocked: {_clip(agent.blocker_reason, 120)}")
+            if agent.inbox:
+                bits.append(f"{len(agent.inbox)} unread message(s)")
+            if agent.children and level >= depth:
+                counts: dict[str, int] = {}
+                for member in _subtree(agent)[1:]:
+                    counts[member.status] = counts.get(member.status, 0) + 1
+                bits.append(
+                    "team: "
+                    + ", ".join(f"{n} {st}" for st, n in sorted(counts.items()))
+                )
+            lines.append("; ".join(bits))
+            if level < depth:
+                for child in agent.children:
+                    describe(child, level + 1)
+
+        for root in roots:
+            describe(root, 1)
+        totals: dict[str, int] = {}
+        for root in roots:
+            for member in _subtree(root):
+                totals[member.status] = totals.get(member.status, 0) + 1
+        summary = ", ".join(f"{n} {st}" for st, n in sorted(totals.items()))
+        return (
+            f"Status at {time.strftime('%H:%M:%S')} -- {sum(totals.values())} in "
+            f"scope: {summary}.\n" + "\n".join(lines)
+        )
 
     def pause(self) -> None:
         """Hold this agent at its next turn boundary. An agent blocked in
@@ -736,18 +1079,7 @@ class Agent:
             if not self.paused:  # resumed between the check and the clear
                 break
             await self._resume_event.wait()
-        if self.inbox:
-            pending, self.inbox = self.inbox, []
-            text = "\n\n".join(m["text"] for m in pending)
-            self.messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        f"[Message from the user, who is supervising this run]: {text}"
-                    ),
-                }
-            )
-            self._emit("user_message", text=text, delivered=True)
+        self._deliver_mail()
 
     def fire_by_user(self, reason: str) -> str:
         """Fire this agent on the user's behalf, through its parent (the
@@ -882,6 +1214,7 @@ class Agent:
             self.messages.append(self._build_assistant_message(content, tool_calls))
 
             if content.strip():
+                self.last_said = content.strip()
                 self._emit("narrate", text=content.strip())
 
             if not tool_calls:
@@ -911,6 +1244,31 @@ class Agent:
                     continue
 
                 self._emit("tool_call", tool=name, args=args)
+                self.last_tool = (name, time.time(), _short_args(args))
+
+                if name == "stand_by" and self.role_type == "ceo":
+                    still = [
+                        h for h, t in self.task_assignments.items() if not t.done()
+                    ]
+                    if still:
+                        self.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc["id"],
+                                "content": (
+                                    f"[error] {len(still)} task(s) still running "
+                                    f"({', '.join(still)}): `await_results` them "
+                                    "first, then `complete` or `stand_by`."
+                                ),
+                            }
+                        )
+                        continue
+                    note = str(args.get("note", "") or "")
+                    self._set_status("idle")
+                    self._seal_tool_batch(tool_calls, i, "Standing by for the user.")
+                    return self._result(
+                        kind="standby", report=note, follow_ups=self._take_follow_ups()
+                    )
 
                 if name == "complete":
                     report = args.get("report", content or "")
@@ -1151,6 +1509,14 @@ class Agent:
             return self._tool_rehire(**args)
         if name == "fire":
             return self._tool_fire(**args)
+        if name == "check_status":
+            return self._tool_check_status(**args)
+        if name == "message":
+            return await self._tool_message(**args)
+        if name == "wait_for_messages":
+            return await self._tool_wait_for_messages(**args)
+        if name == "reply_to_user":
+            return self._tool_reply_to_user(**args)
         dispatcher = REGISTRY.dispatcher(name)
         if dispatcher is not None:
             return await dispatcher(self, args)
@@ -1197,6 +1563,13 @@ class Agent:
             return {"error": child}
         if child.status == "fired":
             return {"error": f"{child.name} was fired and cannot be assigned tasks"}
+        if child._in_reply_run:
+            return {
+                "error": (
+                    f"{child.name} is answering a message right now. Try again in a "
+                    "moment (`wait_for_messages` wakes you when they answer)."
+                )
+            }
         if child.status == "working":
             return {
                 "error": (
@@ -1225,38 +1598,71 @@ class Agent:
     async def _tool_await_results(
         self, task_handles: list[str]
     ) -> dict[str, dict[str, Any]]:
+        """Wait for the handles' results -- or for mail. A message (from the
+        user, the manager or the team) ends the wait early: finished handles
+        report as usual, the others as `still_running` (they keep going;
+        the agent awaits them again after reading its mail)."""
         results: dict[str, dict[str, Any]] = {}
+        live: dict[str, asyncio.Task[RunResult]] = {}
         for h in task_handles:
             t = self.task_assignments.get(h)
-            if not t:
+            if t is None:
                 results[h] = self._result_for_missing_handle(h)
                 self._delivered_handles.add(h)
-                continue
+            else:
+                live[h] = t
+        mail = self._mail_waiter()
+        waiting = {h: t for h, t in live.items() if not t.done()}
+        if waiting and not mail.is_set():
+            mail_wait = asyncio.ensure_future(mail.wait())
             try:
-                r = await t
+                while waiting and not mail.is_set():
+                    self.waiting_on = [self.task_targets.get(h, h) for h in waiting]
+                    # Raises CancelledError if WE are cancelled (Ctrl+C, our
+                    # parent fired us): never swallowed. A cancelled child
+                    # just completes its task and is reported below.
+                    await asyncio.wait(
+                        {*waiting.values(), mail_wait},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    waiting = {h: t for h, t in waiting.items() if not t.done()}
+            finally:
+                mail_wait.cancel()
+                self.waiting_on = []
+        for h, t in live.items():
+            if not t.done():
+                child = self.org.agents.get(self.task_targets.get(h, ""))
+                results[h] = {
+                    "status": "still_running",
+                    "agent_id": child.id if child else None,
+                    "agent_name": child.name if child else None,
+                }
+                continue
+            if t.cancelled():
+                results[h] = {"status": "cancelled"}
+            elif t.exception() is not None:
+                exc = t.exception()
+                results[h] = {
+                    "status": "error",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            else:
+                r = t.result()
                 results[h] = (
                     r.to_tool_payload()
                     if isinstance(r, RunResult)
-                    else {
-                        "status": "done",
-                        "report": str(r),
-                    }
+                    else {"status": "done", "report": str(r)}
                 )
-            except asyncio.CancelledError:
-                # `await t` raises CancelledError in two situations:
-                #   1. the CHILD task was cancelled (fired, /reset): report it.
-                #   2. THIS agent's own task is being cancelled (Ctrl+C, or
-                #      our parent fired us): MUST propagate. Swallowing it
-                #      here kept the agent running -- making LLM calls,
-                #      hiring, writing files -- after it was told to stop.
-                # Task.cancelling() (3.11+) is nonzero only in case 2.
-                current = asyncio.current_task()
-                if current is not None and current.cancelling():
-                    raise
-                results[h] = {"status": "cancelled"}
-            except Exception as e:  # noqa: BLE001 -- a crashed child is reported to the parent, not raised
-                results[h] = {"status": "error", "error": f"{type(e).__name__}: {e}"}
             self._delivered_handles.add(h)
+        if any(v.get("status") == "still_running" for v in results.values()):
+            results["_note"] = {
+                "status": "woken",
+                "message": (
+                    "A message arrived for you (shown next). Handles marked "
+                    "still_running are still working: answer the message if it "
+                    "needs an answer, then call `await_results` again with them."
+                ),
+            }
         return results
 
     def _result_for_missing_handle(self, handle: str) -> dict[str, Any]:
@@ -1345,6 +1751,7 @@ class Agent:
         # cancellation handler keeps an existing 'fired' status instead of
         # overwriting it with 'interrupted'.
         child._set_status("fired", reason=reason)
+        child._cancel_side_tasks()
         fired_below = child._fire_descendants(f"{child.name} was fired")
         for handle, t in list(self.task_assignments.items()):
             if self.task_targets.get(handle) == child.id and not t.done():
@@ -1368,6 +1775,7 @@ class Agent:
             if sub.status != "fired":
                 sub._set_status("fired", reason=reason)
                 count += 1
+            sub._cancel_side_tasks()
             count += sub._fire_descendants(reason)
         for t in self.task_assignments.values():
             if not t.done():

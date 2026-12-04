@@ -3,7 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-RunKind = Literal["done", "blocked", "question", "exhausted", "error"]
+# "standby": the CEO ended a conversational turn without a new report
+# (`stand_by`); like a question, it's a pause, not an ending.
+RunKind = Literal["done", "blocked", "question", "exhausted", "error", "standby"]
 
 
 @dataclass
@@ -44,6 +46,8 @@ class RunResult:
                 "options": self.options,
                 "context": self.context,
             }
+        elif self.kind == "standby":
+            payload = {"status": "standby", "note": self.report}
         elif self.kind == "exhausted":
             payload = {
                 "status": "exhausted",

@@ -25,7 +25,7 @@ Two storage zones per session:
 
 | File | What it owns |
 |---|---|
-| `taskgenie/agent.py` | `Agent` class. Run loop, tool dispatch, compaction integration, pipeline guard. Most "agent behavior" lives here. |
+| `taskgenie/agent.py` | `Agent` class. Run loop, tool dispatch, compaction integration, pipeline guard, mail (inbox, `message`, waking `await_results`, reply runs), `check_status`. Most "agent behavior" lives here. |
 | `taskgenie/llm.py` | `LMStudioClient`. Retry-with-backoff, streaming; every call goes through `LLM.scheduler`. |
 | `taskgenie/scheduler.py` | `SlotScheduler`: TaskGenie's own model queue. Never more requests in flight than the server's slots; lanes (CEO, managers + system, workers, background), reserved priority slots, a system cap. |
 | `taskgenie/org.py` | `Org`: one session's agents (by id) and its scratch / workspace roots; `current_org()`. |
@@ -123,6 +123,19 @@ Two storage zones per session:
   `snapshot`: with hundreds of agents the writes take seconds. Agent
   files are only ever written under new names; `state.json` is the
   commit point. Don't write into `agents/` any other way.
+
+- **Waits wake for mail.** Anything an agent waits on for a long time
+  (`await_results`, `wait_for_messages`) must also return when
+  `_mail_waiter()` is set, or the user and its manager can't reach it
+  until the wait ends. A wait that returns early must leave its unfinished
+  work resumable (`await_results` doesn't mark `still_running` handles
+  delivered). Mail is read only at the turn boundary (`_deliver_mail`).
+
+- **Reply runs only go downhill.** An idle agent woken to answer a
+  message runs in `side_tasks`; a reply never wakes anyone, and an agent
+  in a reply run may only wake its own team. Keep both rules, or two
+  agents can wake each other forever. Anything that cancels an agent's
+  tasks (fire, shutdown) must cancel `side_tasks` too.
 
 - **Never put tokens on the bus.** Streaming pieces go through
   `live.LIVE`; the bus is bounded and every bus event is written to

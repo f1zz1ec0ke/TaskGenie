@@ -149,22 +149,34 @@ class Smoke:
             page.wait_for_url(f"{base}/")
             expect(page.locator(".brand-name")).to_have_text("TaskGenie")
 
-            step("start a session")
-            page.locator("button.tab", has_text="Sessions").click()
-            page.locator(".sessions textarea").fill("Build a platformer with ball pits")
-            page.locator(".sessions input").fill("smoke")
-            page.locator(".sessions button", has_text="Start").click()
+            step("start a session from the chat")
+            expect(page.locator("button.tab.on")).to_have_text("Chat")
+            box = page.locator(".chat-input textarea")
+            box.fill("Build a platformer with ball pits")
+            box.press("Enter")
+            expect(page.locator(".user-bubble").first).to_contain_text("ball pits")
 
-            step("answer the CEO's question")
-            expect(page.locator(".prompt h2")).to_have_text(
-                "The CEO has a question", timeout=30_000
-            )
-            page.locator(".prompt .options button").first.click()
+            step("answer the CEO's question in the chat")
+            options = page.locator(".question-bubble .options button")
+            expect(options.first).to_be_visible(timeout=30_000)
+            options.first.click()
+
+            step("talk to the CEO while the team works")
+            box.fill("How's it going?")
+            box.press("Enter")
+            # Mid-run it's a message the CEO answers between steps; if the
+            # team already finished, it's a follow-up the CEO answers and
+            # stands by. Either way the CEO replies in the chat.
+            expect(
+                page.locator(".ceo-bubble:not(.question-bubble)").first
+            ).to_be_visible(timeout=60_000)
 
             step("wait for the report")
-            expect(page.locator(".prompt h2")).to_have_text(
-                "Done: your turn", timeout=120_000
+            expect(page.locator(".report-bubble .markdown")).to_be_visible(
+                timeout=120_000
             )
+            expect(page.locator(".chat-status.you")).to_be_visible(timeout=120_000)
+            page.locator("button.tab", has_text="Org chart").click()
             agents = self.agent_count()
             assert agents >= 9, f"expected the whole company in the chart, got {agents}"
 
@@ -192,7 +204,8 @@ class Smoke:
             page.set_viewport_size({"width": 1280, "height": 720})
 
             step("end the session")
-            page.locator(".prompt button", has_text="End session").click()
+            page.locator("button.tab", has_text="Chat").click()
+            page.locator(".chat-actions button", has_text="End session").click()
             page.locator(".dialog button", has_text="End session").click()
             expect(page.locator(".chip", has_text="Ended")).to_be_visible(
                 timeout=20_000

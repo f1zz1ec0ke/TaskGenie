@@ -71,9 +71,15 @@ _AWAIT_RESULTS_SCHEMA = {
     "function": {
         "name": "await_results",
         "description": (
-            "Block until the given task handles complete, then return each subordinate's "
+            "Wait until the given task handles complete, then return each subordinate's "
             "structured result: {status: 'done'|'blocked'|'error', ...}. Pass multiple "
-            "handles to gather parallel work."
+            "handles to gather parallel work.\n"
+            "Returns EARLY when a message arrives for you (from the user, your manager or "
+            "someone in your team): handles that finished have their result, the rest "
+            "come back as {status: 'still_running'} and the message is shown next. "
+            "Answer it if it needs an answer, then call `await_results` again with the "
+            "handles still running -- they keep going meanwhile. Don't `complete` while "
+            "handles are still running: that cancels them."
         ),
         "parameters": {
             "type": "object",
@@ -274,6 +280,135 @@ _SUGGEST_FOLLOW_UP_SCHEMA = {
 }
 
 
+_CHECK_STATUS_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "check_status",
+        "description": (
+            "See how your team is doing right now, without interrupting anyone: for each "
+            "member, its status and for how long, its current task, what it's waiting on "
+            "(its team, or a model slot), its last tool and what it last said, unread "
+            "messages and blockers -- plus a count by status. Instant and free (no one is "
+            "asked; this reads the live state). Use it whenever you're asked how things are "
+            "going, before messaging anyone. To get someone's own account, `message` them."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "agent_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Members to report on (anyone in your team). Default: your direct reports.",
+                },
+                "depth": {
+                    "type": "integer",
+                    "description": "Levels to show below each one (1 = just them, default 2, max 4).",
+                },
+            },
+            "required": [],
+        },
+    },
+}
+
+_MESSAGE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "message",
+        "description": (
+            "Send a message to someone in your team (any level below you) or to your own "
+            "manager: a question, a heads-up, a change of plan. Doesn't end your turn.\n"
+            "- If they're working, they read it at their next step; if they're waiting "
+            "on their own team, it wakes them.\n"
+            "- If they're idle (between assignments), they're woken to answer it, and "
+            "their answer comes back to you as a message.\n"
+            "Answers arrive as messages: `await_results` and `wait_for_messages` both "
+            "wake for them. To give someone new WORK, use `assign` instead. To answer a "
+            "message you received, `message` its sender back (its id is in the message)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "to": {
+                    "type": "string",
+                    "description": "Agent id (or 'manager' for your own manager).",
+                },
+                "text": {
+                    "type": "string",
+                    "description": "The message. Be specific about what you need back.",
+                },
+            },
+            "required": ["to", "text"],
+        },
+    },
+}
+
+_WAIT_FOR_MESSAGES_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "wait_for_messages",
+        "description": (
+            "Wait until a message arrives for you (e.g. the answer to one you sent), or "
+            "until `seconds` pass. Returns at once if one is already waiting. The messages "
+            "are shown next. Managers waiting on their team's work should use "
+            "`await_results`, which also wakes for messages."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "seconds": {
+                    "type": "integer",
+                    "description": "Most seconds to wait (default 120, max 900).",
+                },
+            },
+            "required": [],
+        },
+    },
+}
+
+_REPLY_TO_USER_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "reply_to_user",
+        "description": (
+            "Say something to the user in your conversation with them: answer their "
+            "question, give a progress update, confirm a change of plan. Doesn't end your "
+            "turn or wait for an answer (use `ask_user` when you need one). Plain prose, "
+            "a few sentences; the user is reading on a phone as often as not."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "What to tell the user."},
+            },
+            "required": ["text"],
+        },
+    },
+}
+
+_STAND_BY_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "stand_by",
+        "description": (
+            "End this turn without a new final report, and wait for the user's next "
+            "message. Use it after you've answered a follow-up that was conversation, not "
+            "new work (a question about the work, a status check): `complete` would replace "
+            "the report the user already has. Only when no subordinate is still working."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "note": {
+                    "type": "string",
+                    "description": "Optional one-line note for the session history.",
+                },
+            },
+            "required": [],
+        },
+    },
+}
+
+
 def register_management_tools() -> None:
     for schema in [
         _HIRE_SCHEMA,
@@ -282,12 +417,17 @@ def register_management_tools() -> None:
         _REVIEW_SCHEMA,
         _REHIRE_SCHEMA,
         _FIRE_SCHEMA,
+        _CHECK_STATUS_SCHEMA,
     ]:
         REGISTRY.register(schema, kind="management", version="1.0")
     REGISTRY.register(_COMPLETE_SCHEMA, kind="both", version="1.0")
     REGISTRY.register(_REPORT_BLOCKER_SCHEMA, kind="both", version="1.0")
     REGISTRY.register(_SUGGEST_FOLLOW_UP_SCHEMA, kind="both", version="1.0")
+    REGISTRY.register(_MESSAGE_SCHEMA, kind="both", version="1.0")
+    REGISTRY.register(_WAIT_FOR_MESSAGES_SCHEMA, kind="both", version="1.0")
     REGISTRY.register(_ASK_USER_SCHEMA, kind="ceo", version="1.0")
+    REGISTRY.register(_REPLY_TO_USER_SCHEMA, kind="ceo", version="1.0")
+    REGISTRY.register(_STAND_BY_SCHEMA, kind="ceo", version="1.0")
 
 
 register_management_tools()

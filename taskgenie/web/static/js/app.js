@@ -50,13 +50,14 @@ function useMedia(query) {
 }
 
 const VIEWS = [
-  ["org", "Org chart", "1"],
-  ["log", "Log", "2"],
-  ["files", "Files", "3"],
-  ["story", "Story", "4"],
-  ["stats", "Stats", "5"],
-  ["report", "Report", "6"],
-  ["sessions", "Sessions", "7"],
+  ["chat", "Chat", "1"],
+  ["org", "Org chart", "2"],
+  ["log", "Log", "3"],
+  ["files", "Files", "4"],
+  ["story", "Story", "5"],
+  ["stats", "Stats", "6"],
+  ["report", "Report", "7"],
+  ["sessions", "Sessions", "8"],
 ];
 
 // -- small pieces -----------------------------------------------------------------
@@ -182,7 +183,7 @@ function PairBody() {
 
 function HelpBody() {
   const keys = [
-    ["1-7", "Switch views (org, log, files, story, stats, report, sessions)"],
+    ["1-8", "Switch views (chat, org, log, files, story, stats, report, sessions)"],
     ["j / k", "Next / previous agent"],
     ["g", "Toggle follow mode (inspector follows the latest activity)"],
     ["f", "Show / hide fired agents"],
@@ -241,7 +242,7 @@ function Header() {
   return html`<header class="topbar">
     <div class="brand" title=${`TaskGenie ${s.server?.version || ""}`}><span class="logo" aria-hidden="true">◆</span><span class="brand-name">TaskGenie</span></div>
     <div class="title">
-      <div class="task" title=${task || ""}>${task || (s.server?.mode === "serve" ? "No session yet: start one from Sessions" : "Starting…")}</div>
+      <div class="task" title=${task || ""}>${task || (s.server?.mode === "serve" ? "No session yet: tell the CEO what you need" : "Starting…")}</div>
       ${sess &&
       html`<div class="meta">
         <${PhaseChip} phase=${sess.phase} replay=${v.replay} />
@@ -283,7 +284,7 @@ function SessionSwitcher({ current }) {
     <button class=${`btn small ${waiting ? "attention" : ""}`} title="Running sessions" aria-haspopup="menu" aria-expanded=${open}
       onClick=${() => setOpen(!open)}>${waiting ? html`<span class="badge-dot"></span>` : null}${running.length} running ▾</button>
     ${open && html`<div class="menu switcher-menu" role="menu">
-      ${running.map((r) => html`<button role="menuitem" class=${r.session_id === current ? "on" : ""} onClick=${() => { setOpen(false); watchSession(r.session_id); setView("org"); }}>
+      ${running.map((r) => html`<button role="menuitem" class=${r.session_id === current ? "on" : ""} onClick=${() => { setOpen(false); watchSession(r.session_id); setView("chat"); }}>
         <span class="switcher-task">${r.task}</span>
         <span class="row gap small">${r.needs_you ? html`<span class="chip tone-asking">Needs you</span>` : html`<${PhaseChip} phase=${r.phase} />`}</span>
       </button>`)}
@@ -747,6 +748,179 @@ function DetailsPane({ agent }) {
 
 // -- the prompt card (CEO question / blocker / follow-up) ---------------------------------
 
+// -- chat: the conversation with the CEO (the default view) -----------------------
+
+// The follow-up commands, shared by the chat and the prompt card.
+async function runCommand(name, confirm) {
+  if (confirm && !(await confirmDialog(confirm))) return false;
+  try {
+    await socket.request({ t: "command", name });
+    return true;
+  } catch (e) {
+    toast(e.message, "error");
+    return false;
+  }
+}
+
+const END_SESSION_CONFIRM = (runMode) => ({
+  title: "End this session?",
+  body: runMode
+    ? "TaskGenie will exit (this page will disconnect). The session is saved; resume it any time with taskgenie --resume."
+    : "The session is saved; you can resume it later from Sessions.",
+  confirm: "End session",
+});
+
+const RESET_CONFIRM = {
+  title: "Reset the team?",
+  body: "Every subordinate is fired; the CEO and the workspace stay. The next follow-up starts with a fresh team.",
+  confirm: "Reset",
+  danger: true,
+};
+
+function AgentLink({ id, name }) {
+  const v = view();
+  if (!id || !v.agents.has(id)) return html`<b>${name}</b>`;
+  return html`<a href="#" class="agent-link" onClick=${(e) => { e.preventDefault(); selectAgent(id); }}>${name}</a>`;
+}
+
+function ChatEntry({ e, openQuestion, onOption, busy }) {
+  const time = html`<span class="chat-time">${fmtTime(e.ts)}</span>`;
+  switch (e.kind) {
+    case "user":
+      return html`<div class="chat-row me">
+        <div class="bubble user-bubble">${e.to_name ? html`<div class="chat-to">to <${AgentLink} id=${e.to_id} name=${e.to_name} /></div>` : null}
+          <div class="pre">${e.text}</div>${time}</div></div>`;
+    case "ceo":
+      return html`<div class="chat-row them"><div class="avatar" aria-hidden="true">◆</div>
+        <div class="bubble ceo-bubble"><div class="chat-who">CEO</div><div class="pre">${e.text}</div>${time}</div></div>`;
+    case "question":
+      return html`<div class="chat-row them"><div class="avatar" aria-hidden="true">◆</div>
+        <div class="bubble ceo-bubble question-bubble"><div class="chat-who">The CEO asks</div>
+          <div class="pre q">${e.text}</div>${e.context && html`<div class="muted small">${e.context}</div>`}
+          ${openQuestion && e.options?.length > 0 && html`<div class="options">${e.options.map((o) => html`<button class="btn small" disabled=${busy} onClick=${() => onOption(o)}>${o}</button>`)}</div>`}
+          ${time}</div></div>`;
+    case "blocker":
+      return html`<div class="chat-row them"><div class="avatar" aria-hidden="true">◆</div>
+        <div class="bubble ceo-bubble blocker-bubble"><div class="chat-who">The CEO is blocked</div>
+          <div class="pre">${e.text}</div>${e.needs && html`<div class="small"><b>Needs from you:</b> ${e.needs}</div>`}${time}</div></div>`;
+    case "report":
+      return html`<div class="chat-row them"><div class="avatar" aria-hidden="true">◆</div>
+        <div class="bubble report-bubble"><div class="chat-who">Report</div>
+          ${e.html
+            ? html`<div class=${`markdown report-excerpt ${e.full || (e.text || "").split("\n").length > 12 ? "fade" : ""}`} dangerouslySetInnerHTML=${{ __html: e.html }}></div>`
+            : html`<div class="pre report-excerpt">${e.text}</div>`}
+          <div class="row gap"><button class="btn small" onClick=${() => setView("report")}>${e.full ? "Read the full report" : "Open the report"}</button>
+            <button class="btn small" onClick=${() => setView("files")}>Files</button></div>${time}</div></div>`;
+    case "mail":
+      return html`<div class="chat-mail" title=${e.text}>
+        <${AgentLink} id=${e.from_id} name=${e.from_name} />${` ${e.reply ? "replied to" : "→"} `}<${AgentLink} id=${e.to_id} name=${e.to_name} />${": "}<span class="mail-text">${clip(e.text, 280)}</span>${" "}${time}</div>`;
+    default:
+      return html`<div class=${`chat-system ${e.level === "warn" ? "warn" : ""}`}>${e.text} ${time}</div>`;
+  }
+}
+
+// What the CEO is up to while you're not being asked anything.
+function ChatStatus({ ceo, prompt }) {
+  const v = view();
+  if (prompt) return html`<div class="chat-status you"><span class="queued-dot"></span>Waiting for you</div>`;
+  if (!ceo || !sessionRunning()) return null;
+  const queued = queuePositions().get(ceo.id);
+  if (v.live.has(ceo.id) && !queued) return html`<div class="chat-status"><span class="pulse-dot"></span>The CEO is thinking…</div>`;
+  if (queued) return html`<div class="chat-status"><span class="queued-dot"></span>The CEO is waiting for a model slot (#${queued.position})</div>`;
+  const waits = (ceo.waiting_on || []).map((id) => v.agents.get(id)?.name).filter(Boolean);
+  const working = [...v.agents.values()].filter((a) => a.status === "working").length;
+  return html`<div class="chat-status"><span class="pulse-dot calm"></span>
+    ${waits.length ? `The CEO is waiting on ${waits.join(", ")}` : "The team is working"}${working ? ` · ${working} working` : ""}</div>`;
+}
+
+function ChatView() {
+  const s = useStore();
+  const v = view();
+  const sess = v.session;
+  const chat = v.chat || [];
+  const prompt = !v.replay ? sess?.prompt : null;
+  const ceo = sess?.root_id ? v.agents.get(sess.root_id) : null;
+  const running = sessionRunning();
+  const serve = s.server?.mode === "serve";
+  const runMode = s.server?.mode === "run";
+  const scroller = useRef();
+  const input = useRef();
+  const [stick, setStick] = useState(true);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (stick && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+  });
+  const lastQuestion = [...chat].reverse().find((e) => e.kind === "question");
+  const send = async (value) => {
+    const t = (value ?? text).trim();
+    if (!t || busy) return;
+    setBusy(true);
+    try {
+      await socket.request({ t: "chat_send", text: t });
+      if (value === undefined) setText("");
+      setStick(true);
+    } catch (e) {
+      toast(e.message, "error");
+    } finally {
+      setBusy(false);
+      input.current?.focus();
+    }
+  };
+  const abandon = async () => {
+    if (!prompt || !(await confirmDialog({ title: "Abandon this task?", body: "The session is saved; you can resume it later.", confirm: "Abandon", danger: true }))) return;
+    try {
+      await socket.request({ t: "abandon", prompt_id: prompt.id });
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+  const ended = !!sess && !running && !v.replay;
+  // Running: answer / message the CEO. No session yet: start one (serve).
+  const canType = !v.replay && (running || (!sess && serve));
+  const placeholder = v.replay ? "This is a replay"
+    : ended ? "This session has ended. Resume it from Sessions to keep talking."
+    : !sess ? (serve ? "What should the team do?" : "Starting…")
+    : prompt?.kind === "question" ? "Answer the CEO…"
+    : prompt?.kind === "blocker" ? "Tell the CEO how to get unblocked…"
+    : prompt?.kind === "followup" ? "Ask the CEO anything, or give the team more work…"
+    : "Message the CEO: it answers between steps, even while the team works…";
+  const onKey = (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      send();
+    }
+  };
+  return html`<div class="chatview">
+    <div class="chat-thread" ref=${scroller} onScroll=${(e) => { const el = e.target; setStick(el.scrollHeight - el.scrollTop - el.clientHeight < 60); }}>
+      ${!sess && html`<${Empty} title="Tell the CEO what you need">${serve
+        ? "Describe the task below. The CEO hires a team, and you can talk to it here the whole time: ask how it's going, change the plan, answer its questions."
+        : "Starting…"}</${Empty}>`}
+      ${chat.map((e) => html`<${ChatEntry} key=${e.id} e=${e} busy=${busy} onOption=${(o) => send(o)}
+        openQuestion=${prompt?.kind === "question" && e === lastQuestion} />`)}
+      <${ChatStatus} ceo=${ceo} prompt=${prompt} />
+    </div>
+    ${!stick && html`<button class="jump" onClick=${() => setStick(true)}>Latest ↓</button>`}
+    <div class="chat-composer">
+      ${prompt?.kind === "followup" && html`<div class="row gap wrap chat-actions">
+        <button class="btn small" onClick=${() => runCommand("retry")} title="Replay your last follow-up">Retry last</button>
+        <button class="btn small" onClick=${() => runCommand("reset", RESET_CONFIRM)}>Reset team</button>
+        <a class="btn small" href=${`/api/export?${sessionQuery()}`} download>Export zip</a>
+        <button class="btn small danger-ghost" onClick=${() => runCommand("done", END_SESSION_CONFIRM(runMode))}>End session</button>
+      </div>`}
+      ${(prompt?.kind === "question" || prompt?.kind === "blocker") && html`<div class="row gap chat-actions">
+        <button class="btn small danger-ghost" onClick=${abandon}>Abandon the task</button></div>`}
+      ${ended && serve && html`<div class="row gap chat-actions"><button class="btn small" onClick=${() => setView("sessions")}>Sessions</button></div>`}
+      <div class="chat-input">
+        <textarea ref=${input} rows="1" value=${text} disabled=${!canType} placeholder=${placeholder}
+          onInput=${(e) => { setText(e.target.value); e.target.style.height = "auto"; e.target.style.height = `${Math.min(e.target.scrollHeight, 180)}px`; }}
+          onKeyDown=${onKey}></textarea>
+        <button class="btn primary send" aria-label="Send" disabled=${!canType || busy || !text.trim()} onClick=${() => send()}><${Icon} name="send" /></button>
+      </div>
+    </div>
+  </div>`;
+}
+
 function PromptCard() {
   const s = useStore();
   const p = !s.replay ? s.session?.prompt : null;
@@ -779,12 +953,9 @@ function PromptCard() {
     }
   };
   const command = async (name, confirm) => {
-    if (confirm && !(await confirmDialog(confirm))) return;
     setBusy(true);
     try {
-      await socket.request({ t: "command", name });
-    } catch (e) {
-      toast(e.message, "error");
+      await runCommand(name, confirm);
     } finally {
       setBusy(false);
     }
@@ -820,9 +991,9 @@ function PromptCard() {
         ${p.kind !== "followup" && html`<button class="btn danger-ghost" disabled=${busy} onClick=${abandon}>Abandon</button>`}
         ${p.kind === "followup" && html`
           <button class="btn small" disabled=${busy} onClick=${() => command("retry")} title="Replay your last follow-up">Retry last</button>
-          <button class="btn small" disabled=${busy} onClick=${() => command("reset", { title: "Reset the team?", body: "Every subordinate is fired; the CEO and the workspace stay. The next follow-up starts with a fresh team.", confirm: "Reset", danger: true })}>Reset team</button>
+          <button class="btn small" disabled=${busy} onClick=${() => command("reset", RESET_CONFIRM)}>Reset team</button>
           <a class="btn small" href=${`/api/export?${sessionQuery()}`} download>Export zip</a>
-          <button class="btn small danger-ghost" disabled=${busy} onClick=${() => command("done", { title: "End this session?", body: runMode ? "TaskGenie will exit (this page will disconnect). The session is saved; resume it any time with taskgenie --resume." : "The session is saved; you can resume it later from Sessions.", confirm: "End session" })}>End session</button>`}
+          <button class="btn small danger-ghost" disabled=${busy} onClick=${() => command("done", END_SESSION_CONFIRM(runMode))}>End session</button>`}
       </div>
       <button class="btn primary" disabled=${busy || !text.trim()} onClick=${() => send(text.trim())}>${p.kind === "question" ? "Answer" : p.kind === "blocker" ? "Resume" : "Send follow-up"} <span class="kbd-hint">Ctrl+Enter</span></button>
     </div>
@@ -1032,7 +1203,7 @@ function SessionsView() {
   const full = running.length >= (s.server?.max_sessions || 1);
   const open = (sid) => {
     watchSession(sid);
-    setView("org");
+    setView("chat");
   };
   const start = async () => {
     setBusy(true);
@@ -1041,7 +1212,7 @@ function SessionsView() {
       setTask("");
       setProject("");
       closeReplay();
-      setView("org");
+      setView("chat");
     } catch (e) {
       toast(e.message, "error");
     } finally {
@@ -1052,7 +1223,7 @@ function SessionsView() {
     try {
       await socket.request({ t: "resume_session", session_id: sid });
       closeReplay();
-      setView("org");
+      setView("chat");
     } catch (e) {
       toast(e.message, "error");
     }
@@ -1146,7 +1317,7 @@ function ReplayBar() {
 
 function MobileNav() {
   const s = useStore();
-  const items = [["org", "Org"], ["log", "Log"], ["files", "Files"], ["report", "Report"], ["sessions", "More"]];
+  const items = [["chat", "Chat"], ["org", "Org"], ["log", "Log"], ["files", "Files"], ["sessions", "More"]];
   return html`<nav class="mobilenav">${items.map(([id, label]) => html`<button class=${s.view === id ? "on" : ""} onClick=${() => setView(id)}>${label}</button>`)}</nav>`;
 }
 
@@ -1202,10 +1373,13 @@ function App() {
   // The inspector only takes room when there's an agent to show (follow
   // mode picks one as soon as work starts); otherwise the view gets the
   // full width.
-  const showInspector = !!view().session && !!s.selected && view().agents.has(s.selected);
+  // Beside the chat, the inspector only opens when you click an agent
+  // (Follow alone would keep it open).
+  const showInspector = !!view().session && !!s.selected && view().agents.has(s.selected)
+    && (s.view !== "chat" || s.inspectorOpen);
   const mainView = {
-    org: OrgView, log: LogView, files: FilesView, story: StoryView, stats: StatsView, report: ReportView, sessions: SessionsView,
-  }[s.view] || OrgView;
+    chat: ChatView, org: OrgView, log: LogView, files: FilesView, story: StoryView, stats: StatsView, report: ReportView, sessions: SessionsView,
+  }[s.view] || ChatView;
   return html`<div class=${`app ${small ? "small" : ""} ${s.inspectorOpen ? "insp-open" : ""}`}>
     <${Header} />
     <${ConnectionBanner} />
@@ -1213,7 +1387,7 @@ function App() {
     <div class=${`body ${showInspector ? "with-inspector" : ""}`}>
       <main class="main">
         <${mainView} />
-        <${PromptCard} />
+        ${s.view !== "chat" && html`<${PromptCard} />`}
       </main>
       ${showInspector && html`<${Inspector} />`}
     </div>

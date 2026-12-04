@@ -111,6 +111,17 @@ class PromptBroker:
         entry = self._open.get(prompt_id)
         if entry is None or entry[1].done():
             return False
+        prompt = entry[0]
+        # The conversation shows what the user said, wherever they typed it.
+        BUS.publish(
+            Event(
+                "chat",
+                "user",
+                "You",
+                data={"role": "user", "text": text, "prompt_kind": prompt.kind},
+                session_id=prompt.session_id,
+            )
+        )
         entry[1].set_result(text)
         return True
 

@@ -29,6 +29,14 @@ EventKind = Literal[
     # into its history, and pause / resume / fire from the web UI.
     "user_message",
     "control",
+    # Agent-to-agent messages (`message`; emitted by the sender, data
+    # to_id / to_name / text / reply) and a recipient reading its mail.
+    "mail",
+    "mail_read",
+    # The conversation with the user: the CEO's `reply_to_user` (role
+    # "ceo"), and what the user said (role "user": a new task, an answer,
+    # a follow-up).
+    "chat",
     # Session lifecycle (published by SessionRunner, agent_id "session"):
     # `session` carries the phase (running / asking / blocked /
     # awaiting_followup / ended ...), `prompt` opens or closes a request

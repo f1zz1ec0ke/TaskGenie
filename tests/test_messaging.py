@@ -1,0 +1,537 @@
+"""Talking to the CEO and agents talking to each other: the mailbox,
+`await_results` waking for mail, `message` (to busy and idle agents),
+`wait_for_messages`, `check_status`, `reply_to_user`, `stand_by`, the chat
+timeline, and the hub routing what you type in the chat.
+
+Standalone: `python -m tests.test_messaging`. No real model is used.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from taskgenie.agent import Agent
+from taskgenie.archivist import _is_instruction
+from taskgenie.events import BUS, Event
+from taskgenie.interaction import PromptBroker
+from taskgenie.org import current_org
+from taskgenie.result import RunResult
+from taskgenie.viewmodel import ViewModel
+from taskgenie.web.hub import CommandError, Connection, WebHub
+from tests.test_review_rt4 import ScriptLLM, _install, reply, tc
+from tests.test_web_ui import _FakeManager, isolated
+
+
+def _team() -> tuple[Agent, Agent, Agent]:
+    ceo = Agent(name="CEO", role_type="ceo", system_prompt="CEO of TaskGenie")
+    mgr = Agent(
+        name="Eng",
+        role_type="manager",
+        system_prompt="You are Eng, a manager",
+        parent=ceo,
+        depth=1,
+    )
+    ceo.children.append(mgr)
+    wkr = Agent(
+        name="Dev",
+        role_type="worker",
+        system_prompt="You are Dev, a worker",
+        parent=mgr,
+        depth=2,
+    )
+    mgr.children.append(wkr)
+    return ceo, mgr, wkr
+
+
+async def _wait_until(cond, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not cond():
+        if time.monotonic() > deadline:
+            raise AssertionError("timed out")
+        await asyncio.sleep(0.01)
+
+
+async def test_await_results_wakes_for_mail_and_resumes() -> None:
+    restore = _install(ScriptLLM({}))
+    try:
+        ceo, mgr, _ = _team()
+        gate = asyncio.Event()
+
+        async def work() -> RunResult:
+            await gate.wait()
+            return RunResult(kind="done", report="built it")
+
+        task = asyncio.create_task(work())
+        ceo.task_assignments["h1"] = task
+        ceo.task_targets["h1"] = mgr.id
+        waiting = asyncio.create_task(ceo._tool_await_results(["h1"]))
+        await _wait_until(lambda: ceo.waiting_on == [mgr.id])
+        assert ceo.post_user_message("how's it going?") == "when it next runs"
+        result = await asyncio.wait_for(waiting, 2)
+        assert (
+            result["h1"]["status"] == "still_running"
+            and result["h1"]["agent_name"] == "Eng"
+        )
+        assert result["_note"]["status"] == "woken" and ceo.waiting_on == []
+        assert "h1" not in ceo._delivered_handles
+
+        ceo._deliver_mail()
+        assert ceo.messages[-1]["content"] == (
+            "[Message from the user, who is supervising this run]: how's it going?"
+        )
+        assert not ceo._mail_waiter().is_set(), "reading the mail clears the wake-up"
+        gate.set()
+        again = await asyncio.wait_for(ceo._tool_await_results(["h1"]), 2)
+        assert again == {"h1": {"status": "done", "report": "built it"}}
+    finally:
+        restore()
+    print("[await_results_wakes_for_mail_and_resumes] OK")
+
+
+async def test_message_a_busy_agent_wakes_it() -> None:
+    restore = _install(ScriptLLM({}))
+    try:
+        ceo, mgr, wkr = _team()
+        mgr.status = "working"
+        mgr.task_assignments["h"] = asyncio.create_task(asyncio.sleep(3600))
+        mgr.task_targets["h"] = wkr.id
+        waiting = asyncio.create_task(mgr._tool_await_results(["h"]))
+        await asyncio.sleep(0.05)
+        out = await ceo._tool_message(mgr.id, "Where are you at?")
+        assert "at their next step" in out
+        partial = await asyncio.wait_for(waiting, 2)
+        assert partial["h"]["status"] == "still_running"
+        mgr._deliver_mail()
+        assert mgr.messages[-1]["content"] == (
+            f"[Message from CEO, your manager (id {ceo.id})]: Where are you at?"
+        )
+        # Answering back up, by "manager".
+        assert "Sent to CEO" in await mgr._tool_message("manager", "Half done.")
+        assert ceo.inbox[-1]["from_id"] == mgr.id
+        ceo._deliver_mail()
+        assert ceo.messages[-1]["content"].startswith(
+            "[Message from Eng, your direct report"
+        )
+        mgr.task_assignments["h"].cancel()
+    finally:
+        restore()
+    print("[message_a_busy_agent_wakes_it] OK")
+
+
+async def test_message_an_idle_agent_gets_a_reply() -> None:
+    """An idle agent is woken to answer; its report comes back as a reply.
+    A reply never wakes anyone (no ping-pong)."""
+
+    def script(who: str):
+        def run(n: int, messages: list) -> dict[str, Any]:
+            if who == "Eng":
+                assert "You're between assignments" in messages[-1]["content"]
+                return reply(tc("r", "complete", report="All four files are written."))
+            raise AssertionError(f"{who} shouldn't run")
+
+        return run
+
+    restore = _install(ScriptLLM({"Eng": script("Eng"), "CEO": script("CEO")}))
+    try:
+        ceo, mgr, _ = _team()
+        mgr.status = "done"
+        out = await ceo._tool_message(mgr.id, "Did the files land?")
+        assert "woken to answer" in out
+        await _wait_until(lambda: bool(ceo.inbox))
+        assert (
+            ceo.inbox[0]["reply"]
+            and ceo.inbox[0]["text"] == "All four files are written."
+        )
+        assert mgr.status == "done" and not mgr.side_tasks
+        ceo._deliver_mail()
+        assert ceo.messages[-1]["content"].startswith(
+            "[Reply from Eng, your direct report"
+        )
+    finally:
+        restore()
+    print("[message_an_idle_agent_gets_a_reply] OK")
+
+
+async def test_who_may_message_whom() -> None:
+    restore = _install(ScriptLLM({}))
+    try:
+        ceo, mgr, wkr = _team()
+        other = Agent(
+            name="Docs", role_type="manager", system_prompt="m", parent=ceo, depth=1
+        )
+        ceo.children.append(other)
+        assert "isn't in your team" in await mgr._tool_message(other.id, "hi")
+        assert "no manager" in await ceo._tool_message("manager", "hi")
+        assert "no agent" in await ceo._tool_message("nobody-1", "hi")
+        wkr.status = "working"
+        assert "Sent to Dev" in await ceo._tool_message(wkr.id, "skip-level hello")
+        mgr.status = "working"
+        assert "Sent to Eng" in await wkr._tool_message("manager", "a question")
+        assert "empty" in await wkr._tool_message("manager", "  ")
+    finally:
+        restore()
+    print("[who_may_message_whom] OK")
+
+
+async def test_wait_for_messages() -> None:
+    restore = _install(ScriptLLM({}))
+    try:
+        _ceo, mgr, wkr = _team()
+        assert await wkr._tool_wait_for_messages(1) == "No messages arrived in 1s."
+        waiting = asyncio.create_task(wkr._tool_wait_for_messages(30))
+        await asyncio.sleep(0.05)
+        wkr.status = "working"
+        await mgr._tool_message(wkr.id, "Use tabs, not spaces.")
+        assert "arrived" in await asyncio.wait_for(waiting, 2)
+    finally:
+        restore()
+    print("[wait_for_messages] OK")
+
+
+def test_check_status_reads_the_live_team() -> None:
+    restore = _install(ScriptLLM({}))
+    try:
+        ceo, mgr, wkr = _team()
+        mgr._set_status("working", task="Build the engine")
+        mgr.current_task = "Build the engine"
+        mgr.waiting_on = [wkr.id]
+        mgr.last_said = "Waiting for Dev."
+        wkr._set_status("working")
+        wkr.current_task = "Write physics.py"
+        wkr.last_tool = ("write_workspace", time.time() - 5, "path=physics.py")
+        wkr.inbox.append({"text": "x", "ts": 0})
+        out = ceo._tool_check_status()
+        assert "2 in scope: 2 working" in out, out
+        assert (
+            "Eng (manager" in out
+            and 'task: "Build the engine"' in out
+            and "waiting on Dev" in out
+        )
+        assert "  - Dev (worker" in out and "write_workspace(path=physics.py)" in out
+        assert "1 unread message" in out and 'last said: "Waiting for Dev."' in out
+        shallow = ceo._tool_check_status(depth=1)
+        assert "Dev (worker" not in shallow and "team: 1 working" in shallow
+        assert "isn't in your team" in mgr._tool_check_status([ceo.id])
+        assert "no team" in wkr._tool_check_status()
+    finally:
+        restore()
+    print("[check_status_reads_the_live_team] OK")
+
+
+async def test_reply_to_user_and_stand_by() -> None:
+    def ceo_script(n: int, _m: list) -> dict[str, Any]:
+        if n == 0:
+            return reply(tc("a", "reply_to_user", text="All good so far."))
+        return reply(tc("b", "stand_by", note="just chatting"))
+
+    restore = _install(ScriptLLM({"CEO": ceo_script}))
+    queue = BUS.subscribe()
+    try:
+        ceo, _mgr, _ = _team()
+        result = await ceo.run("USER FOLLOW-UP: everything ok?")
+        assert result.kind == "standby" and ceo.status == "idle"
+        chats = []
+        while not queue.empty():
+            ev = queue.get_nowait()
+            if ev.kind == "chat":
+                chats.append(ev.data)
+        assert chats == [{"role": "ceo", "text": "All good so far."}]
+    finally:
+        BUS.unsubscribe(queue)
+        restore()
+    print("[reply_to_user_and_stand_by] OK")
+
+
+async def test_stand_by_waits_for_running_work() -> None:
+    def ceo_script(n: int, messages: list) -> dict[str, Any]:
+        if n == 0:
+            return reply(tc("a", "stand_by"))
+        assert "still running" in messages[-1]["content"]
+        return reply(tc("b", "complete", report="ok"))
+
+    restore = _install(ScriptLLM({"CEO": ceo_script}))
+    try:
+        ceo, mgr, _ = _team()
+        ceo.task_assignments["h"] = asyncio.create_task(asyncio.sleep(3600))
+        ceo.task_targets["h"] = mgr.id
+        result = await ceo.run("USER FOLLOW-UP: hi?")
+        assert result.kind == "done"
+    finally:
+        restore()
+    print("[stand_by_waits_for_running_work] OK")
+
+
+def test_resume_after_a_stand_by_turn() -> None:
+    from taskgenie.runner import plan_resume
+    from taskgenie.session import Session
+
+    root = Path(tempfile.mkdtemp(prefix="tg-standby-"))
+    from taskgenie.config import CONFIG
+
+    saved = CONFIG.data_dir
+    object.__setattr__(CONFIG, "data_dir", str(root))
+    try:
+        session = Session.create("task")
+        session.mark_done("# The report")
+        session.mark_followup("how did it go?")
+        session.mark_standby("answered a question")
+        plan = plan_resume(session)
+        assert plan.kind == "followup" and plan.data["report"] == "# The report", plan
+    finally:
+        object.__setattr__(CONFIG, "data_dir", saved)
+    print("[resume_after_a_stand_by_turn] OK")
+
+
+async def test_firing_stops_a_reply_and_wakes_run_downhill() -> None:
+    started: list[str] = []
+
+    def script(who: str):
+        async def slow(n: int, messages: list) -> dict[str, Any]:
+            started.append(who)
+            if who == "Eng" and n == 0:
+                # Woken to answer the CEO: asks its own (idle) worker.
+                dev = next(a for a in current_org().agents.values() if a.name == "Dev")
+                return reply(tc("m", "message", to=dev.id, text="status?"))
+            await asyncio.sleep(3600)
+            raise AssertionError("unreachable")
+
+        return slow
+
+    restore = _install(ScriptLLM({"Eng": script("Eng"), "Dev": script("Dev")}))
+    try:
+        ceo, mgr, wkr = _team()
+        mgr.status = wkr.status = "done"
+        await ceo._tool_message(mgr.id, "How are things?")
+        await _wait_until(lambda: "Dev" in started)
+        assert wkr._in_reply_run, "a manager answering may wake its own team"
+        # ...but not upward: Dev's reply run can't wake an idle CEO-side agent.
+        assert ceo.receive_mail("x", wkr) == "when they next run"
+        ceo._tool_fire(mgr.id, "reorg")
+        await _wait_until(lambda: not mgr.side_tasks and not wkr.side_tasks)
+        assert mgr.status == "fired" and wkr.status == "fired"
+        assert any(
+            "stopped before answering: Eng is fired" in m["text"] for m in ceo.inbox
+        )
+    finally:
+        restore()
+    print("[firing_stops_a_reply_and_wakes_run_downhill] OK")
+
+
+def test_mail_is_not_pinned_as_the_task() -> None:
+    assert _is_instruction({"role": "user", "content": "Build a game"})
+    assert not _is_instruction(
+        {"role": "user", "content": "[Message from the user, ...]: hi"}
+    )
+    assert not _is_instruction(
+        {"role": "user", "content": "[Reply from Eng (id x)]: done"}
+    )
+    print("[mail_is_not_pinned_as_the_task] OK")
+
+
+def test_inbox_senders_survive_a_save() -> None:
+    restore = _install(ScriptLLM({}))
+    try:
+        ceo, mgr, _ = _team()
+        ceo.inbox.append(
+            {
+                "text": "hi",
+                "ts": 1.0,
+                "from_id": mgr.id,
+                "from_name": "Eng",
+                "reply": True,
+            }
+        )
+        ceo.inbox.append({"text": "old style", "ts": 2.0})
+        saved = json.loads(
+            json.dumps({a.id: a.to_dict() for a in current_org().agents.values()})
+        )
+        Agent.bulk_load(saved)
+        back = current_org().agents[ceo.id]
+        back._deliver_mail()
+        text = back.messages[-1]["content"]
+        assert (
+            text.startswith("[Reply from Eng, your direct report")
+            and "supervising this run]: old style" in text
+        )
+    finally:
+        restore()
+    print("[inbox_senders_survive_a_save] OK")
+
+
+def test_the_chat_timeline() -> None:
+    vm = ViewModel("s1")
+    vm.apply(Event("spawn", "ceo", "CEO", data={"role_type": "ceo", "depth": 0}))
+    vm.apply(
+        Event(
+            "spawn",
+            "m",
+            "Eng",
+            data={"role_type": "manager", "depth": 1, "parent_id": "ceo"},
+        )
+    )
+    vm.apply(
+        Event(
+            "spawn",
+            "w",
+            "Dev",
+            data={"role_type": "worker", "depth": 2, "parent_id": "m"},
+        )
+    )
+    vm.take_changes()
+    vm.apply(
+        Event(
+            "chat",
+            "session",
+            "Session",
+            data={"role": "user", "text": "Build it", "prompt_kind": "task"},
+        )
+    )
+    vm.apply(
+        Event("hire", "ceo", "CEO", data={"child_name": "Eng", "role_type": "manager"})
+    )
+    vm.apply(
+        Event(
+            "user_message",
+            "ceo",
+            "CEO",
+            data={"text": "how's it going?", "delivered": False},
+        )
+    )
+    vm.apply(
+        Event("tool_call", "ceo", "CEO", data={"tool": "check_status", "args": {}})
+    )
+    vm.apply(
+        Event(
+            "mail",
+            "ceo",
+            "CEO",
+            data={"to_id": "m", "to_name": "Eng", "text": "status?"},
+        )
+    )
+    vm.apply(
+        Event(
+            "mail",
+            "m",
+            "Eng",
+            data={"to_id": "ceo", "to_name": "CEO", "text": "half", "reply": False},
+        )
+    )
+    vm.apply(
+        Event(
+            "mail",
+            "m",
+            "Eng",
+            data={"to_id": "w", "to_name": "Dev", "text": "internal"},
+        )
+    )
+    vm.apply(Event("chat", "ceo", "CEO", data={"role": "ceo", "text": "Half done."}))
+    vm.apply(
+        Event("user_message", "w", "Dev", data={"text": "psst", "delivered": False})
+    )
+    vm.apply(
+        Event(
+            "question",
+            "ceo",
+            "CEO",
+            data={"question": "Red or blue?", "options": ["red", "blue"]},
+        )
+    )
+    vm.apply(Event("report", "session", "Session", data={"report": "# Done"}))
+    kinds = [(e["kind"], e.get("text")) for e in vm.chat]
+    assert kinds == [
+        ("user", "Build it"),
+        ("system", "CEO hired Eng as manager"),
+        ("user", "how's it going?"),
+        ("system", "CEO is checking on the team"),
+        ("mail", "status?"),
+        ("mail", "half"),
+        ("ceo", "Half done."),
+        ("user", "psst"),
+        ("question", "Red or blue?"),
+        ("report", "# Done"),
+    ], kinds
+    assert vm.chat[7]["to_name"] == "Dev", "a message to someone else says who"
+    assert vm.agents["m"].inbox_pending == 1
+    vm.apply(Event("mail_read", "m", "Eng", data={"count": 1}))
+    assert vm.agents["m"].inbox_pending == 0
+    changes = vm.take_changes()
+    assert len(changes["chat"]) == 10 and vm.take_changes() is None
+    assert len(vm.snapshot()["chat"]) == 10
+    again = ViewModel.from_state(json.loads(json.dumps(vm.to_state())))
+    assert list(again.chat) == list(vm.chat)
+    print("[the_chat_timeline] OK")
+
+
+async def test_the_chat_box_routes_by_state(tmp_path: Path) -> None:
+    with isolated(tmp_path):
+        manager = _FakeManager()
+        broker = PromptBroker()
+        hub = WebHub(manager, broker, mode="serve", server_info={})
+        conn = Connection(None)  # type: ignore[arg-type]
+        # No session yet: it starts one.
+        out = hub._chat_send(conn, {"text": "Build a game"})
+        assert out["routed"] == "started" and manager.started == [
+            ("Build a game", None)
+        ]
+        assert conn.session_id == "s-new"
+        # Running: a message to the CEO.
+        active = manager.sessions["s-new"]
+        ceo = Agent(name="CEO", role_type="ceo", system_prompt="c", org=active.org)
+        active.ceo = ceo
+        hub.open_view("s-new", {})
+        out = hub._chat_send(conn, {"text": "how's it going?"})
+        assert out["routed"] == "message" and ceo.inbox[-1]["text"] == "how's it going?"
+        # A question open: it's the answer.
+        from taskgenie.events import SESSION_ID
+
+        async def ask() -> str | None:
+            SESSION_ID.set("s-new")
+            return await broker.ask("question", {"question": "Red or blue?"})
+
+        asking = asyncio.create_task(ask())
+        await asyncio.sleep(0.01)
+        assert hub._chat_send(conn, {"text": "blue"})["routed"] == "question"
+        assert await asking == "blue"
+        # An ended session: refused, not a new session by accident.
+        active.running = False
+        try:
+            hub._chat_send(conn, {"text": "hello?"})
+            raise AssertionError("an ended session can't be chatted to")
+        except CommandError as e:
+            assert "ended" in str(e)
+    print("[the_chat_box_routes_by_state] OK")
+
+
+async def _async_tests(root: Path) -> None:
+    await test_await_results_wakes_for_mail_and_resumes()
+    await test_message_a_busy_agent_wakes_it()
+    await test_message_an_idle_agent_gets_a_reply()
+    await test_who_may_message_whom()
+    await test_wait_for_messages()
+    await test_reply_to_user_and_stand_by()
+    await test_stand_by_waits_for_running_work()
+    await test_firing_stops_a_reply_and_wakes_run_downhill()
+    (root / "route").mkdir()
+    await test_the_chat_box_routes_by_state(root / "route")
+
+
+def main() -> int:
+    root = Path(tempfile.mkdtemp(prefix="tg-msg-"))
+    asyncio.run(_async_tests(root))
+    test_check_status_reads_the_live_team()
+    test_mail_is_not_pinned_as_the_task()
+    test_resume_after_a_stand_by_turn()
+    test_inbox_senders_survive_a_save()
+    test_the_chat_timeline()
+    print("\nAll messaging tests passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

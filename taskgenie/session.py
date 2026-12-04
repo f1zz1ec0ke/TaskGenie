@@ -129,7 +129,7 @@ class _PreparedSave:
 
 @dataclass
 class HistoryEntry:
-    kind: str  # "task" | "blocker" | "unblock" | "done" | "abandoned"
+    kind: str  # "task" | "blocker" | "unblock" | "done" | "standby" | "abandoned" ...
     ts: str = field(
         default_factory=lambda: _dt.datetime.now().isoformat(timespec="seconds")
     )
@@ -537,6 +537,12 @@ class Session:
     def mark_done(self, report: str) -> None:
         self.data.status = "done"
         self.data.add_history(HistoryEntry(kind="done", text=report))
+
+    def mark_standby(self, note: str) -> None:
+        """The CEO answered a follow-up without new work (`stand_by`): the
+        session is at rest again, with the report it already had."""
+        self.data.status = "done"
+        self.data.add_history(HistoryEntry(kind="standby", text=note))
 
     def mark_followup(self, user_text: str) -> None:
         """A user follow-up after the CEO already completed once. Session
