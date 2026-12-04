@@ -4,6 +4,7 @@ import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
@@ -35,14 +36,21 @@ def _env_bool(key: str, default: bool) -> bool:
 def _resolve_api_key() -> str:
     """Return the best available API key.
 
-    Priority: TASKGENIE_API_KEY (if set to a real value) -> OPENAI_API_KEY
-    -> fallback default "lm-studio".
+    Priority: TASKGENIE_API_KEY (if set to a real value) -> OPENAI_API_KEY,
+    only for the endpoint it goes with: OpenAI's own API over HTTPS, or the
+    one OPENAI_BASE_URL names (it's a secret: never sent to whatever local
+    or LAN server TaskGenie points at, maybe over plain HTTP) -> fallback
+    default "lm-studio".
     """
     tg = os.environ.get("TASKGENIE_API_KEY", "").strip()
     if tg and tg != "lm-studio":
         return tg
     openai = os.environ.get("OPENAI_API_KEY", "").strip()
-    if openai:
+    base = _resolve_base_url()
+    endpoint = urlparse(base)
+    paired = base == os.environ.get("OPENAI_BASE_URL", "").strip()
+    official = endpoint.scheme == "https" and endpoint.hostname == "api.openai.com"
+    if openai and (paired or official):
         return openai
     # Nothing useful found; keep the original TASKGENIE value or default.
     return tg if tg else "lm-studio"

@@ -88,12 +88,15 @@ def test_only_changed_agents_are_rewritten(tmp_path: Path) -> None:
         assert state["state_format"] == 3 and state["agents"] == {}
         assert set(state["agent_index"]) == {ceo.id, *(k.id for k in kids)}
 
-        # A fired-and-forgotten agent's file goes when it leaves the org.
+        # A fired-and-forgotten agent's files go once it's left the org --
+        # a save later (readers of the previous state.json may need them).
         gone = kids.pop()
         ceo.children = kids
         current_org().agents.pop(gone.id)
         snapshot(session, ceo)
         prefix = agent_file_name(gone.id, 0).rsplit("-g", 1)[0]
+        assert any(f.name.startswith(prefix) for f in session.agents_dir.iterdir())
+        snapshot(session, ceo)
         assert not any(f.name.startswith(prefix) for f in session.agents_dir.iterdir())
 
         loaded = Session.load(session.session_id)
@@ -289,9 +292,13 @@ def test_checkpoints_give_the_same_view_with_less_reading(tmp_path: Path) -> Non
         assert n == 3 and set(early.agents) == {"ceo", "w0"}
 
         # A checkpoint that doesn't line up with the log is ignored.
-        state = json.loads(session.view_path.read_text(encoding="utf-8"))
+        # (JSON lines: the header, then the view's state.)
+        header, *rest = session.view_path.read_text(encoding="utf-8").split("\n")
+        state = json.loads(header)
         state["offset"] += 1
-        session.view_path.write_text(json.dumps(state), encoding="utf-8")
+        session.view_path.write_text(
+            "\n".join([json.dumps(state), *rest]), encoding="utf-8"
+        )
         applied.clear()
         ViewModel.apply_dict = counting  # type: ignore[method-assign]
         try:

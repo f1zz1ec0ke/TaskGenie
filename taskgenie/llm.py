@@ -179,6 +179,7 @@ class _StreamAccumulator:
         self.finish_reason: str | None = None
         self.prompt_tokens = 0
         self.completion_tokens = 0
+        self.cached_tokens = 0
 
     def emit(self, delta: dict[str, Any]) -> None:
         # A bug in a live-view consumer must never cost the agent its turn.
@@ -194,6 +195,9 @@ class _StreamAccumulator:
         if usage is not None:
             self.prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
             self.completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+        cached = _cached_tokens(chunk)
+        if cached:
+            self.cached_tokens = cached
         for choice in getattr(chunk, "choices", None) or []:
             if getattr(choice, "index", 0) not in (0, None):
                 continue  # n>1 isn't used; ignore extra choices
@@ -261,6 +265,7 @@ class _StreamAccumulator:
             "usage": {
                 "prompt_tokens": self.prompt_tokens,
                 "completion_tokens": self.completion_tokens,
+                "cached_tokens": min(self.cached_tokens, self.prompt_tokens),
             },
         }
 
@@ -286,8 +291,32 @@ def _parse_completion(resp: Any) -> dict[str, Any]:
         "usage": {
             "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
             "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+            "cached_tokens": _cached_tokens(resp),
         },
     }
+
+
+def _cached_tokens(resp: Any) -> int:
+    """Prompt tokens the server read from its cache, when it says: the
+    OpenAI field `usage.prompt_tokens_details.cached_tokens` (vLLM and
+    recent llama.cpp send it too), or llama.cpp's `timings.cache_n`. 0 if
+    it doesn't say."""
+    usage = getattr(resp, "usage", None)
+    details = getattr(usage, "prompt_tokens_details", None) if usage else None
+    value = (
+        details.get("cached_tokens")
+        if isinstance(details, dict)
+        else getattr(details, "cached_tokens", None)
+    )
+    if not value:
+        extra = getattr(resp, "model_extra", None) or {}
+        timings = extra.get("timings") if isinstance(extra, dict) else None
+        if isinstance(timings, dict):
+            value = timings.get("cache_n")
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _conversation_id(name: str | None) -> str | None:

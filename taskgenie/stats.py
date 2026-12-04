@@ -24,6 +24,9 @@ class AgentSummary:
     turns: int = 0  # number of assistant messages = narrate events
     llm_calls: int = 0  # actual LLM round-trips this agent made
     prompt_tokens: int = 0
+    # Of prompt_tokens, how many the server read from its cache (when it
+    # says: OpenAI-style `cached_tokens`, llama.cpp's `cache_n`).
+    cached_tokens: int = 0
     completion_tokens: int = 0
     tool_calls: Counter[str] = field(default_factory=Counter)
     status: str = "?"
@@ -57,6 +60,7 @@ class RunStats:
     estimated_cost: float = 0.0  # Estimated cost in dollars
     model_seconds_total: float = 0.0
     queued_seconds_total: float = 0.0
+    cached_tokens_total: int = 0
 
 
 def to_dict(stats: RunStats) -> dict[str, Any]:
@@ -95,32 +99,53 @@ def _parse_ts(ts: Any) -> datetime | None:
 
 def compute(events_path: Path, ceo_id: str | None = None) -> RunStats:
     # Streamed: a long session's log can be hundreds of MB.
-    events = (row for _end, row in iter_events(events_path))
-    agents: dict[str, AgentSummary] = {}
-    hires = fires = rehires = 0
-    blockers_total = blockers_escalated_to_user = 0
-    reviews_accepted = reviews_rejected = 0
-    tool_call_total = 0
-    llm_calls_total = 0
-    prompt_tokens_total = 0
-    completion_tokens_total = 0
-    questions_asked = 0
-    follow_ups_total = 0
-    first_ts: datetime | None = None
-    last_ts: datetime | None = None
-    model_seconds_total = 0.0
-    queued_seconds_total = 0.0
+    acc = StatsAccumulator(ceo_id)
+    for _end, row in iter_events(events_path):
+        acc.feed(row)
+    return acc.result()
 
-    for ev in events:
+
+class StatsAccumulator:
+    """The stats of an event log, fed one row at a time: a running session's
+    stats are kept up to date by feeding only the rows added since
+    (`feed_from`), not by reading a log of hundreds of MB again."""
+
+    def __init__(self, ceo_id: str | None = None) -> None:
+        self.ceo_id = ceo_id
+        self.offset = 0  # how far into the log it has read
+        self.agents: dict[str, AgentSummary] = {}
+        self.hires = self.fires = self.rehires = 0
+        self.blockers_total = self.blockers_escalated_to_user = 0
+        self.reviews_accepted = self.reviews_rejected = 0
+        self.tool_call_total = 0
+        self.llm_calls_total = 0
+        self.prompt_tokens_total = 0
+        self.cached_tokens_total = 0
+        self.completion_tokens_total = 0
+        self.questions_asked = 0
+        self.follow_ups_total = 0
+        self.first_ts: datetime | None = None
+        self.last_ts: datetime | None = None
+        self.model_seconds_total = 0.0
+        self.queued_seconds_total = 0.0
+
+    def feed_from(self, events_path: Path) -> StatsAccumulator:
+        """Feed the rows added to the log since the last call."""
+        for end, row in iter_events(events_path, self.offset):
+            self.feed(row)
+            self.offset = end
+        return self
+
+    def feed(self, ev: dict[str, Any]) -> None:
         kind = ev.get("kind")
         aid = ev.get("agent_id")
         data = ev.get("data") or {}
         ts = _parse_ts(ev.get("ts"))
         if ts:
-            if first_ts is None or ts < first_ts:
-                first_ts = ts
-            if last_ts is None or ts > last_ts:
-                last_ts = ts
+            if self.first_ts is None or ts < self.first_ts:
+                self.first_ts = ts
+            if self.last_ts is None or ts > self.last_ts:
+                self.last_ts = ts
 
         # bulk_load re-emits spawn/state/blocked events tagged with
         # `replay=True` on resume so live views can rebuild their tree.
@@ -130,22 +155,22 @@ def compute(events_path: Path, ceo_id: str | None = None) -> RunStats:
         # re-initialised (the first-spawn-wins guard below handles spawn
         # specifically but `blocked` had its own counter to mis-bump).
         if data.get("replay"):
-            continue
+            return
 
         if kind == "spawn" and aid:
             # Even with the `replay` filter above catching round-3 sessions,
             # keep this first-spawn-wins guard for older event logs that
             # don't tag replays.
-            if aid not in agents:
-                agents[aid] = AgentSummary(
+            if aid not in self.agents:
+                self.agents[aid] = AgentSummary(
                     name=ev.get("agent_name") or aid,
                     role_type=data.get("role_type", "?"),
                 )
-            continue
+            return
 
-        agent = agents.get(aid) if aid else None
+        agent = self.agents.get(aid) if aid else None
         if not agent:
-            continue
+            return
 
         if kind == "state":
             status = data.get("status")
@@ -156,83 +181,105 @@ def compute(events_path: Path, ceo_id: str | None = None) -> RunStats:
         elif kind == "tool_call":
             tool = data.get("tool", "?")
             agent.tool_calls[tool] += 1
-            tool_call_total += 1
+            self.tool_call_total += 1
         elif kind == "llm_call":
             agent.llm_calls += 1
-            llm_calls_total += 1
+            self.llm_calls_total += 1
             pt = int(data.get("prompt_tokens", 0) or 0)
+            cached = min(pt, int(data.get("cached_tokens", 0) or 0))
             ct = int(data.get("completion_tokens", 0) or 0)
             agent.prompt_tokens += pt
+            agent.cached_tokens += cached
             agent.completion_tokens += ct
-            prompt_tokens_total += pt
-            completion_tokens_total += ct
+            self.prompt_tokens_total += pt
+            self.cached_tokens_total += cached
+            self.completion_tokens_total += ct
             queued = float(data.get("queued_ms", 0.0) or 0.0) / 1000.0
             total = float(data.get("duration_ms", 0.0) or 0.0) / 1000.0
             agent.queued_seconds += queued
             agent.model_seconds += max(0.0, total - queued)
-            queued_seconds_total += queued
-            model_seconds_total += max(0.0, total - queued)
+            self.queued_seconds_total += queued
+            self.model_seconds_total += max(0.0, total - queued)
         elif kind == "follow_up_suggested":
             agent.follow_ups_raised += 1
-            follow_ups_total += 1
+            self.follow_ups_total += 1
         elif kind == "question":
             # The CEO is the only role with ask_user, but counting per-agent
             # falls out for free in case that ever changes.
-            questions_asked += 1
+            self.questions_asked += 1
         elif kind == "hire":
-            hires += 1
+            self.hires += 1
         elif kind == "fire":
-            fires += 1
+            self.fires += 1
         elif kind == "rehire":
-            rehires += 1
+            self.rehires += 1
         elif kind == "review":
             if data.get("accepted"):
-                reviews_accepted += 1
+                self.reviews_accepted += 1
             else:
-                reviews_rejected += 1
+                self.reviews_rejected += 1
         elif kind == "blocked":
-            blockers_total += 1
+            self.blockers_total += 1
             agent.blocker = {
                 "reason": data.get("reason", ""),
                 "needs": data.get("needs", ""),
             }
-            if ceo_id and aid == ceo_id:
-                blockers_escalated_to_user += 1
+            if self.ceo_id and aid == self.ceo_id:
+                self.blockers_escalated_to_user += 1
 
-    blockers_resolved_internally = max(0, blockers_total - blockers_escalated_to_user)
+    def result(self) -> RunStats:
+        """The stats so far (a snapshot: feeding more doesn't change it)."""
+        from taskgenie.config import CONFIG
 
-    duration = (last_ts - first_ts).total_seconds() if first_ts and last_ts else None
-
-    from taskgenie.config import CONFIG
-
-    total_tokens = prompt_tokens_total + completion_tokens_total
-    estimated_cost = 0.0
-    if CONFIG.token_cost_per_million > 0:
-        estimated_cost = (total_tokens / 1_000_000) * CONFIG.token_cost_per_million
-
-    return RunStats(
-        agents=agents,
-        hires=hires,
-        fires=fires,
-        rehires=rehires,
-        blockers_total=blockers_total,
-        blockers_escalated_to_user=blockers_escalated_to_user,
-        blockers_resolved_internally=blockers_resolved_internally,
-        reviews_accepted=reviews_accepted,
-        reviews_rejected=reviews_rejected,
-        tool_call_total=tool_call_total,
-        llm_calls_total=llm_calls_total,
-        prompt_tokens_total=prompt_tokens_total,
-        completion_tokens_total=completion_tokens_total,
-        questions_asked=questions_asked,
-        follow_ups_total=follow_ups_total,
-        duration_seconds=duration,
-        started_at=first_ts.isoformat(timespec="seconds") if first_ts else None,
-        ended_at=last_ts.isoformat(timespec="seconds") if last_ts else None,
-        estimated_cost=estimated_cost,
-        model_seconds_total=model_seconds_total,
-        queued_seconds_total=queued_seconds_total,
-    )
+        first, last = self.first_ts, self.last_ts
+        duration = (last - first).total_seconds() if first and last else None
+        # Tokens the server read from its cache aren't spent again.
+        billed = (
+            self.prompt_tokens_total
+            - self.cached_tokens_total
+            + self.completion_tokens_total
+        )
+        estimated_cost = 0.0
+        if CONFIG.token_cost_per_million > 0:
+            estimated_cost = (billed / 1_000_000) * CONFIG.token_cost_per_million
+        agents = {
+            aid: AgentSummary(
+                **{
+                    f.name: getattr(a, f.name)
+                    for f in fields(a)
+                    if f.name not in ("tool_calls", "blocker")
+                },
+                tool_calls=Counter(a.tool_calls),
+                blocker=dict(a.blocker) if a.blocker else None,
+            )
+            for aid, a in self.agents.items()
+        }
+        return RunStats(
+            agents=agents,
+            hires=self.hires,
+            fires=self.fires,
+            rehires=self.rehires,
+            blockers_total=self.blockers_total,
+            blockers_escalated_to_user=self.blockers_escalated_to_user,
+            blockers_resolved_internally=max(
+                0, self.blockers_total - self.blockers_escalated_to_user
+            ),
+            reviews_accepted=self.reviews_accepted,
+            reviews_rejected=self.reviews_rejected,
+            tool_call_total=self.tool_call_total,
+            llm_calls_total=self.llm_calls_total,
+            prompt_tokens_total=self.prompt_tokens_total,
+            completion_tokens_total=self.completion_tokens_total,
+            questions_asked=self.questions_asked,
+            follow_ups_total=self.follow_ups_total,
+            duration_seconds=duration,
+            started_at=first.isoformat(timespec="seconds") if first else None,
+            ended_at=last.isoformat(timespec="seconds") if last else None,
+            estimated_cost=estimated_cost,
+            model_seconds_total=self.model_seconds_total,
+            queued_seconds_total=self.queued_seconds_total,
+            cached_tokens_total=self.cached_tokens_total,
+        )
 
 
 def render_panel(stats: RunStats):
@@ -281,6 +328,13 @@ def render_panel(stats: RunStats):
         f"{fmt_count(stats.prompt_tokens_total)} prompt / "
         f"{fmt_count(stats.completion_tokens_total)} completion tokens",
     )
+    if stats.cached_tokens_total and stats.prompt_tokens_total:
+        share = stats.cached_tokens_total / stats.prompt_tokens_total
+        overview.add_row(
+            "Prompt cache",
+            f"{share:.0%} of prompt tokens read from the server's cache "
+            f"({fmt_count(stats.cached_tokens_total)})",
+        )
     if stats.estimated_cost > 0:
         overview.add_row("Estimated cost", f"${stats.estimated_cost:.4f}")
     if stats.duration_seconds is not None:

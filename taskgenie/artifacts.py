@@ -46,14 +46,37 @@ hr  { border: none; border-top: 1px solid #ddd; margin: 2em 0; }
 def render_markdown(text: str) -> str:
     """Markdown -> HTML. Raw HTML in the source is escaped (`html: False`) and
     markdown-it's link validation drops javascript:/vbscript:/data: URLs, so
-    the output is safe to show agent-written text in the web UI."""
+    the output is safe to show agent-written text in the web UI.
+
+    Images aren't rendered (their alt text is): an `<img>` loads as soon as
+    the report is shown, so `![](/api/export)` in an agent's report would
+    make your browser call the UI's own API, with your cookie. Links open in
+    a new tab, so following one never navigates the UI away."""
     try:
         from markdown_it import MarkdownIt
 
         md = MarkdownIt("commonmark", {"breaks": True, "html": False}).enable(
             ["table", "strikethrough"]
         )
-        return md.render(text)
+
+        def image(
+            _renderer: Any, tokens: Any, idx: int, _options: Any, _env: Any
+        ) -> str:
+            token = tokens[idx]
+            alt = "".join(child.content for child in token.children or []) or "image"
+            return f'<span class="md-image">[{_htmllib.escape(alt)}]</span>'
+
+        def link_open(
+            renderer: Any, tokens: Any, idx: int, options: Any, env: Any
+        ) -> str:
+            token = tokens[idx]
+            token.attrSet("target", "_blank")
+            token.attrSet("rel", "noopener noreferrer")
+            return str(renderer.renderToken(tokens, idx, options, env))
+
+        md.add_render_rule("image", image)
+        md.add_render_rule("link_open", link_open)
+        return str(md.render(text))
     except Exception:  # noqa: BLE001 -- fall back to <pre>; never lose the report
         # Fall back to escaped <pre> so we never lose the report.
         return f"<pre>{_htmllib.escape(str(text))}</pre>"

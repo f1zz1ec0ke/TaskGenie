@@ -582,6 +582,7 @@ function buildTree(agents, opts) {
     children.set(a.id, kids);
   }
   const order = [];
+  const placed = new Set(); // (order, for lookups: hundreds of agents)
   const clusters = new Set();
   const parentCluster = new Map();
   const collapsedCounts = new Map();
@@ -603,6 +604,7 @@ function buildTree(agents, opts) {
     const a = agents.get(id);
     if (!visible(a)) return [];
     order.push(id);
+    placed.add(id);
     role.set(id, a.role);
     if (clusterOfParent) parentCluster.set(id, clusterOfParent);
     const kids = (children.get(id) || []).filter((c) => visible(agents.get(c)));
@@ -625,7 +627,7 @@ function buildTree(agents, opts) {
   if (root) walk(root, null);
   // Orphans (parent unknown to this projection) get their own root rows.
   for (const a of agents.values()) {
-    if (!order.includes(a.id) && visible(a) && !parent.has(a.id) && a.id !== root) {
+    if (!placed.has(a.id) && visible(a) && !parent.has(a.id) && a.id !== root) {
       if (!a.parent_id || !agents.has(a.parent_id)) walk(a.id, null);
     }
   }

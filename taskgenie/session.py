@@ -44,6 +44,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, fields
@@ -69,8 +70,13 @@ _T = TypeVar("_T")
 
 
 def make_session_id(task: str) -> str:
+    """`<date>-<a few words of the task>-<random>`, ASCII only (accents
+    dropped: "Größe" -> "groe"): it ends up in URLs, paths and terminals."""
     date = _dt.date.today().isoformat()
-    words = re.findall(r"\w+", task.lower())[:6]
+    ascii_task = (
+        unicodedata.normalize("NFKD", task).encode("ascii", "ignore").decode("ascii")
+    )
+    words = re.findall(r"[a-z0-9]+", ascii_task.lower())[:6]
     slug = "-".join(words)[:40] or "session"
     suffix = secrets.token_hex(4)
     return f"{date}-{slug}-{suffix}"
@@ -90,14 +96,28 @@ def _check_project_name(name: str) -> str:
     name = name.strip()
     if (
         not name
-        or name in (".", "..")
-        or any(c in name for c in ("/", "\\", ":"))
+        # Only dots ("...") or a trailing dot or space: Windows strips those,
+        # so "..." would be the projects folder itself.
+        or not name.strip(".")
+        or name.endswith((".", " "))
+        or any(c in name for c in ("/", "\\", ":", "<", ">", '"', "|", "?", "*"))
         or any(ord(c) < 32 for c in name)
+        or _is_windows_device(name)
     ):
         raise ValueError(
-            f"The project must be a plain folder name (no slashes, drive or '..'): {name!r}"
+            "The project must be a plain folder name (no slashes, drive, "
+            f"'..' or a name Windows reserves): {name!r}"
         )
     return name
+
+
+def _is_windows_device(name: str) -> bool:
+    """CON, NUL, COM1... (with or without an extension) are devices on
+    Windows, not folders."""
+    stem = name.split(".", 1)[0].rstrip(" ").lower()
+    return stem in {"con", "prn", "aux", "nul"} or bool(
+        re.fullmatch(r"(com|lpt)[0-9¹²³]", stem)
+    )
 
 
 def _projects_root() -> Path:
@@ -204,6 +224,13 @@ class SessionData:
 
     def add_history(self, entry: HistoryEntry) -> None:
         self.history.append(asdict(entry))
+
+
+_LOAD_ATTEMPTS = 4
+
+
+class _AgentUnreadable(ValueError):
+    """An agent named by state.json couldn't be read (load retries)."""
 
 
 class Session:
@@ -314,7 +341,22 @@ class Session:
         """Load a session from disk. Raises FileNotFoundError or ValueError on
         bad state. `agents=False` skips reading the agent files (listing,
         the web UI's file / stats views): `data.agents` stays empty, and
-        `load_agent` reads one when needed."""
+        `load_agent` reads one when needed.
+
+        Another process (or this one's save thread) may be saving it: an
+        agent file that vanished between reading state.json and opening it
+        means a newer save landed, so state.json is read again."""
+        for attempt in range(_LOAD_ATTEMPTS):
+            try:
+                return cls._load_once(session_id, agents=agents)
+            except _AgentUnreadable:
+                if attempt == _LOAD_ATTEMPTS - 1:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+        raise AssertionError("unreachable")
+
+    @classmethod
+    def _load_once(cls, session_id: str, *, agents: bool) -> Session:
         path = CONFIG.sessions_dir / session_id / STATE_FILE
         if not path.exists():
             raise FileNotFoundError(f"no session: {session_id}")
@@ -351,7 +393,7 @@ class Session:
                     if loaded is None:
                         # Resuming without it would drop it for good (the
                         # next save forgets it): refuse instead.
-                        raise ValueError(
+                        raise _AgentUnreadable(
                             f"Session {session_id}: agent {aid} can't be read "
                             f"from {AGENTS_DIR}/"
                         )
@@ -370,23 +412,28 @@ class Session:
         )
         return session
 
-    def load_agent(self, agent_id: str) -> dict[str, Any] | None:
+    def load_agent(
+        self, agent_id: str, *, history: bool = True
+    ) -> dict[str, Any] | None:
         """One agent's saved state, or None if there's no such agent (or its
-        file is unreadable -- logged)."""
+        file is unreadable -- logged). `history=False` skips reading its
+        messages (format 3 keeps them apart: a journal of up to MBs)."""
         if self.data.state_format < 2 or agent_id in self.data.agents:
             return self.data.agents.get(agent_id)
         entry = self.data.agent_index.get(agent_id)
         if entry is None:
             return None
         try:
-            return self._read_agent(entry)
+            return self._read_agent(entry, history=history)
         except (OSError, ValueError):
             logger.warning(
                 f"Session {self.session_id}: can't read agent {agent_id}", exc_info=True
             )
             return None
 
-    def _read_agent(self, entry: dict[str, Any]) -> dict[str, Any]:
+    def _read_agent(
+        self, entry: dict[str, Any], *, history: bool = True
+    ) -> dict[str, Any]:
         """An agent's saved state from its index entry: the head, plus the
         committed part of its journal (format 3), or one whole file
         (format 2). Raises OSError / ValueError if it can't be read."""
@@ -394,7 +441,7 @@ class Session:
         if not isinstance(loaded, dict):
             raise ValueError(f"{entry.get('file')} is not a JSON object")  # noqa: TRY004 -- one error type for every unreadable agent
         journal = entry.get("journal")
-        if journal:
+        if journal and history:
             loaded["messages"] = read_journal(
                 self.agents_dir / journal,
                 int(entry.get("messages", 0)),
@@ -649,6 +696,7 @@ class Session:
             )
             _fsync_dir(self.root_dir)
             self._written_generation = prepared.generation
+            previous = self.data.agent_index
             self.data.agent_index = index
             self._journals = {
                 aid: j
@@ -660,8 +708,13 @@ class Session:
                 for aid, d in {**self._head_digests, **prepared.head_digests}.items()
                 if aid in index
             }
-            referenced = {e.get("file") for e in index.values()} | {
-                e.get("journal") for e in index.values()
+            # The previous save's files stay until the next one: a reader
+            # that read the previous state.json a moment ago is opening them.
+            referenced = {
+                e.get(key)
+                for entries in (index, previous)
+                for e in entries.values()
+                for key in ("file", "journal")
             }
             for stale in self.agents_dir.iterdir():
                 if (

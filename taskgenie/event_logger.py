@@ -32,7 +32,18 @@ _MAX_EVENT_FIELD_CHARS = 16 * 1024
 # web view) show it from this log: keep it whole, within reason. One per
 # turn, so it can't blow the file up the way tool arguments can.
 _MAX_REPORT_FIELD_CHARS = 1024 * 1024
-_FIELD_LIMITS = {"report": _MAX_REPORT_FIELD_CHARS}
+# The bulk of a long run's log: reasoning, tool arguments (a file's whole
+# content) and tool results, logged for every call of hundreds of agents.
+# What reads the log needs only the start of them (the view shows a few
+# hundred characters; the full text is in the agent's history), so they're
+# cut short -- a long run's log is GBs otherwise.
+_BULK_FIELD_CHARS = 2000
+_FIELD_LIMITS = {
+    "report": _MAX_REPORT_FIELD_CHARS,
+    "llm_call": _BULK_FIELD_CHARS,
+    "tool_call": _BULK_FIELD_CHARS,
+    "tool_result": _BULK_FIELD_CHARS,
+}
 
 
 def _truncate_for_log(

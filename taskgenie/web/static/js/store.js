@@ -25,6 +25,7 @@ export const store = {
   sched: null, // the model queue: {slots, reserved, running, waiting, queue: [...]}
   selected: null,
   follow: true, // selection follows the most recently active agent
+  graphRev: 0, // bumped when agents or who's generating change (the org chart redraws)
   detail: null, // view-model detail of the selected agent (activity...)
   gen: null, // live generation of the selected agent
   // The conversation is the default view (the key changed when it became so).
@@ -138,6 +139,11 @@ export async function api(path) {
 
 // -- WebSocket ---------------------------------------------------------------
 
+// A connection that's gone quiet this long is taken for dead (a phone that
+// slept can keep a socket that looks open but will never deliver again).
+const HEARTBEAT_MS = 20_000;
+const SILENT_MS = 45_000;
+
 class Socket {
   constructor() {
     this.ws = null;
@@ -145,6 +151,33 @@ class Socket {
     this.pending = new Map();
     this.backoff = 500;
     this.timer = null;
+    this.heard = 0;
+    this.heartbeat = null;
+    document.addEventListener("visibilitychange", () => {
+      // Back from the background: check the line at once.
+      if (!document.hidden && this.ws) this.ping();
+    });
+  }
+
+  ping() {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (Date.now() - this.heard > SILENT_MS) return this.lost(this.ws);
+    this.request({ t: "hello" }, 10_000).catch(() => {});
+  }
+
+  lost(ws) {
+    if (this.ws !== ws) return;
+    this.ws = null;
+    clearInterval(this.heartbeat);
+    try {
+      ws.close();
+    } catch {
+      /* already gone */
+    }
+    for (const p of this.pending.values()) p.reject(new Error("Connection lost; try again."));
+    this.pending.clear();
+    update((s) => (s.conn = s.conn === "locked" ? "locked" : "reconnecting"));
+    this.retry();
   }
 
   connect() {
@@ -157,10 +190,14 @@ class Socket {
     this.ws = ws;
     ws.onopen = () => {
       this.backoff = 500;
+      this.heard = Date.now();
+      clearInterval(this.heartbeat);
+      this.heartbeat = setInterval(() => this.ping(), HEARTBEAT_MS);
       update((s) => (s.conn = "open"));
       if (watched) this.send({ t: "watch", agent_id: watched });
     };
     ws.onmessage = (ev) => {
+      this.heard = Date.now();
       let msg;
       try {
         msg = JSON.parse(ev.data);
@@ -169,20 +206,17 @@ class Socket {
       }
       handle(msg);
     };
-    ws.onclose = () => {
-      if (this.ws !== ws) return;
-      this.ws = null;
-      for (const p of this.pending.values()) p.reject(new Error("Connection lost; try again."));
-      this.pending.clear();
-      update((s) => (s.conn = s.conn === "locked" ? "locked" : "reconnecting"));
-      this.retry();
-    };
+    ws.onclose = () => this.lost(ws);
   }
 
   async retry() {
     // Distinguish "signed out" (stop) from "server down" (keep trying).
     try {
-      const res = await fetch("/api/server", { credentials: "same-origin" });
+      // Bounded: on a flaky VPN a request can hang rather than fail.
+      const res = await fetch("/api/server", {
+        credentials: "same-origin",
+        signal: AbortSignal.timeout(5000),
+      });
       if (res.status === 401) {
         update((s) => (s.conn = "locked"));
         return;
@@ -198,7 +232,10 @@ class Socket {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
   }
 
-  request(msg) {
+  /** Send `msg` and wait for its ack. `timeoutMs`: how long before giving
+   * up waiting (the request may still be carried out -- a resume reading a
+   * big session's files takes a while). */
+  request(msg, timeoutMs = 20_000) {
     return new Promise((resolve, reject) => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
         reject(new Error("Not connected to TaskGenie."));
@@ -207,8 +244,10 @@ class Socket {
       const id = this.nextId++;
       this.pending.set(id, { resolve, reject });
       setTimeout(() => {
-        if (this.pending.delete(id)) reject(new Error("No response from the server."));
-      }, 20_000);
+        if (this.pending.delete(id)) {
+          reject(new Error("No answer from the server yet; it may still be working on it."));
+        }
+      }, timeoutMs);
       this.ws.send(JSON.stringify({ ...msg, id }));
     });
   }
@@ -233,6 +272,7 @@ function handle(msg) {
     case "live_state":
       return update((s) => {
         for (const [id, on] of Object.entries(msg.states)) on ? s.live.add(id) : s.live.delete(id);
+        s.graphRev += 1;
       });
     case "live":
       return update((s) => {
@@ -255,6 +295,15 @@ function handle(msg) {
     case "agent_detail":
       return update((s) => {
         if (msg.agent && msg.agent.id === s.selected && !s.replay) s.detail = msg.agent;
+      });
+    case "agent_detail_fields":
+      // The watched agent changed: its full task / report / follow-ups.
+      return update((s) => {
+        if (s.detail && s.detail.id === msg.agent_id && !s.replay) {
+          Object.assign(s.detail, {
+            task: msg.task, narration: msg.narration, report: msg.report, follow_ups: msg.follow_ups,
+          });
+        }
       });
     case "sched":
       return update((s) => (s.sched = msg.sched));
@@ -298,6 +347,7 @@ function onSnapshot(msg) {
       s.chat = [];
     }
     s.live = new Set(msg.live || []);
+    s.graphRev += 1;
     s.sched = msg.sched || null;
     // The session this tab is pinned to (picked, started or resumed here),
     // or null when it follows the newest one.
@@ -332,6 +382,7 @@ function onPatch(msg) {
   const prevReport = store.session?.report?.ts;
   update((s) => {
     for (const a of msg.agents || []) s.agents.set(a.id, a);
+    if (msg.agents?.length) s.graphRev += 1;
     if (msg.chat?.length) {
       s.chat.push(...msg.chat);
       if (s.chat.length > CHAT_CAP) s.chat.splice(0, s.chat.length - CHAT_CAP);
@@ -438,7 +489,8 @@ async function loadReplayDetail(id) {
   // The agent as it was at the scrub position, not at the end.
   const { sid, until } = store.replay;
   try {
-    const detail = await api(`/api/agents/${encodeURIComponent(id)}?session=${encodeURIComponent(sid)}&until=${until}`);
+    // fields=detail: not its saved history (History fetches that once).
+    const detail = await api(`/api/agents/${encodeURIComponent(id)}?session=${encodeURIComponent(sid)}&until=${until}&fields=detail`);
     update((s) => {
       if (s.selected === id && s.replay?.sid === sid && s.replay.until === until) s.detail = detail;
     });

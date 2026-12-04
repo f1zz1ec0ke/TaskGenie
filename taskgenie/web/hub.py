@@ -282,9 +282,11 @@ class WebHub:
                     size = active.session.events_path.stat().st_size
                 except (FileNotFoundError, AttributeError):
                     continue
-                if size - self._checkpointed_size.get(active.session_id, 0) >= (
-                    CHECKPOINT_EVERY_BYTES
-                ):
+                # Every 4 MB of log at first, then every quarter of what's
+                # there: a checkpoint of a big session's view is tens of MB
+                # to write, so their number grows with the log's logarithm.
+                done = self._checkpointed_size.get(active.session_id, 0)
+                if size - done >= max(CHECKPOINT_EVERY_BYTES, done // 4):
                     self._spawn(self._checkpoint(active.session))
 
     def _prune_views(self) -> None:
@@ -386,6 +388,26 @@ class WebHub:
                     self._send_watch_state(conn)
             else:
                 change = changes.get(conn.session_id) if conn.session_id else None
+                if (
+                    change is not None
+                    and conn.watching
+                    and any(a.get("id") == conn.watching for a in change["agents"])
+                ):
+                    # The inspector shows the watched agent's full task,
+                    # report and follow-ups; patches carry them truncated.
+                    vm = self.views.get(conn.session_id or "")
+                    watched = vm.agents.get(conn.watching) if vm else None
+                    if watched is not None:
+                        conn.send(
+                            {
+                                "t": "agent_detail_fields",
+                                "agent_id": watched.id,
+                                "task": watched.task,
+                                "narration": watched.narration,
+                                "report": watched.report,
+                                "follow_ups": list(watched.follow_ups),
+                            }
+                        )
                 if change is not None:
                     conn.send(
                         {

@@ -58,7 +58,9 @@ _PRIVATE_NETWORKS = (
     "fe80::/10",
 )
 
-_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$")
+# Letters and digits (any script: sessions named before ids were ASCII-only
+# keep working), '.', '_' and '-'. No separators, so never a path.
+_SESSION_ID_RE = re.compile(r"^[^\W_][\w.-]{0,200}$")
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -119,7 +121,11 @@ def address_allowed(remote: str | None, networks: list[Network]) -> bool:
 def valid_session_id(session_id: str) -> bool:
     """Session ids become path components; refuse anything that could
     escape the sessions directory."""
-    return bool(_SESSION_ID_RE.match(session_id)) and ".." not in session_id
+    return (
+        bool(_SESSION_ID_RE.match(session_id))
+        and ".." not in session_id
+        and not session_id.endswith((".", " "))
+    )
 
 
 def origin_matches(origin: str | None, host: str | None, scheme: str) -> bool:

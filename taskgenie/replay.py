@@ -13,9 +13,13 @@ big, long one). Three things keep the web UI fast anyway:
   - `update_checkpoint` brings the checkpoint up to the end of the log;
     the web hub calls it (in a thread) when a session ends and every so
     often while one runs.
-  - Midpoints: views part way through a log, kept in memory as scans pass
-    them (every 1/32 of the log). Scrubbing a replay starts from the nearest
-    one before the position instead of row 0.
+  - Midpoints: views part way through a log, kept in memory (compressed,
+    within a byte budget) as scans pass them (every 1/32 of the log).
+    Scrubbing a replay starts from the nearest one before the position
+    instead of row 0.
+
+Views are stored as JSON lines (`view_lines`): never one huge json call,
+which would hold the GIL -- every session's loop -- for hundreds of ms.
 
 A checkpoint is only used when it matches the log (its offset falls on a
 row boundary the index knows) and was written by this version of the view
@@ -28,19 +32,20 @@ import json
 import logging
 import secrets
 import threading
+import zlib
 from array import array
 from pathlib import Path
 from typing import Any
 
 from taskgenie.event_logger import iter_events, parse_row
-from taskgenie.session import Session, _atomic_write_json, read_text_shared
+from taskgenie.session import Session, _atomic_write_text, read_text_shared
 from taskgenie.viewmodel import ViewModel
 
 logger = logging.getLogger(__name__)
 
 # Bump when the ViewModel's state or how events update it changes, so old
 # checkpoints are ignored rather than misread.
-VIEW_STATE_VERSION = 4
+VIEW_STATE_VERSION = 6
 
 
 class EventIndex:
@@ -170,23 +175,55 @@ def _info(session: Session) -> dict[str, Any]:
 def _load_checkpoint(session: Session, idx: EventIndex) -> tuple[ViewModel, int] | None:
     """(view, row it covers up to) from view.json, if usable."""
     try:
-        raw = json.loads(read_text_shared(session.view_path))
+        lines = read_text_shared(session.view_path).split("\n")
+        header = json.loads(lines[0])
     except FileNotFoundError:
         return None
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         logger.warning("unreadable view checkpoint %s", session.view_path)
         return None
-    if not isinstance(raw, dict) or raw.get("version") != VIEW_STATE_VERSION:
+    if not isinstance(header, dict) or header.get("version") != VIEW_STATE_VERSION:
         return None
-    row = idx.row_at(int(raw.get("offset", -1)))
-    if row is None or row != raw.get("rows"):
+    row = idx.row_at(int(header.get("offset", -1)))
+    if row is None or row != header.get("rows"):
         return None  # doesn't line up with this log
     try:
-        vm = ViewModel.from_state(raw["state"])
+        vm = view_from_lines(lines[1:])
     except Exception:
         logger.warning("bad view checkpoint %s", session.view_path, exc_info=True)
         return None
     return vm, row
+
+
+# A view's state is stored as JSON lines: the session-wide fields, then one
+# line per agent. A big view (hundreds of agents, their activity) is tens of
+# MB; encoding or decoding it in one call holds the GIL -- and so every
+# session's loop and the UI's -- for a few hundred ms. Line by line, other
+# threads get their turn between lines.
+
+
+def view_lines(vm: ViewModel) -> list[str]:
+    state = vm.to_state()
+    agents = state.pop("agents", {})
+    lines = [json.dumps(state, default=str)]
+    for aid, fields in agents.items():
+        lines.append(json.dumps({"id": aid, "view": fields}, default=str))
+    return lines
+
+
+def view_from_lines(lines: list[str]) -> ViewModel:
+    state: dict[str, Any] = {}
+    agents: dict[str, Any] = {}
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        item = json.loads(line)
+        if i == 0:
+            state = item
+        else:
+            agents[item["id"]] = item["view"]
+    state["agents"] = agents
+    return ViewModel.from_state(state)
 
 
 def build_view(
@@ -208,7 +245,8 @@ def build_view(
     key = (str(session.events_path), idx.token)
     nearest = _nearest_midpoint(key, stop)
     if nearest is not None and nearest[0] > row:
-        row, vm = nearest[0], ViewModel.from_state(json.loads(nearest[1]))
+        text = zlib.decompress(nearest[1]).decode("utf-8")
+        row, vm = nearest[0], view_from_lines(text.split("\n"))
     if vm is None:
         vm = ViewModel(session.session_id)
         row = 0
@@ -227,15 +265,18 @@ def build_view(
 
 
 # Midpoints: (log path, index token) -> {row: the view's state as of that row,
-# as JSON}. JSON, so each use gets its own copy to apply rows to.
-_MIDPOINTS: dict[tuple[str, str], dict[int, str]] = {}
+# compressed JSON lines}. Serialized, so each use gets its own copy to apply
+# rows to; compressed (activity text shrinks ~5-10x) and kept under a byte
+# budget for the whole process: a big session's view is tens of MB.
+_MIDPOINTS: dict[tuple[str, str], dict[int, bytes]] = {}
 _MIDPOINTS_LOCK = threading.Lock()
 _MIDPOINT_MIN_SPACING = 2000
 _MIDPOINTS_PER_LOG = 40
 _MIDPOINT_LOGS = 4
+_MIDPOINT_BUDGET_BYTES = 96 * 1024 * 1024
 
 
-def _nearest_midpoint(key: tuple[str, str], stop: int) -> tuple[int, str] | None:
+def _nearest_midpoint(key: tuple[str, str], stop: int) -> tuple[int, bytes] | None:
     with _MIDPOINTS_LOCK:
         points = _MIDPOINTS.get(key)
         if not points:
@@ -244,24 +285,46 @@ def _nearest_midpoint(key: tuple[str, str], stop: int) -> tuple[int, str] | None
         return None if best is None else (best, points[best])
 
 
+def _midpoint_bytes() -> int:
+    return sum(len(b) for points in _MIDPOINTS.values() for b in points.values())
+
+
 def _remember_midpoint(key: tuple[str, str], row: int, vm: ViewModel) -> None:
     with _MIDPOINTS_LOCK:
         if row in _MIDPOINTS.get(key, {}):
             return
-    state = json.dumps(vm.to_state(), default=str)
+    # (zlib lets go of the GIL while it compresses.)
+    blob = zlib.compress("\n".join(view_lines(vm)).encode("utf-8"), 1)
+    if len(blob) > _MIDPOINT_BUDGET_BYTES // 4:
+        return  # one view this big would crowd out every other
     with _MIDPOINTS_LOCK:
         points = _MIDPOINTS.pop(key, {})
         _MIDPOINTS[key] = points  # most recently used last
-        points[row] = state
+        points[row] = blob
         while len(points) > _MIDPOINTS_PER_LOG:
-            # Keep them spread out: drop one of the closest pair.
-            rows = sorted(points)
-            _gap, drop = min(
-                (rows[i + 1] - rows[i], rows[i + 1]) for i in range(len(rows) - 1)
-            )
-            del points[drop]
+            _drop_closest(points)
         while len(_MIDPOINTS) > _MIDPOINT_LOGS:
             _MIDPOINTS.pop(next(iter(_MIDPOINTS)))
+        while _midpoint_bytes() > _MIDPOINT_BUDGET_BYTES:
+            # Thin out the log holding the most; a log down to one
+            # midpoint goes, least recently used first.
+            heaviest = max(
+                _MIDPOINTS, key=lambda k: sum(map(len, _MIDPOINTS[k].values()))
+            )
+            if len(_MIDPOINTS[heaviest]) > 1:
+                _drop_closest(_MIDPOINTS[heaviest])
+            else:
+                _MIDPOINTS.pop(next(iter(_MIDPOINTS)))
+
+
+def _drop_closest(points: dict[int, bytes]) -> None:
+    """Keep midpoints spread out: drop one of the closest pair."""
+    rows = sorted(points)
+    if len(rows) < 2:
+        points.clear()
+        return
+    _gap, drop = min((rows[i + 1] - rows[i], rows[i + 1]) for i in range(len(rows) - 1))
+    del points[drop]
 
 
 def update_checkpoint(session: Session) -> int:
@@ -269,14 +332,8 @@ def update_checkpoint(session: Session) -> int:
     Safe to run in a thread while the session keeps logging."""
     idx = index_for(session)
     vm, rows = build_view(session)
-    _atomic_write_json(
-        session.view_path,
-        {
-            "version": VIEW_STATE_VERSION,
-            "rows": rows,
-            "offset": idx.offset_of(rows),
-            "state": vm.to_state(),
-        },
-        indent=None,
+    header = json.dumps(
+        {"version": VIEW_STATE_VERSION, "rows": rows, "offset": idx.offset_of(rows)}
     )
+    _atomic_write_text(session.view_path, "\n".join([header, *view_lines(vm)]))
     return rows

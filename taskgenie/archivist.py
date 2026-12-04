@@ -46,8 +46,9 @@ messages unchanged. Caller is responsible for not retrying forever
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from taskgenie.config import CONFIG
@@ -64,6 +65,17 @@ PINNED_INSTRUCTION_MARKER = (
     "\n\n[most recent instruction, kept verbatim from earlier in this conversation]:\n"
 )
 FACTS_MARKER = "\n\n[fact sheet from the harness, as of this compaction]:\n"
+# What the user and the agent's manager wrote to it mid-run (mail): their
+# instructions ("use Postgres after all") must survive a compaction word for
+# word, not only if the summary happens to keep them. Carried forward by
+# later compactions; the newest are kept when there's too much.
+STANDING_MARKER = "\n\n[messages from the user and your manager, kept word for word]:\n"
+STANDING_MAX_CHARS = 12_000
+# A mail message holds one or more "[Message from ...]: text" pieces.
+_MAIL_PIECE_RE = re.compile(r"\n\n(?=\[(?:Message|Reply) from )")
+_STANDING_SENDER_RE = re.compile(
+    r"^\[(?:Message|Reply) from (?:the user\b|[^\]]*, your manager \()"
+)
 # Opens the instruction that asks an agent to summarise itself.
 SELF_COMPACTION_MARKER = "[Context compaction]"
 
@@ -242,6 +254,8 @@ class _Plan:
     middle: list[dict[str, Any]]
     recent: list[dict[str, Any]]
     pinned_text: str | None
+    # Mail from the user / the agent's manager in `middle`, kept verbatim.
+    standing: list[str] = field(default_factory=list)
 
 
 def _plan(messages: list[dict[str, Any]], keep_recent: int) -> _Plan:
@@ -299,14 +313,55 @@ def _plan(messages: list[dict[str, Any]], keep_recent: int) -> _Plan:
     pinned_text = (
         None if any(_is_instruction(m) for m in recent) else _latest_instruction(middle)
     )
-    return _Plan(system_msg, original_task, first_real_idx, middle, recent, pinned_text)
+    return _Plan(
+        system_msg,
+        original_task,
+        first_real_idx,
+        middle,
+        recent,
+        pinned_text,
+        _standing_messages(middle),
+    )
+
+
+def _standing_messages(middle: list[dict[str, Any]]) -> list[str]:
+    """The user's and the manager's mail in the band being summarised (and
+    what an earlier compaction kept of theirs), oldest first, newest kept
+    if there's more than STANDING_MAX_CHARS."""
+    found: list[str] = []
+    for msg in middle:
+        content = msg.get("content")
+        if msg.get("role") != "user" or not isinstance(content, str):
+            continue
+        if content.startswith(ARCHIVED_SUMMARY_PREFIX):
+            if STANDING_MARKER in content:
+                carried = content.split(STANDING_MARKER, 1)[1]
+                carried = carried.split(PINNED_INSTRUCTION_MARKER, 1)[0]
+                found.extend(p for p in _MAIL_PIECE_RE.split(carried) if p.strip())
+            continue
+        if not content.startswith(MAIL_PREFIXES):
+            continue
+        found.extend(
+            piece
+            for piece in _MAIL_PIECE_RE.split(content)
+            if _STANDING_SENDER_RE.match(piece)
+        )
+    kept: list[str] = []
+    total = 0
+    for piece in reversed(found):
+        total += len(piece) + 2
+        if total > STANDING_MAX_CHARS and kept:
+            break
+        kept.append(piece[:STANDING_MAX_CHARS])
+    return list(reversed(kept))
 
 
 def _splice(plan: _Plan, summary: str, *, by: str, facts: str) -> list[dict[str, Any]]:
     """The compacted history: system prompt, original task, one summary
-    message (summary, the harness's fact sheet, the pinned instruction --
-    in that order, so the pinned text stays last for the next compaction
-    to carry forward), then the recent band verbatim."""
+    message (summary, the harness's fact sheet, the user's and manager's
+    messages, the pinned instruction -- in that order, so the pinned text
+    stays last for the next compaction to carry forward), then the recent
+    band verbatim."""
     author = "written by you" if by == "self" else "written by the Archivist"
     content = (
         f"{ARCHIVED_SUMMARY_PREFIX} of {len(plan.middle)} earlier messages, "
@@ -314,6 +369,8 @@ def _splice(plan: _Plan, summary: str, *, by: str, facts: str) -> list[dict[str,
     )
     if facts:
         content += FACTS_MARKER + facts
+    if plan.standing:
+        content += STANDING_MARKER + "\n\n".join(plan.standing)
     if plan.pinned_text is not None:
         content += PINNED_INSTRUCTION_MARKER + plan.pinned_text
     summary_msg = {"role": "user", "content": content}
@@ -328,6 +385,8 @@ def self_compaction_instruction(
     kept = ["your system prompt", "your original task"]
     if plan.pinned_text is not None:
         kept.append("the most recent instruction you were given")
+    if plan.standing:
+        kept.append("the messages the user and your manager sent you")
     kept.append(f"your last {len(plan.recent)} messages")
     text = (
         f"{SELF_COMPACTION_MARKER} Your context is nearly full (about "

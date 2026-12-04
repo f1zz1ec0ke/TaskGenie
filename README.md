@@ -198,6 +198,17 @@ in `.env`):
   keeps other conversations' prompts in RAM and swaps them back in. With
   far more agents than `--parallel` slots, give `--cache-ram` room for
   them.
+
+  What to expect: TaskGenie's queue serves agents in order of role and
+  arrival, not by which slot holds whose cache. An engine that keeps
+  hundreds of conversations' caches (tiered RAM / disk, or llama.cpp's
+  `--cache-ram` sized for them) reads only each turn's new tokens. One
+  that caches only what's in its slots (a plain per-slot KV cache) reads
+  most turns cold once active agents outnumber the slots. Stats shows
+  the share of prompt tokens your server says it served from its cache
+  (when it reports it: OpenAI-style `cached_tokens`, or llama.cpp's
+  `cache_n`), and those don't count against `TASKGENIE_MAX_SESSION_TOKENS`
+  or the cost estimate.
 - **`TASKGENIE_RESEND_REASONING`** -- on by default: the model's thinking
   goes back with each turn, which templates that keep earlier turns'
   thinking need (and which keeps requests identical to what the server
@@ -233,14 +244,14 @@ full list with comments. Key vars:
 | var | default | meaning |
 |---|---|---|
 | `TASKGENIE_BASE_URL` | `http://localhost:1234/v1` | OpenAI-compatible endpoint |
-| `TASKGENIE_API_KEY` | `lm-studio` | Bearer token (falls back to `OPENAI_API_KEY`) |
+| `TASKGENIE_API_KEY` | `lm-studio` | Bearer token (falls back to `OPENAI_API_KEY` for OpenAI's API or the `OPENAI_BASE_URL` endpoint only) |
 | `TASKGENIE_MODEL` | (auto-detect) | Model name (empty = first model at endpoint) |
 | `TASKGENIE_CEO_MODEL` | (none) | Override model for CEO role |
 | `TASKGENIE_MANAGER_MODEL` | (none) | Override model for managers |
 | `TASKGENIE_WORKER_MODEL` | (none) | Override model for workers |
 | `TASKGENIE_MAX_DEPTH` | `8` | Max hierarchy depth |
 | `TASKGENIE_MAX_TURNS` | `1000` | Max LLM turns per agent |
-| `TASKGENIE_MAX_SESSION_TOKENS` | `0` | Stop a session past this many tokens in total (`0` = no limit) |
+| `TASKGENIE_MAX_SESSION_TOKENS` | `0` | Stop a session past this many tokens in total (`0` = no limit). Prompt tokens the server read from its cache don't count |
 | `TASKGENIE_CTX_WINDOW` | `128000` | Context window per agent (tokens): set it to your server's |
 | `TASKGENIE_COMPACT_AT_PCT` | `0.8` | Agents compact themselves at this fraction of the window |
 | `TASKGENIE_AUTOSAVE_SECONDS` | `30` | Save this often while a session runs, when something changed -- during turns and while the CEO waits on you (`0` = only between turns) |

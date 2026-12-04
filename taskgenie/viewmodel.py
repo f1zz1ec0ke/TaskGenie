@@ -26,11 +26,14 @@ from typing import Any
 
 from taskgenie.events import Event, belongs_to
 
-ACTIVITY_LOG_CAP = 200
+# Per agent. Every agent's is in the view's state: with hundreds of agents
+# this is most of a checkpoint's size.
+ACTIVITY_LOG_CAP = 100
 # Gaps between events longer than this don't count as working time (the
 # session was waiting on you, or stopped and resumed later).
 IDLE_GAP_SECONDS = 300.0
 EVENT_LOG_CAP = 1000
+FILE_WRITES_CAP = 20
 STORY_CAP = 50
 # The conversation with the user (chat view): entries kept per session.
 CHAT_CAP = 500
@@ -121,6 +124,7 @@ class AgentView:
         self.activity_log: list[dict[str, Any]] = []
         self.llm_calls = 0
         self.prompt_tokens = 0
+        self.cached_tokens = 0
         self.completion_tokens = 0
         self.tool_calls = 0
         self.paused = False
@@ -187,6 +191,7 @@ class AgentView:
             "last_error": trunc(self.last_error, _SUMMARY_CHARS),
             "llm_calls": self.llm_calls,
             "prompt_tokens": self.prompt_tokens,
+            "cached_tokens": self.cached_tokens,
             "completion_tokens": self.completion_tokens,
             "tool_calls": self.tool_calls,
             "paused": self.paused,
@@ -235,6 +240,7 @@ class ViewModel:
         self.report: dict[str, Any] | None = None
         self.llm_calls = 0
         self.prompt_tokens = 0
+        self.cached_tokens = 0
         self.completion_tokens = 0
         self.tool_calls_total = 0
         self.start_time: float | None = None
@@ -285,6 +291,7 @@ class ViewModel:
             view.blocker_needs = getattr(agent, "blocker_needs", "")
             view.follow_ups = list(getattr(agent, "follow_ups", []) or [])
             view.prompt_tokens = int(getattr(agent, "prompt_tokens", 0) or 0)
+            view.cached_tokens = int(getattr(agent, "cached_tokens", 0) or 0)
             view.completion_tokens = int(getattr(agent, "completion_tokens", 0) or 0)
             view.paused = bool(getattr(agent, "paused", False))
             view.inbox_pending = len(getattr(agent, "inbox", []) or [])
@@ -536,7 +543,8 @@ class ViewModel:
             arg = _WRITE_TOOLS.get(tool)
             path = (pending[1] or {}).get(arg) if arg else None
             if isinstance(path, str) and path:
-                self.files.setdefault(_norm_path(path), []).append(
+                writes = self.files.setdefault(_norm_path(path), [])
+                writes.append(
                     {
                         "agent_id": view.id,
                         "agent_name": view.name,
@@ -545,13 +553,19 @@ class ViewModel:
                         "ts": event.ts,
                     }
                 )
+                # Who wrote it most recently is what's shown; a file edited
+                # thousands of times mustn't grow every Files response.
+                if len(writes) > FILE_WRITES_CAP:
+                    del writes[: len(writes) - FILE_WRITES_CAP]
                 self._session_dirty = True
 
     def _on_llm_call(self, event: Event, data: dict[str, Any]) -> None:
         pt = int(data.get("prompt_tokens", 0) or 0)
         ct = int(data.get("completion_tokens", 0) or 0)
+        cached = min(pt, int(data.get("cached_tokens", 0) or 0))
         self.llm_calls += 1
         self.prompt_tokens += pt
+        self.cached_tokens += cached
         self.completion_tokens += ct
         self._session_dirty = True
         view = self._view(event)
@@ -559,10 +573,11 @@ class ViewModel:
             return
         view.llm_calls += 1
         view.prompt_tokens += pt
+        view.cached_tokens += cached
         view.completion_tokens += ct
         reasoning = data.get("reasoning") or ""
         if reasoning:
-            self._activity(view, "thinking", trunc(reasoning, 600), event.ts)
+            self._activity(view, "thinking", trunc(reasoning, 400), event.ts)
         self._dirty_agents.add(view.id)
 
     def _on_hire(self, event: Event, data: dict[str, Any]) -> None:
@@ -939,6 +954,7 @@ class ViewModel:
             "statuses": statuses,
             "llm_calls": self.llm_calls,
             "prompt_tokens": self.prompt_tokens,
+            "cached_tokens": self.cached_tokens,
             "completion_tokens": self.completion_tokens,
             "tool_calls": self.tool_calls_total,
             "start_time": self.start_time,

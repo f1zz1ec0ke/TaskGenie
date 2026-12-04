@@ -475,6 +475,8 @@ class SessionRunner:
         self.broker = broker
         self.console = console
         self.event_logger = event_logger
+        # The session's stats, fed the log's new rows each turn (_stats).
+        self._stats_acc: stats_module.StatsAccumulator | None = None
         self.options = options
         self.last_report = ""
 
@@ -512,7 +514,8 @@ class SessionRunner:
             self.console.print(Text(text, style="yellow" if level == "warn" else "dim"))
 
     def _err(self, text: str) -> None:
-        print(text, file=sys.stderr)
+        # Often carries agent text (a question, a blocker's reason).
+        print(terminal.clean(text), file=sys.stderr)
 
     # -- main loop -------------------------------------------------------------
 
@@ -750,12 +753,21 @@ class SessionRunner:
         self.last_report = report
         self.session.mark_done(report)
         await self._save()
-        readme = write_project_readme(self.session, report)
+        readme: Path | None = None
+        try:
+            readme = await asyncio.to_thread(write_project_readme, self.session, report)
+        except OSError as e:
+            # (Windows: something has README.md open -- a download, a
+            # virus scan.) The turn still finished: say so, carry on.
+            self.notice(f"Couldn't write the project's README.md ({e}).", "warn")
         stats = await self._stats()  # once per turn, for the artifacts and the panel
         stats_dict = stats_module.to_dict(stats) if stats is not None else None
         paths: dict[str, Any] = {}
         try:
-            paths = write_final(
+            # In a thread: rendering and writing a long report would hold up
+            # the session's agents.
+            paths = await asyncio.to_thread(
+                write_final,
                 self.session,
                 self.ceo,
                 report,
@@ -783,7 +795,8 @@ class SessionRunner:
             return 0
         if self.options.headless:
             self._err(f"done: session {self.session.session_id}")
-            print(report or "(no answer)", file=sys.stdout)
+            # (Agent text: no control characters reach the terminal.)
+            print(terminal.clean(report) or "(no answer)", file=sys.stdout)
             return 0
 
         terminal.print_report(self.console, report)
@@ -954,7 +967,9 @@ class SessionRunner:
         self.phase("ended", outcome="abandoned")
         self.console.print("[yellow]Task abandoned (state saved).[/]")
         if partial_progress:
-            self.console.print(Text(f"Partial progress: {partial_progress}"))
+            self.console.print(
+                Text(f"Partial progress: {terminal.clean(partial_progress)}")
+            )
         self._resume_hint()
         return 2
 
@@ -980,11 +995,13 @@ class SessionRunner:
         if self.event_logger is not None:
             await self.event_logger.drain()
         try:
-            # In a thread: a big session's log takes seconds to go through,
-            # and every other session and browser would wait meanwhile.
-            return await asyncio.to_thread(
-                stats_module.compute, self.session.events_path, ceo_id=self.ceo.id
-            )
+            # In a thread, and only the rows logged since the last turn: a
+            # big session's log takes seconds to go through.
+            acc = self._stats_acc
+            if acc is None:
+                acc = self._stats_acc = stats_module.StatsAccumulator(self.ceo.id)
+            path = self.session.events_path
+            return await asyncio.to_thread(lambda: acc.feed_from(path).result())
         except Exception:
             logger.warning("stats computation failed", exc_info=True)
             return None
@@ -1239,8 +1256,14 @@ class SessionManager:
 
         async def open_session(org: Org) -> tuple[Agent, str | None, ResumePlan | None]:
             Agent.bulk_load(session.data.agents, org)
+            # What's on disk -- except agents loading changed (marked
+            # interrupted, replies sealed in): those are written next save.
             session.mark_agents_saved(
-                {aid: a.save_fingerprint() for aid, a in org.agents.items()}
+                {
+                    aid: a.save_fingerprint()
+                    for aid, a in org.agents.items()
+                    if not a.changed_on_load
+                }
             )
             ceo = org.agents[session.data.ceo_id]  # type: ignore[index]
             return ceo, None, plan_resume(session)

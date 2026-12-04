@@ -193,6 +193,15 @@ Two storage zones per session:
 - **Walk the workspace with `walk_files` / `is_link`** (tools/work.py),
   never `rglob` or bare `os.walk`: both follow Windows junctions out of it.
 
+- **Workspace writes hold the file's lock.** A tool that reads, changes
+  and replaces a workspace file runs under `_under_file_lock` (see
+  `_edit_workspace`), or two agents editing one file lose an edit.
+
+- **Big JSON goes line by line.** A view state or anything else tens of MB
+  is encoded and decoded in pieces (`replay.view_lines`): one json call
+  holds the GIL, and so every session's loop and the UI's, for hundreds
+  of ms.
+
 - **Harness messages on the user's behalf are notices.** Post them with
   `post_user_message(..., notice=True)`: an untagged one is taken for
   something the user typed (their next follow-up, an answer).

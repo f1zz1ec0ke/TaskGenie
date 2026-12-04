@@ -101,7 +101,8 @@ class WebApp:
         self.urls: list[str] = []
         # session id -> (log size, mtime, stats): recomputed only when the
         # log has changed (the Stats view polls while a session runs).
-        self._stats_cache: dict[str, tuple[int, float, dict[str, Any]]] = {}
+        self._stats_cache: dict[str, stats_module.StatsAccumulator] = {}
+        self._stats_locks: dict[str, asyncio.Lock] = {}
         self.app = web.Application(middlewares=[self._guard], client_max_size=1024**2)
         r = self.app.router
         r.add_get("/", self._index)
@@ -310,6 +311,9 @@ class WebApp:
                 until = max(0, int(until_raw))
             except ValueError as e:
                 raise web.HTTPBadRequest(text="until must be an integer") from e
+        # `fields=charter` (the system prompt, model) or `fields=detail` (the
+        # rest, for a replay step): without the history, which can be MBs.
+        with_history = request.query.get("fields") not in ("charter", "detail")
         active = self._live(sid) if until is None else None
         agent = (
             active.org.agents.get(aid)
@@ -323,7 +327,7 @@ class WebApp:
             detail.update(
                 live=True,
                 system_prompt=agent.system_prompt,
-                messages=list(agent.messages),
+                messages=list(agent.messages) if with_history else [],
                 compaction_stats=dict(agent.compaction_stats),
                 inbox=list(agent.inbox),
                 model=agent._model_override() or CONFIG.model or "(auto)",
@@ -331,7 +335,9 @@ class WebApp:
             )
             return web.json_response(detail, dumps=_dumps)
         session = await self._session(sid)
-        saved = await asyncio.to_thread(session.load_agent, aid)
+        saved = await asyncio.to_thread(
+            lambda: session.load_agent(aid, history=with_history)
+        )
         vm = await asyncio.to_thread(self._replay, session, until)
         replayed = vm.agent_detail(aid)
         if saved is None and replayed is None:
@@ -463,22 +469,31 @@ class WebApp:
         )
 
     async def _stats(self, request: web.Request) -> web.Response:
+        """A session's stats, kept per session and fed only the log rows
+        added since the last request (a running session's log grows to
+        hundreds of MB). One request at a time per session."""
         session = await self._session(request.query.get("session") or None)
-        try:
-            st = session.events_path.stat()
-            key = (st.st_size, st.st_mtime)
-        except FileNotFoundError:
-            key = (0, 0.0)
-        cached = self._stats_cache.get(session.session_id)
-        if cached is not None and (cached[0], cached[1]) == key:
-            return web.json_response(cached[2], dumps=_dumps)
-        stats = await asyncio.to_thread(
-            stats_module.compute, session.events_path, session.data.ceo_id
-        )
-        out = stats_module.to_dict(stats)
-        self._stats_cache[session.session_id] = (key[0], key[1], out)
-        while len(self._stats_cache) > 8:
-            self._stats_cache.pop(next(iter(self._stats_cache)))
+        sid = session.session_id
+        lock = self._stats_locks.setdefault(sid, asyncio.Lock())
+        async with lock:
+            acc = self._stats_cache.get(sid)
+            try:
+                size = session.events_path.stat().st_size
+            except FileNotFoundError:
+                size = 0
+            if acc is None or size < acc.offset:  # new, or the log was replaced
+                acc = stats_module.StatsAccumulator(session.data.ceo_id)
+            self._stats_cache.pop(sid, None)
+            self._stats_cache[sid] = acc  # most recently used last
+            while len(self._stats_cache) > 8:
+                gone = next(iter(self._stats_cache))
+                self._stats_cache.pop(gone)
+                self._stats_locks.pop(gone, None)
+            out = await asyncio.to_thread(
+                lambda: stats_module.to_dict(
+                    acc.feed_from(session.events_path).result()
+                )
+            )
         return web.json_response(out, dumps=_dumps)
 
 

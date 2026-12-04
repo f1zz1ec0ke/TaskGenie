@@ -210,7 +210,9 @@ def test_a_crash_mid_save_leaves_the_last_save_whole(tmp_path: Path) -> None:
         assert loaded.data.agents[ceo.id]["messages"][-1]["content"] != "new turn"
         for name in before:
             assert (session.agents_dir / name).exists(), name
-        # The next good save takes everything and sweeps the orphans.
+        # The next good save takes everything; the one after sweeps the
+        # orphans (the previous save's files stay one save, for readers).
+        snapshot(session, ceo)
         snapshot(session, ceo)
         loaded = Session.load(session.session_id)
         assert hire.id in loaded.data.agents

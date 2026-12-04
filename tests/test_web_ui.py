@@ -199,7 +199,11 @@ async def test_stream_reassembles_reply_and_reports_deltas() -> None:
         ("call_b", "hire", {"name": "Docs"}),
     ]
     assert result["finish_reason"] == "tool_calls"
-    assert result["usage"] == {"prompt_tokens": 120, "completion_tokens": 30}
+    assert result["usage"] == {
+        "prompt_tokens": 120,
+        "completion_tokens": 30,
+        "cached_tokens": 0,
+    }
     assert seen_requests[0]["stream"] is True
     assert seen_requests[0]["stream_options"] == {"include_usage": True}
     assert deltas[0] == {"type": "reset"}

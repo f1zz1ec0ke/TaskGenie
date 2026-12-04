@@ -19,8 +19,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import uuid
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -717,7 +719,9 @@ def _agent_read_workspace_paths(agent: Any) -> set[str]:
 
 
 async def _write_workspace(agent: Any, args: dict[str, Any]) -> str:
-    return await asyncio.to_thread(_write_workspace_io, agent, args)
+    return await asyncio.to_thread(
+        _under_file_lock, _write_workspace_io, agent, args, args.get("path")
+    )
 
 
 def _write_workspace_io(agent: Any, args: dict[str, Any]) -> str:
@@ -791,7 +795,9 @@ def _write_workspace_io(agent: Any, args: dict[str, Any]) -> str:
 
 
 async def _edit_workspace(agent: Any, args: dict[str, Any]) -> str:
-    return await asyncio.to_thread(_edit_workspace_io, agent, args)
+    return await asyncio.to_thread(
+        _under_file_lock, _edit_workspace_io, agent, args, args.get("path")
+    )
 
 
 def _edit_workspace_io(agent: Any, args: dict[str, Any]) -> str:
@@ -1016,7 +1022,12 @@ def zip_workspace(base: Path, limit: int) -> bytes:
             # Links (symlinks, junctions) aren't followed out of the workspace.
             if is_link(full) or full.name.endswith(".tg-edit-tmp"):
                 continue
-            total += full.stat().st_size
+            st = full.lstat()
+            if st.st_nlink > 1:
+                # A hardlink may be a file from outside the workspace (the
+                # download refuses these too).
+                continue
+            total += st.st_size
             if total > limit:
                 raise ValueError(f"the project is over {limit // (1024 * 1024)} MB")
             zf.write(full, (Path(base.name) / full.relative_to(base)).as_posix())
@@ -1040,7 +1051,32 @@ def _stream_copy(src_fd: int, dst_fd: int) -> int:
 
 
 async def _copy_to_workspace(agent: Any, args: dict[str, Any]) -> str:
-    return await asyncio.to_thread(_copy_to_workspace_io, agent, args)
+    return await asyncio.to_thread(
+        _under_file_lock,
+        _copy_to_workspace_io,
+        agent,
+        args,
+        args.get("workspace_path"),
+    )
+
+
+# Workspace writes to one file happen one at a time: two edits read, change
+# and replace a file -- run together, one would overwrite the other's
+# change and both report success. Striped (a fixed set of locks by path),
+# so the locks don't grow with the number of files.
+_FILE_LOCKS = tuple(threading.Lock() for _ in range(64))
+
+
+def _under_file_lock(
+    fn: Callable[[Any, dict[str, Any]], str],
+    agent: Any,
+    args: dict[str, Any],
+    rel: Any,
+) -> str:
+    base = str(getattr(agent, "workspace_dir", "") or "")
+    key = os.path.normcase(os.path.abspath(os.path.join(base, str(rel or ""))))
+    with _FILE_LOCKS[hash(key) % len(_FILE_LOCKS)]:
+        return fn(agent, args)
 
 
 def _copy_to_workspace_io(agent: Any, args: dict[str, Any]) -> str:
@@ -1342,6 +1378,24 @@ def _resolve_argv(language: str, code: str) -> list[str] | None:
     return None
 
 
+# Longer snippets run from a file: Windows caps a command line at ~32K
+# characters (cmd.exe at 8K).
+_ARGV_CODE_LIMIT = 7000
+
+
+def _resolve_file_argv(language: str, path: str) -> list[str] | None:
+    """`_resolve_argv` for a snippet saved to `path`."""
+    if language == "python":
+        return [sys.executable, path]
+    if language == "shell":
+        shell = _find_shell()
+        if shell:
+            return [shell, path]
+        if os.name == "nt":
+            return [os.environ.get("COMSPEC", "cmd.exe"), "/c", path]
+    return None
+
+
 async def _run_subprocess(
     agent: Any, args: dict[str, Any], cwd: str, label: str
 ) -> str:
@@ -1350,7 +1404,21 @@ async def _run_subprocess(
     argv = _resolve_argv(language, code)
     if argv is None:
         return f"[{label} error] no interpreter found for language={language!r}"
+    snippet: Path | None = None
+    if len(code) > _ARGV_CODE_LIMIT:
+        # In the agent's scratch (never the workspace: not a deliverable).
+        ext = ".py" if language == "python" else (".sh" if _find_shell() else ".cmd")
+        snippet = Path(agent.scratch_dir) / f".tg-snippet-{uuid.uuid4().hex[:12]}{ext}"
+        snippet.write_text(code, encoding="utf-8", newline="\n")
+        argv = _resolve_file_argv(language, str(snippet)) or argv
+    try:
+        return await _run_argv(agent, argv, cwd, label)
+    finally:
+        if snippet is not None:
+            snippet.unlink(missing_ok=True)
 
+
+async def _run_argv(agent: Any, argv: list[str], cwd: str, label: str) -> str:
     Path(cwd).mkdir(parents=True, exist_ok=True)
     env = _scrubbed_env(agent)
 

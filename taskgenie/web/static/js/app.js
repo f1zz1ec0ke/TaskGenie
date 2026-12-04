@@ -236,9 +236,14 @@ function Header() {
   const start = counters.start_time;
   const sinceLast = counters.last_event_ts ? Math.max(0, Math.min(now - counters.last_event_ts, 300)) : 0;
   const elapsed = (counters.active_seconds || 0) + (working ? sinceLast : 0);
+  // Prompt tokens the server read from its cache aren't spent again.
+  const cached = counters.cached_tokens || 0;
   const cost = s.server?.cost_per_million > 0
-    ? ((counters.prompt_tokens + counters.completion_tokens) / 1e6) * s.server.cost_per_million
+    ? ((counters.prompt_tokens - cached + counters.completion_tokens) / 1e6) * s.server.cost_per_million
     : null;
+  const cacheNote = cached && counters.prompt_tokens
+    ? ` (${Math.round((100 * cached) / counters.prompt_tokens)}% of prompt tokens from the server's cache)`
+    : "";
   const task = sess?.info?.task;
   return html`<header class="topbar">
     <div class="brand" title=${`TaskGenie ${s.server?.version || ""}`}><span class="logo" aria-hidden="true">◆</span><span class="brand-name">TaskGenie</span></div>
@@ -251,7 +256,7 @@ function Header() {
           ${Object.entries(statuses).map(([st, n]) => html`<span class="mini" title=${`${n} ${statusLabel(st)}`}><${StatusDot} status=${st} />${n}</span>`)}</span>
         ${!v.replay && html`<${SlotsChip} sched=${s.sched} />`}
         <span class="stat hide-sm" title="LLM calls">${fmtCount(counters.llm_calls)} calls</span>
-        <span class="stat hide-sm" title="Prompt / completion tokens">${fmtCount(counters.prompt_tokens)} / ${fmtCount(counters.completion_tokens)} tok</span>
+        <span class="stat hide-sm" title=${`Prompt / completion tokens${cacheNote}`}>${fmtCount(counters.prompt_tokens)} / ${fmtCount(counters.completion_tokens)} tok</span>
         ${cost !== null && html`<span class="stat hide-sm" title="Estimated cost">$${cost.toFixed(2)}</span>`}
         <span class="stat hide-sm" title="Tool calls">${fmtCount(counters.tool_calls)} tools</span>
         ${start && html`<span class="stat" title=${`Time the team spent working (started ${fmtDateTime(start)})`}>${fmtDuration(elapsed)}</span>`}
@@ -381,6 +386,12 @@ function OrgView() {
     };
   }, []);
 
+  // Only when something the chart shows changed: a store update (a toast,
+  // a chat line) re-renders this view, and laying out hundreds of agents on
+  // every one adds up.
+  const collapsedNow = effectiveCollapsed();
+  // (Plus every 2 s: a newly hired agent's highlight fades by itself.)
+  const tick = Math.floor(useNow(2000) / 2);
   useEffect(() => {
     graph.current?.sync(v.agents, {
       rootId: v.session?.root_id,
@@ -389,9 +400,10 @@ function OrgView() {
       selected: s.selected,
       showFired: s.showFired,
       showWaits: s.showWaits,
-      collapsed: effectiveCollapsed(),
+      collapsed: collapsedNow,
     });
-  });
+  }, [s.graphRev, v.agents, v.session?.root_id, s.selected, s.showFired, s.showWaits,
+    [...collapsedNow].sort().join(","), s.sched, s.replay?.sid, s.replay?.until, tick]);
 
   const managers = [...v.agents.values()].filter((a) => a.children?.length);
   const collapsed = effectiveCollapsed();
@@ -520,7 +532,7 @@ function Inspector() {
     </div>
     ${canControl && agent.role === "ceo" && s.session?.prompt
       ? html`<div class="composer-hint small muted">The CEO is waiting on you: answer in the card on the left.</div>`
-      : canControl && html`<${Composer} agent=${agent} />`}
+      : canControl && html`<${Composer} key=${agent.id} agent=${agent} />`}
   </aside>`;
 }
 
@@ -575,9 +587,26 @@ function Controls({ agent }) {
   </div>`;
 }
 
+// Unsent messages, per agent: the composer is one per agent (keyed), so a
+// draft can never end up sent to another one, and switching back finds it.
+const agentDrafts = new Map();
+
 function Composer({ agent }) {
-  const [text, setText] = useState("");
+  const [text, setTextState] = useState(() => agentDrafts.get(agent.id) || "");
   const [busy, setBusy] = useState(false);
+  const setText = (t) => {
+    if (t) agentDrafts.set(agent.id, t);
+    else agentDrafts.delete(agent.id);
+    setTextState(t);
+  };
+  // Typing to an agent while Follow moves the selection would retarget the
+  // message under your fingers: stop following.
+  const stopFollowing = () => {
+    if (store.follow) {
+      update((x) => (x.follow = false));
+      toast("Follow paused while you write.");
+    }
+  };
   const send = async () => {
     const t = text.trim();
     if (!t || busy) return;
@@ -594,6 +623,7 @@ function Composer({ agent }) {
   };
   return html`<div class="composer">
     <textarea id="composer" rows="2" placeholder=${`Message ${agent.name}… (delivered at its next turn)`} value=${text}
+      onFocus=${stopFollowing}
       onInput=${(e) => setText(e.target.value)}
       onKeyDown=${(e) => e.key === "Enter" && !e.shiftKey && !e.isComposing && (e.preventDefault(), send())}></textarea>
     <button class="btn primary" disabled=${busy || !text.trim()} onClick=${send} aria-label="Send"><${Icon} name="send" /></button>
@@ -674,21 +704,49 @@ function argsLine(args) {
   return Object.entries(args).map(([k, v]) => `${k}=${clip(typeof v === "string" ? v : JSON.stringify(v), 60)}`).join(", ");
 }
 
-function useAgentFull(agent, dep) {
+// Recently fetched agent histories / charters: (session, agent, fields) ->
+// {at, data}. An agent's history can be MBs (1M-token windows); Follow
+// moving the selection back and forth mustn't download it every time.
+const agentCache = new Map();
+const AGENT_CACHE_MS = 15000;
+
+// `fields`: "charter" asks for the charter only (no history).
+function useAgentFull(agent, fields = "") {
   const s = useStore();
   const [data, setData] = useState(null);
   const [err, setErr] = useState(null);
-  const load = useCallback(() => {
-    const sq = sessionQuery();
-    api(`/api/agents/${encodeURIComponent(agent.id)}${sq ? `?${sq}` : ""}`).then((d) => { setData(d); setErr(null); }, (e) => setErr(e.message));
+  const wanted = useRef(agent.id);
+  wanted.current = agent.id;
+  const sq = sessionQuery();
+  const key = `${sq}|${agent.id}|${fields}`;
+  const load = useCallback((force = false) => {
+    const id = agent.id;
+    const hit = agentCache.get(key);
+    if (!force && hit && Date.now() - hit.at < AGENT_CACHE_MS) {
+      setData(hit.data);
+      setErr(null);
+      return;
+    }
+    const q = [sq, fields ? `fields=${fields}` : ""].filter(Boolean).join("&");
+    api(`/api/agents/${encodeURIComponent(id)}${q ? `?${q}` : ""}`).then((d) => {
+      agentCache.set(key, { at: Date.now(), data: d });
+      while (agentCache.size > 20) agentCache.delete(agentCache.keys().next().value);
+      // Another agent selected meanwhile: this one's data mustn't show.
+      if (wanted.current !== id) return;
+      setData(d);
+      setErr(null);
+    }, (e) => wanted.current === id && setErr(e.message));
     // Not keyed on the replay position: history and charter are the saved
     // ones, the same at every step (re-downloading them per step was waste).
-  }, [agent.id, s.replay?.sid, s.session?.session_id]);
+  }, [key, s.replay?.sid]);
   useEffect(() => {
     setData(null);
-    load();
-  }, [load, dep]);
-  return { data, err, load };
+    setErr(null);
+    // A moment's wait: Follow can move through several agents quickly.
+    const timer = setTimeout(() => load(), 250);
+    return () => clearTimeout(timer);
+  }, [load]);
+  return { data, err, load: () => load(true) };
 }
 
 function HistoryPane({ agent }) {
@@ -720,7 +778,7 @@ function Message({ m, i }) {
 }
 
 function CharterPane({ agent }) {
-  const { data, err } = useAgentFull(agent);
+  const { data, err } = useAgentFull(agent, "charter");
   if (err) return html`<p class="error pane">${err}</p>`;
   if (!data) return html`<p class="muted pane">Loading…</p>`;
   return html`<div class="pane"><div class="label">Model</div><div class="mono small">${data.model || "(default)"}</div>
@@ -841,6 +899,10 @@ function ChatStatus({ ceo, prompt }) {
     ${waits.length ? `The CEO is waiting on ${waits.join(", ")}` : "The team is working"}${working ? ` · ${working} working` : ""}</div>`;
 }
 
+// Unsent chat text, per session: a tab that switches session (following the
+// newest) shows that session's draft, and never sends one typed for another.
+const chatDrafts = new Map();
+
 function ChatView() {
   const s = useStore();
   const v = view();
@@ -854,27 +916,53 @@ function ChatView() {
   const scroller = useRef();
   const input = useRef();
   const [stick, setStick] = useState(true);
-  const [text, setText] = useState("");
+  const sid = s.session?.session_id || null;
+  const draftSid = useRef(sid);
+  const [text, setTextState] = useState(() => chatDrafts.get(sid) || "");
   const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (draftSid.current === sid) return;
+    draftSid.current = sid;
+    setTextState(chatDrafts.get(sid) || "");
+  }, [sid]);
+  const setText = (t) => {
+    if (t) chatDrafts.set(draftSid.current, t);
+    else chatDrafts.delete(draftSid.current);
+    setTextState(t);
+  };
   useEffect(() => {
     if (stick && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
   });
   const lastQuestion = [...chat].reverse().find((e) => e.kind === "question");
-  const send = async (value) => {
-    const t = (value ?? text).trim();
+  const send = async () => {
+    const t = text.trim();
     if (!t || busy) return;
     setBusy(true);
     try {
-      // With the session this tab shows: if it has just switched to
-      // another one, the server refuses rather than send it there.
-      await socket.request({ t: "chat_send", text: t, session_id: store.session?.session_id || null });
-      if (value === undefined) setText("");
+      // With the session the text was typed for: if the tab has switched
+      // since, the server refuses rather than send it to another CEO.
+      await socket.request({ t: "chat_send", text: t, session_id: draftSid.current });
+      setText("");
       setStick(true);
     } catch (e) {
       toast(e.message, "error");
     } finally {
       setBusy(false);
       input.current?.focus();
+    }
+  };
+  // A question's option answers that question (by its id): never a newer
+  // prompt that opened meanwhile.
+  const answerOption = async (option) => {
+    if (!prompt || prompt.kind !== "question" || busy) return;
+    setBusy(true);
+    try {
+      await socket.request({ t: "reply", prompt_id: prompt.id, text: option });
+      setStick(true);
+    } catch (e) {
+      toast(e.message, "error");
+    } finally {
+      setBusy(false);
     }
   };
   const abandon = async () => {
@@ -906,7 +994,7 @@ function ChatView() {
       ${!sess && html`<${Empty} title="Tell the CEO what you need">${serve
         ? "Describe the task below. The CEO hires a team, and you can talk to it here the whole time: ask how it's going, change the plan, answer its questions."
         : "Starting…"}</${Empty}>`}
-      ${chat.map((e) => html`<${ChatEntry} key=${e.id} e=${e} busy=${busy} onOption=${(o) => send(o)}
+      ${chat.map((e) => html`<${ChatEntry} key=${e.id} e=${e} busy=${busy} onOption=${answerOption}
         openQuestion=${prompt?.kind === "question" && e === lastQuestion} />`)}
       <${ChatStatus} ceo=${ceo} prompt=${prompt} />
     </div>
@@ -1068,6 +1156,42 @@ function LogView() {
 
 // -- files ---------------------------------------------------------------------------------
 
+// Call `load(stopped)` now and then every `ms` while `active`: the next call
+// waits for the last to finish (a slow server isn't asked again meanwhile),
+// and nothing is fetched while the tab is hidden (a phone in a pocket).
+function usePoll(load, ms, active, deps) {
+  useEffect(() => {
+    let stop = false;
+    let timer = null;
+    const stopped = () => stop;
+    const tick = async () => {
+      timer = null;
+      if (stop) return;
+      if (!document.hidden) {
+        try {
+          await load(stopped);
+        } catch {
+          // load reports its own errors
+        }
+      }
+      if (!stop && active) timer = setTimeout(tick, ms);
+    };
+    const onVisible = () => {
+      if (!document.hidden && timer) {
+        clearTimeout(timer);
+        tick();
+      }
+    };
+    tick();
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      stop = true;
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, deps);
+}
+
 function FilesView() {
   const s = useStore();
   const [data, setData] = useState(null);
@@ -1075,17 +1199,24 @@ function FilesView() {
   const [sel, setSel] = useState(null);
   const [preview, setPreview] = useState(null);
   const q = sessionQuery();
-  useEffect(() => {
-    let stop = false;
-    const load = () => api(`/api/workspace?${q}`).then((d) => !stop && (setData(d), setErr(null)), (e) => !stop && setErr(e.message));
-    load();
-    const t = sessionRunning() ? setInterval(load, 4000) : null;
-    return () => { stop = true; clearInterval(t); };
-  }, [q, sessionRunning()]);
+  usePoll(async (stopped) => {
+    try {
+      const d = await api(`/api/workspace?${q}`);
+      if (!stopped()) { setData(d); setErr(null); }
+    } catch (e) {
+      if (!stopped()) setErr(e.message);
+    }
+  }, 4000, sessionRunning(), [q, sessionRunning()]);
+  const selected = useRef(sel);
+  selected.current = sel;
   useEffect(() => {
     if (!sel) return setPreview(null);
-    setPreview({ loading: true });
-    api(`/api/workspace/file?path=${encodeURIComponent(sel)}&${q}`).then(setPreview, (e) => setPreview({ error: e.message }));
+    // Refreshing the same file (it was written): keep showing it meanwhile.
+    setPreview((p) => (p && p.path === sel ? p : { loading: true }));
+    api(`/api/workspace/file?path=${encodeURIComponent(sel)}&${q}`).then(
+      (d) => selected.current === sel && setPreview(d),
+      (e) => selected.current === sel && setPreview({ error: e.message }),
+    );
   }, [sel, q, data?.files?.find((f) => f.path === sel)?.mtime]);
   if (err) return html`<${Empty} title="No workspace">${err}</${Empty}>`;
   if (!data) return html`<p class="muted pane">Loading…</p>`;
@@ -1136,17 +1267,15 @@ function StatsView() {
   const [err, setErr] = useState(null);
   const [sort, setSort] = useState(["tokens", -1]);
   const sid = s.replay?.sid || s.session?.session_id;
-  useEffect(() => {
+  usePoll(async (stopped) => {
     if (!sid) return;
-    let stop = false;
-    const load = () => api(`/api/stats?session=${encodeURIComponent(sid)}`).then(
-      (d) => { if (!stop) { setStats(d); setErr(null); } },
-      (e) => !stop && setErr(e.message),
-    );
-    load();
-    const t = sessionRunning() ? setInterval(load, 5000) : null;
-    return () => { stop = true; clearInterval(t); };
-  }, [sid, sessionRunning()]);
+    try {
+      const d = await api(`/api/stats?session=${encodeURIComponent(sid)}`);
+      if (!stopped()) { setStats(d); setErr(null); }
+    } catch (e) {
+      if (!stopped()) setErr(e.message);
+    }
+  }, 8000, sessionRunning(), [sid, sessionRunning()]);
   if (!sid) return html`<${Empty} title="No session" />`;
   if (err) return html`<p class="error pane">${err}</p>`;
   if (!stats) return html`<p class="muted pane">Loading…</p>`;
@@ -1165,6 +1294,9 @@ function StatsView() {
     ["Model time", fmtDuration(stats.model_seconds_total || 0)],
     ["Waiting for a slot", fmtDuration(stats.queued_seconds_total || 0)],
     ["Tokens in", fmtCount(stats.prompt_tokens_total)],
+    ...(stats.cached_tokens_total
+      ? [["From the server's cache", `${Math.round((100 * stats.cached_tokens_total) / Math.max(1, stats.prompt_tokens_total))}%`]]
+      : []),
     ["Tokens out", fmtCount(stats.completion_tokens_total)],
     ["Tool calls", fmtCount(stats.tool_call_total)],
     ["Hires / fires", `${stats.hires} / ${stats.fires}`],
@@ -1234,7 +1366,8 @@ function SessionsView() {
   };
   const resume = async (sid) => {
     try {
-      await socket.request({ t: "resume_session", session_id: sid });
+      // (Reading a big session's files, or saving one, can take a while.)
+      await socket.request({ t: "resume_session", session_id: sid }, 120_000);
       closeReplay();
       setView("chat");
     } catch (e) {
@@ -1244,7 +1377,7 @@ function SessionsView() {
   const stop = async (sid) => {
     if (!(await confirmDialog({ title: "Stop this session?", body: "Work in progress is interrupted and saved; resume it later.", confirm: "Stop", danger: true }))) return;
     try {
-      await socket.request({ t: "stop_session", session_id: sid });
+      await socket.request({ t: "stop_session", session_id: sid }, 120_000);
     } catch (e) {
       toast(e.message, "error");
     }
@@ -1294,8 +1427,16 @@ function ReplayBar() {
   const r = s.replay;
   const [pos, setPos] = useState(r?.until || 0);
   const timer = useRef(null);
+  // Each Play starts a new playback; a step of an older one (pause, then
+  // play again quickly) sees it's stale and stops.
+  const playGen = useRef(0);
   useEffect(() => setPos(r?.until || 0), [r?.until]);
-  useEffect(() => () => clearTimeout(timer.current), []);
+  // Closing the replay (or switching to another) cancels a pending scrub
+  // step and any playback: they'd open it again.
+  useEffect(() => () => {
+    clearTimeout(timer.current);
+    playGen.current += 1;
+  }, [r?.sid]);
   if (!r) return null;
   const go = (n) => {
     setPos(n);
@@ -1303,15 +1444,17 @@ function ReplayBar() {
     timer.current = setTimeout(() => openReplay(r.sid, n), 120);
   };
   const play = () => {
+    const gen = (playGen.current += 1);
     if (r.playing) return update((x) => (x.replay.playing = false));
     update((x) => (x.replay.playing = true));
     const step = Math.max(1, Math.round(r.total / 120));
-    const stop = () => update((x) => x.replay && (x.replay.playing = false));
+    const stop = () => gen === playGen.current && update((x) => x.replay && (x.replay.playing = false));
     const tick = async () => {
-      if (!store.replay?.playing) return;
+      if (gen !== playGen.current || !store.replay?.playing) return;
       const next = Math.min(store.replay.total, store.replay.until + step);
       // A failed step stops playback (one error, not one every 350 ms).
       if (!(await openReplay(store.replay.sid, next))) return stop();
+      if (gen !== playGen.current) return;
       if (next >= store.replay.total) return stop();
       setTimeout(tick, 350);
     };
@@ -1426,7 +1569,7 @@ function App() {
         <${mainView} />
         ${s.view !== "chat" && html`<${PromptCard} />`}
       </main>
-      ${showInspector && html`<${Inspector} />`}
+      ${showInspector && (!small || s.inspectorOpen) && html`<${Inspector} />`}
     </div>
     <${ReplayBar} />
     ${small && html`<${MobileNav} />`}

@@ -301,6 +301,8 @@ class Agent:
         }
         self.prompt_tokens: int = 0
         self.completion_tokens: int = 0
+        # Of prompt_tokens, what the server read from its cache (if it says).
+        self.cached_tokens: int = 0
         # (len(messages) sent, provider-reported prompt_tokens) from the
         # last successful LLM call. Lets _maybe_compact use the real token
         # count instead of only the chars/3 heuristic. Reset whenever
@@ -324,6 +326,7 @@ class Agent:
         self._resume_event: asyncio.Event | None = None
         # Bumped by every event this agent emits (see save_fingerprint).
         self._revision: int = 0
+        self.changed_on_load = False  # (set by from_dict)
         self._init_runtime()
         self.scratch_dir = scratch_for(self.id, root=org.scratch_root)
         # Shared workspace for deliverables: workers write here via
@@ -366,11 +369,23 @@ class Agent:
             "compaction_stats": dict(self.compaction_stats),
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
+            "cached_tokens": self.cached_tokens,
             "task_targets": dict(self.task_targets),
             "pending_results": self._undelivered_results(),
             "inbox": list(self.inbox),
             "files_touched": dict(self.files_touched),
         }
+
+    def _count_usage(self, usage: dict[str, Any]) -> None:
+        prompt = int(usage.get("prompt_tokens", 0) or 0)
+        self.prompt_tokens += prompt
+        self.completion_tokens += int(usage.get("completion_tokens", 0) or 0)
+        self.cached_tokens += min(prompt, int(usage.get("cached_tokens", 0) or 0))
+
+    def spent_tokens(self) -> int:
+        """Tokens this agent cost: prompt tokens not read from the server's
+        cache, plus completions."""
+        return self.prompt_tokens - self.cached_tokens + self.completion_tokens
 
     def _undelivered_results(self) -> dict[str, dict[str, Any]]:
         """Tool payloads of finished child tasks this agent hasn't read via
@@ -411,12 +426,18 @@ class Agent:
         agent.children = []  # patched by bulk_load
         agent.messages = d["messages"]
         agent.status = d["status"]
+        # Whether loading changed it (then it isn't what's on disk: the next
+        # save must write it, see SessionManager._resume_loaded).
+        agent.changed_on_load = False
         if agent.status == "working":
             # Saved mid-run (the process died, or a save raced the
-            # cancellation). Nothing is running it now: it was interrupted,
-            # and its last turn may have tool calls that never got a reply.
+            # cancellation). Nothing is running it now: it was interrupted.
             agent.status = "interrupted"
-            seal_unanswered_tool_calls(agent.messages)
+            agent.changed_on_load = True
+        # Any status: a tool call without a reply (saved mid-turn, or by an
+        # older version) would make every later request fail.
+        if seal_unanswered_tool_calls(agent.messages):
+            agent.changed_on_load = True
         agent.task_assignments = {}
         # Pre-round-four snapshots don't persist handles or unread results.
         agent.task_targets = dict(d.get("task_targets", {}) or {})
@@ -461,6 +482,7 @@ class Agent:
         }
         agent.prompt_tokens = d.get("prompt_tokens", 0)
         agent.completion_tokens = d.get("completion_tokens", 0)
+        agent.cached_tokens = d.get("cached_tokens", 0)
         agent.scratch_dir = d["scratch_dir"]
         agent.workspace_dir = org.workspace_root
         org.agents[agent.id] = agent
@@ -886,13 +908,16 @@ class Agent:
             # CancelledError is intentionally re-raised: the caller
             # (typically _tool_await_results or _run_session) owns the
             # cancellation semantics.
+            # Whatever stopped it, and wherever: every tool call it made gets
+            # a reply, or its next request (a re-assign, a resume) is
+            # refused by the server. _run_loop seals what it can; this
+            # catches the rest (a cancel during an await outside its guard).
+            seal_unanswered_tool_calls(self.messages)
             try:
                 if isinstance(exc, asyncio.CancelledError):
                     # Stopped from outside (Ctrl+C, parent finished without
-                    # awaiting us) -- not a failure. _run_loop sealed any
-                    # open tool calls, so the history is valid and a parent
-                    # can re-assign us. A 'fired' status set by _tool_fire
-                    # before it cancelled us is kept.
+                    # awaiting us) -- not a failure. A 'fired' status set by
+                    # _tool_fire before it cancelled us is kept.
                     if self.status != "fired":
                         self._set_status("interrupted")
                 else:
@@ -950,9 +975,9 @@ class Agent:
             finish_reason=response.get("finish_reason"),
             reasoning=response.get("reasoning", "") or "",
             purpose="compaction",
+            cached_tokens=usage.get("cached_tokens", 0),
         )
-        self.prompt_tokens += usage.get("prompt_tokens", 0)
-        self.completion_tokens += usage.get("completion_tokens", 0)
+        self._count_usage(usage)
         return response
 
     def _compaction_facts(self) -> str:
@@ -1492,19 +1517,18 @@ class Agent:
                 queued_ms=response.get("queued_ms", 0.0),
                 finish_reason=response.get("finish_reason"),
                 reasoning=response.get("reasoning", "") or "",
+                cached_tokens=usage.get("cached_tokens", 0),
             )
 
             # Accumulate per-agent token usage (cumulative across run() calls).
-            self.prompt_tokens += usage.get("prompt_tokens", 0)
-            self.completion_tokens += usage.get("completion_tokens", 0)
+            self._count_usage(usage)
 
             # Check session token budget (if configured)
             if CONFIG.max_session_tokens > 0:
-                # Sum every agent's tokens in this session
-                total = sum(
-                    a.prompt_tokens + a.completion_tokens
-                    for a in self.org.agents.values()
-                )
+                # Every agent's tokens in this session. Prompt tokens the
+                # server read from its cache aren't spent again: with long
+                # histories most of a turn's prompt is.
+                total = sum(a.spent_tokens() for a in self.org.agents.values())
                 if total > CONFIG.max_session_tokens:
                     self._set_status("error", error="Session token budget exceeded")
                     return self._result(

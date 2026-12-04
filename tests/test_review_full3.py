@@ -670,7 +670,9 @@ def test_a_replaced_or_edited_history_starts_a_new_journal(tmp_path: Path) -> No
             ]  # a compaction
             snapshot(session, ceo)
             second = session.data.agent_index[dev.id]["journal"]
-            assert second != first and not (session.agents_dir / first).exists()
+            assert second != first and (session.agents_dir / first).exists()
+            snapshot(session, ceo)  # gone a save later
+            assert not (session.agents_dir / first).exists()
             # An insert before the end (replies sealed in on resume).
             dev.messages.insert(1, {"role": "user", "content": "inserted"})
             snapshot(session, ceo)
