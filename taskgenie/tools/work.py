@@ -111,6 +111,44 @@ _WRITE_FILE_SCHEMA = {
     },
 }
 
+_EDIT_FILE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "edit_file",
+        "description": (
+            "Edit a file in your PRIVATE scratch directory: replace exactly one "
+            "occurrence of `old_text` with `new_text` (a test harness, a script, "
+            "notes). Use it instead of rewriting the whole file with `write_file`, or "
+            "of string-replacing through `exec_code`. For SHARED workspace files, use "
+            "`edit_workspace`.\n\n"
+            "FAILURE MODES:\n"
+            "  - file doesn't exist -> create it with `write_file`\n"
+            "  - old_text not found -> your old_text differs from the file (whitespace, "
+            "an earlier edit). `read_file` it and retry with the actual text.\n"
+            "  - old_text found multiple times -> ambiguous. Include more surrounding "
+            "context in old_text so it matches exactly once."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path relative to your scratch directory.",
+                },
+                "old_text": {
+                    "type": "string",
+                    "description": "Exact text to find. Must appear in the file exactly once.",
+                },
+                "new_text": {
+                    "type": "string",
+                    "description": "Replacement text.",
+                },
+            },
+            "required": ["path", "old_text", "new_text"],
+        },
+    },
+}
+
 _READ_WORKSPACE_SCHEMA = {
     "type": "function",
     "function": {
@@ -393,7 +431,22 @@ def _windows_device_part(rel_path: str) -> str | None:
     return None
 
 
-def _safe_path(scratch_dir: str, rel_path: str) -> Path:
+# What a path escaping its folder is told: (the folder, how to reach the other).
+_AREAS = {
+    "scratch": (
+        "your scratch dir",
+        "the shared workspace is reached with "
+        + "read_workspace / write_workspace / edit_workspace",
+    ),
+    "workspace": (
+        "the workspace",
+        "your private scratch files are reached with "
+        + "read_file / write_file / edit_file",
+    ),
+}
+
+
+def _safe_path(scratch_dir: str, rel_path: str, area: str = "scratch") -> Path:
     bad = _PATH_FORBIDDEN_RE.search(rel_path)
     if bad is not None:
         raise ValueError(
@@ -412,7 +465,11 @@ def _safe_path(scratch_dir: str, rel_path: str) -> Path:
     # name shares a prefix with base -- e.g. /tmp/scratch-evil vs
     # /tmp/scratch -- is correctly rejected. target == base is also fine.
     if target != base and base not in target.parents:
-        raise ValueError(f"Path escapes scratch dir: {rel_path}")
+        where, other = _AREAS.get(area, ("its folder", ""))
+        raise ValueError(
+            f"{rel_path!r} leads outside {where}: paths are relative to {where} "
+            f"and stay inside it.{' (' + other + '.)' if other else ''}"
+        )
     return target
 
 
@@ -691,7 +748,7 @@ def _read_workspace_io(agent: Any, args: dict[str, Any]) -> tuple[str, bool]:
     base = _workspace_or_error(agent)
     if isinstance(base, str):
         return base, False
-    p = _safe_path(str(base), args["path"])
+    p = _safe_path(str(base), args["path"], "workspace")
     try:
         text = _read_text_safe(p, base)
     except FileNotFoundError:
@@ -733,7 +790,7 @@ def _write_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     base = _workspace_or_error(agent)
     if isinstance(base, str):
         return base
-    p = _safe_path(str(base), args["path"])
+    p = _safe_path(str(base), args["path"], "workspace")
     p.parent.mkdir(parents=True, exist_ok=True)
     content = args["content"]
     mode = args.get("mode", "create")
@@ -808,16 +865,46 @@ def _edit_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     base = _workspace_or_error(agent)
     if isinstance(base, str):
         return base
-    p = _safe_path(str(base), args["path"])
+    return _edit_once(
+        base,
+        args,
+        area="workspace",
+        shown=f"workspace/{args['path']}",
+        missing="Use `write_workspace(mode='create')` for a new file.",
+        stale=(
+            "The file may have been modified by another agent since you last read it -- "
+            "re-read the file and retry with the actual current text."
+        ),
+    )
+
+
+async def _edit_file(agent: Any, args: dict[str, Any]) -> str:
+    return await asyncio.to_thread(_edit_file_io, agent, args)
+
+
+def _edit_file_io(agent: Any, args: dict[str, Any]) -> str:
+    return _edit_once(
+        _scratch_base(agent),
+        args,
+        area="scratch",
+        shown=args["path"],
+        missing="Use `write_file` for a new file.",
+        stale="Re-read it (`read_file`) and retry with its actual current text.",
+    )
+
+
+def _edit_once(
+    base: Path, args: dict[str, Any], *, area: str, shown: str, missing: str, stale: str
+) -> str:
+    """Replace the one occurrence of old_text in a file under `base` with
+    new_text, writing it back atomically."""
+    p = _safe_path(str(base), args["path"], area)
     try:
         current = _read_text_safe(p, base)
     except FileNotFoundError:
-        return (
-            f"ERROR: workspace/{args['path']} does not exist. "
-            "Use `write_workspace(mode='create')` for a new file."
-        )
+        return f"ERROR: {shown} does not exist. {missing}"
     except OSError as e:
-        msg = _path_safety_error(f"workspace/{args['path']}", e)
+        msg = _path_safety_error(shown, e)
         if msg is not None:
             return msg
         raise
@@ -825,14 +912,10 @@ def _edit_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     new = args["new_text"]
     count = current.count(old)
     if count == 0:
-        return (
-            f"ERROR: old_text not found in workspace/{args['path']}. "
-            "The file may have been modified by another agent since you last read it -- "
-            "re-read the file and retry with the actual current text."
-        )
+        return f"ERROR: old_text not found in {shown}. {stale}"
     if count > 1:
         return (
-            f"ERROR: old_text appears {count} times in workspace/{args['path']}; "
+            f"ERROR: old_text appears {count} times in {shown}; "
             "the edit is ambiguous. Include more surrounding context in old_text so "
             "it matches exactly once."
         )
@@ -876,7 +959,7 @@ def _edit_workspace_io(agent: Any, args: dict[str, Any]) -> str:
                 os.unlink(tmp_path)
             except OSError:
                 pass
-    return f"edited workspace/{args['path']} ({len(old)} chars -> {len(new)} chars)"
+    return f"edited {shown} ({len(old)} chars -> {len(new)} chars)"
 
 
 def is_link(path: Path | str) -> bool:
@@ -1098,7 +1181,7 @@ def _copy_to_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     ws_base = _workspace_or_error(agent)
     if isinstance(ws_base, str):
         return ws_base
-    dst = _safe_path(str(ws_base), workspace_rel)
+    dst = _safe_path(str(ws_base), workspace_rel, "workspace")
     dst.parent.mkdir(parents=True, exist_ok=True)
 
     # Lost-update warning if the worker previously read the destination
@@ -1179,7 +1262,7 @@ def _copy_from_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     ws_base = _workspace_or_error(agent)
     if isinstance(ws_base, str):
         return ws_base
-    src = _safe_path(str(ws_base), workspace_rel)
+    src = _safe_path(str(ws_base), workspace_rel, "workspace")
     scratch_base = Path(agent.scratch_dir)
     dst = _safe_path(str(scratch_base), scratch_rel)
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1853,6 +1936,9 @@ def register_builtin_work_tools() -> None:
     )
     REGISTRY.register(
         _WRITE_FILE_SCHEMA, kind="work", version="1.0", dispatcher=_write_file
+    )
+    REGISTRY.register(
+        _EDIT_FILE_SCHEMA, kind="work", version="1.0", dispatcher=_edit_file
     )
     REGISTRY.register(
         _EXEC_CODE_SCHEMA, kind="work", version="0.3", dispatcher=_exec_code

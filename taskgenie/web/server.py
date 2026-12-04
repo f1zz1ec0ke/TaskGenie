@@ -389,7 +389,7 @@ class WebApp:
         base = await self._project_dir(request)
         rel = request.query.get("path") or ""
         try:
-            target = _safe_path(str(base), rel)
+            target = _safe_path(str(base), rel, "workspace")
             fd = _safe_open(target, base, os.O_RDONLY)
         except (ValueError, OSError) as e:
             raise web.HTTPNotFound(text=f"cannot open {rel!r}: {e}") from e

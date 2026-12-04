@@ -79,7 +79,7 @@ async def test_write_workspace_refuses_to_follow_planted_symlink(
     """Two layers of defense:
 
     1. `_safe_path`'s .resolve() chases a pre-existing symlink and, if it
-       resolves outside `base`, rejects with 'Path escapes scratch dir'.
+       resolves outside `base`, rejects ("... leads outside your scratch dir").
     2. If a symlink is planted AFTER validation passes (the TOCTOU race),
        the actual open call uses O_NOFOLLOW and refuses to follow it.
 
@@ -118,7 +118,7 @@ async def test_write_workspace_refuses_to_follow_planted_symlink(
         # base after all) -- but the open must have refused.
         assert "ERROR" in result, result
     except ValueError as e:
-        assert "escape" in str(e).lower(), e
+        assert "leads outside the workspace" in str(e), e
     assert sentinel.read_text(encoding="utf-8") == "OUTSIDE-DO-NOT-OVERWRITE", (
         f"sentinel was overwritten via symlink! contents={sentinel.read_text()!r}"
     )

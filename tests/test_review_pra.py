@@ -230,7 +230,7 @@ def test_safe_path_rejects_sibling_with_shared_prefix(tmp_path: Path) -> None:
     try:
         _safe_path(str(base), "../scratch-evil/secret.txt")
     except ValueError as e:
-        assert "escapes" in str(e)
+        assert "leads outside your scratch dir" in str(e), e
         print("[safe_path_rejects_sibling_with_shared_prefix] OK")
         return
     raise AssertionError("expected ValueError but _safe_path accepted the sibling")

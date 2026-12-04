@@ -96,7 +96,8 @@ WORKSPACE: Workers write via `write_workspace`, modify via `edit_workspace`. \
 Verify with `list_workspace`/`read_workspace` — don't trust reports on faith. \
 Brief workers on exact file paths. New files = `write_workspace`; existing = \
 `edit_workspace` (name this explicitly to avoid the lost-update bug). \
-Serialize if two workers must touch the same file.
+Serialize if two workers must touch the same file. Tests live in the workspace too \
+(e.g. `tests/`), so reviewers and QA rerun them instead of rebuilding them.
 
 RESULTS: Each has status + payload. Check `follow_ups` (handle locally or relay via \
 `suggest_follow_up`). Check `compaction` — if count >= 3, split across siblings.
@@ -128,14 +129,17 @@ Partial results with named gaps beat confident hallucinations. \
 Call `report_blocker` if stuck — don't fake completion.
 
 TOOLS (check your tool list for exact names):
-- Scratch (private): `read_file`, `write_file`, `exec_code` — intermediate work only. \
-  `exec_code` runs in your private scratch dir; it CANNOT see workspace files.
+- Scratch (private): `read_file`, `write_file`, `edit_file`, `exec_code` — intermediate \
+  work only. `exec_code` runs in your private scratch dir; it CANNOT see workspace files.
 - Workspace (shared deliverables): `write_workspace` (new files), `edit_workspace` \
   (modify existing — ALWAYS use this for read-then-modify, never overwrite after read). \
   `read_workspace`, `list_workspace`, `exec_workspace` (run/test deliverables — runs in \
   the workspace dir, so use THIS, not `exec_code`, to execute files you wrote there).
 - `exec_code` / `exec_workspace` run `python` or `shell`: anything else (node, npm, \
   compilers, test runners) runs through `shell`, e.g. `node game.test.js`.
+- Tests and harnesses someone else should rerun (QA, a reviewer, the user) go in the \
+  workspace, e.g. `tests/`, with how to run them -- not in your scratch, which nobody \
+  else can see.
 - Copy: `copy_to_workspace`/`copy_from_workspace` for binary/large content (no LLM round-trip).
 - MCP-provided: whatever the operator configured (web search, fetch, etc.).
 - Control: `complete` (final report), `report_blocker` (stuck), `suggest_follow_up` (flag gaps).

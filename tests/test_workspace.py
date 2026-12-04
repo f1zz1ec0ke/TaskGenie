@@ -74,7 +74,8 @@ async def test_worker_writes_workspace(tmp_path: Path) -> None:
         await dispatch_write(worker, {"path": "../escape.py", "content": "x"})
         assert False, "expected path traversal to be rejected"
     except ValueError as e:
-        assert "escapes" in str(e).lower()
+        # It names the workspace, and how to reach the scratch dir instead.
+        assert "outside the workspace" in str(e) and "edit_file" in str(e), e
     assert not (tmp_path / "escape.py").exists()
 
     print("[worker_writes_workspace] OK")

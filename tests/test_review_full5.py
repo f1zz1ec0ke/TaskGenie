@@ -503,6 +503,109 @@ async def test_a_call_without_its_arguments_is_explained() -> None:
     print("[a_call_without_its_arguments_is_explained] OK")
 
 
+async def test_the_story_is_told_when_a_turn_ends() -> None:
+    """The narrator ran on a 45 s timer with a 3-event minimum only: a turn's
+    ending (the CEO's `complete`, then the phase change -- 2 events) could go
+    untold, and a session that stopped was never narrated at all."""
+    from taskgenie import narrator as narrator_module
+    from taskgenie.events import BUS, Event
+
+    told: list[str] = []
+
+    class _Model:
+        async def chat(self, messages: list, **_kwargs: Any) -> dict[str, Any]:
+            told.append(messages[-1]["content"])
+            return {"content": f"story {len(told)}"}
+
+    saved = narrator_module.LLM, narrator_module.NARRATE_INTERVAL
+    narrator_module.LLM = _Model()  # type: ignore[assignment]
+    narrator_module.NARRATE_INTERVAL = 3600.0  # the timer never fires here
+    token = SESSION_ID.set("s-story")
+    try:
+        n = narrator_module.StoryNarrator(session_id="s-story")
+        await n.start()
+        await asyncio.sleep(0.05)
+        BUS.publish(Event("complete", "ceo", "CEO", data={"report": "Shipped."}))
+        BUS.publish(
+            Event("session", "session", "Session", data={"phase": "awaiting_followup"})
+        )
+        for _ in range(100):
+            if told:
+                break
+            await asyncio.sleep(0.05)
+        assert told and "CEO" in told[0], told
+        # What happened after the latest entry is told when the session stops...
+        BUS.publish(Event("chat", "ceo", "CEO", data={"text": "Goodbye."}))
+        await asyncio.sleep(0.05)
+        await n.stop()
+        assert len(told) == 2 and "Goodbye" in told[1], told
+        # ...but not when it's cancelled (Ctrl+C): nobody waits on the model.
+        n = narrator_module.StoryNarrator(session_id="s-story")
+        await n.start()
+        await asyncio.sleep(0.05)
+        BUS.publish(Event("chat", "ceo", "CEO", data={"text": "Stopping."}))
+        await asyncio.sleep(0.05)
+        await n.stop(final=False)
+        assert len(told) == 2, told
+    finally:
+        narrator_module.LLM, narrator_module.NARRATE_INTERVAL = saved
+        SESSION_ID.reset(token)
+    print("[the_story_is_told_when_a_turn_ends] OK")
+
+
+async def test_scratch_files_can_be_edited() -> None:
+    """Workers had no way to edit a scratch file (a test harness): they
+    rewrote it whole, string-replaced it through exec_code, or tried
+    edit_workspace with ../scratch paths and got `Path escapes scratch dir`
+    -- for a workspace tool."""
+    restore = _install(ScriptLLM({}))
+    try:
+        _boss, _mgr, dev = _team()
+        Path(dev.scratch_dir, "harness.js").write_text(
+            "run(1);\nrun(2);\n", encoding="utf-8"
+        )
+        out = await work._edit_file(
+            dev, {"path": "harness.js", "old_text": "run(2);", "new_text": "run(3);"}
+        )
+        assert out.startswith("edited harness.js"), out
+        assert (
+            Path(dev.scratch_dir, "harness.js").read_text(encoding="utf-8")
+            == "run(1);\nrun(3);\n"
+        )
+        for args, expect in (
+            ({"path": "nope.js", "old_text": "a", "new_text": "b"}, "Use `write_file`"),
+            (
+                {"path": "harness.js", "old_text": "run(9);", "new_text": "x"},
+                "`read_file`",
+            ),
+            ({"path": "harness.js", "old_text": "run(", "new_text": "x"}, "2 times"),
+        ):
+            reply_ = await work._edit_file(dev, args)
+            assert reply_.startswith("ERROR") and expect in reply_, reply_
+        assert "edit_file" in [t["function"]["name"] for t in dev.tools]
+        # A workspace tool pointed at scratch says where things are.
+        try:
+            await work._edit_workspace(
+                dev, {"path": "../scratch/harness.js", "old_text": "a", "new_text": "b"}
+            )
+            raise AssertionError("a path outside the workspace was accepted")
+        except ValueError as e:
+            assert "outside the workspace" in str(e) and "edit_file" in str(e), e
+    finally:
+        restore()
+    print("[scratch_files_can_be_edited] OK")
+
+
+def test_tests_go_where_others_can_rerun_them() -> None:
+    from taskgenie.prompts import manager_prompt, worker_prompt
+
+    assert "`tests/`" in worker_prompt(
+        "W", "Lead", "x"
+    ) and "edit_file" in worker_prompt("W", "Lead", "x")
+    assert "`tests/`" in manager_prompt("Lead", "CEO", "x")
+    print("[tests_go_where_others_can_rerun_them] OK")
+
+
 async def _async_tests(root: Path) -> None:
     for name in ("outage", "mcp", "late"):
         (root / name).mkdir()
@@ -517,6 +620,8 @@ async def _async_tests(root: Path) -> None:
     await test_compaction_counts_are_per_assignment()
     await test_copy_from_workspace_records_on_the_loop()
     await test_a_call_without_its_arguments_is_explained()
+    await test_the_story_is_told_when_a_turn_ends()
+    await test_scratch_files_can_be_edited()
 
 
 def main() -> int:
@@ -532,6 +637,7 @@ def main() -> int:
     test_the_archivist_streams()
     test_agent_ids_never_collide()
     test_the_agent_limit()
+    test_tests_go_where_others_can_rerun_them()
     print("\nAll fifth-review regression tests passed.")
     return 0
 

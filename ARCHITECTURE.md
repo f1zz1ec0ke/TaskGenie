@@ -113,7 +113,7 @@ User-facing deliverables live separately at `./TaskGenie/<project>/`. The CEO's 
 
 **Three tool buckets**:
 - **Management** (`kind="management"`): `hire`, `assign`, `await_results`, `review`, `rehire`, `fire`, `check_status`. Given to CEO and managers. Dispatched directly by `Agent._execute_tool`.
-- **Work** (`kind="work"`): `read_file`, `write_file`, `exec_code`, `write_workspace`, `edit_workspace`, `exec_workspace`, `copy_to_workspace`, `copy_from_workspace`, plus any MCP tools. Given to workers. Dispatched via registered callables.
+- **Work** (`kind="work"`): `read_file`, `write_file`, `edit_file`, `exec_code`, `write_workspace`, `edit_workspace`, `exec_workspace`, `copy_to_workspace`, `copy_from_workspace`, plus any MCP tools. Given to workers. Dispatched via registered callables.
 - **Both** (`kind="both"`): `complete`, `report_blocker`, `suggest_follow_up`, `message`, `wait_for_messages`, `list_workspace`, `read_workspace`. Available to all roles.
 - **CEO-only** (`kind="ceo"`): `ask_user`, `reply_to_user`, `stand_by`. Only the CEO talks to the human.
 
