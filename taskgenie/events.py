@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -84,18 +85,51 @@ DEFAULT_QUEUE_MAXSIZE: int = 10_000
 
 
 class _BoundedSubscription:
-    """Internal wrapper pairing a bounded queue with a drop counter."""
+    """Internal wrapper pairing a bounded queue with a drop counter, and the
+    event loop the queue belongs to (each session runs on its own)."""
 
-    __slots__ = ("dropped", "queue")
+    __slots__ = ("dropped", "loop", "queue")
 
-    def __init__(self, maxsize: int) -> None:
+    def __init__(self, maxsize: int, loop: asyncio.AbstractEventLoop | None) -> None:
         self.queue: asyncio.Queue[Event] = asyncio.Queue(maxsize=maxsize)
         self.dropped: int = 0
+        self.loop = loop
+
+    def put(self, event: Event) -> None:
+        """Queue `event`, dropping the oldest if full. On the queue's loop."""
+        try:
+            self.queue.put_nowait(event)
+        except asyncio.QueueFull:
+            # Drop the oldest event to make room.
+            try:
+                self.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass  # theoretically impossible, but be safe
+            self.dropped += 1
+            try:
+                self.queue.put_nowait(event)
+            except asyncio.QueueFull:
+                self.dropped += 1
+
+
+def _running_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
 
 
 class EventBus:
+    """Fan-out of events to subscribers, from any thread.
+
+    A subscriber's queue belongs to the event loop it subscribed on; an
+    event published from another thread (another session's loop) is handed
+    to that loop with `call_soon_threadsafe`, so it arrives in the order
+    that publisher sent it."""
+
     def __init__(self) -> None:
         self._subscribers: list[_BoundedSubscription] = []
+        self._lock = threading.Lock()
 
     # -- public API ----------------------------------------------------------
 
@@ -107,33 +141,25 @@ class EventBus:
         queue fill up, the oldest event is silently dropped so that
         publishers are never blocked.
         """
-        sub = _BoundedSubscription(maxsize)
-        self._subscribers.append(sub)
+        sub = _BoundedSubscription(maxsize, _running_loop())
+        with self._lock:
+            self._subscribers = [*self._subscribers, sub]
         return sub.queue
 
     def unsubscribe(self, q: asyncio.Queue[Event]) -> None:
-        for i, sub in enumerate(self._subscribers):
-            if sub.queue is q:
-                del self._subscribers[i]
-                return
+        with self._lock:
+            self._subscribers = [s for s in self._subscribers if s.queue is not q]
 
     def publish(self, event: Event) -> None:
-        for sub in self._subscribers:
+        here = _running_loop()
+        for sub in self._subscribers:  # (replaced, never changed in place)
+            if sub.loop is None or sub.loop is here:
+                sub.put(event)
+                continue
             try:
-                sub.queue.put_nowait(event)
-            except asyncio.QueueFull:
-                # Drop the oldest event to make room.
-                try:
-                    sub.queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass  # theoretically impossible, but be safe
-                sub.dropped += 1
-                try:
-                    sub.queue.put_nowait(event)
-                except asyncio.QueueFull:
-                    # Should not happen after a successful get_nowait,
-                    # but guard against unlikely races.
-                    sub.dropped += 1
+                sub.loop.call_soon_threadsafe(sub.put, event)
+            except RuntimeError:
+                pass  # its loop has closed: the subscriber is gone
 
     # -- diagnostics ---------------------------------------------------------
 

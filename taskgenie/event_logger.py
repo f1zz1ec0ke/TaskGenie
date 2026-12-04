@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from taskgenie.events import BUS, Event
+
+logger = logging.getLogger(__name__)
 
 # Cap any individual string field in an event's `data` payload to keep the
 # log line size bounded. Large tool outputs are already dump-routed to
@@ -111,32 +114,52 @@ class JSONLEventLogger:
         with self.path.open("a", encoding="utf-8", newline="\n") as f:
             while not (self._stop.is_set() and self._queue.empty()):
                 try:
-                    event = await asyncio.wait_for(self._queue.get(), timeout=0.25)
+                    first = await asyncio.wait_for(self._queue.get(), timeout=0.25)
                 except TimeoutError:
                     continue
+                # Everything queued meanwhile goes in the same write: with
+                # hundreds of agents, one write and flush per event adds up.
+                batch = [first]
+                while len(batch) < _BATCH_EVENTS:
+                    try:
+                        batch.append(self._queue.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
                 try:
-                    # Only this session's events. An untagged one (emitted
-                    # outside any session's task) belongs to no session:
-                    # with several running it would land in every log.
-                    if (
-                        self.session_id is not None
-                        and event.session_id != self.session_id
-                    ):
-                        continue
-                    row = asdict(event)
-                    if isinstance(row.get("data"), dict):
-                        row["data"] = _truncate_for_log(
-                            row["data"],
-                            _FIELD_LIMITS.get(event.kind, _MAX_EVENT_FIELD_CHARS),
-                        )
-                    f.write(json.dumps(row, default=str) + "\n")
-                    f.flush()
+                    text = "".join(self._row(event) for event in batch)
+                    if text:
+                        f.write(text)
+                        f.flush()
                 finally:
                     # Always mark done so `drain()` via Queue.join() can
-                    # progress even if serialisation raised. Otherwise a
-                    # single un-serialisable event would deadlock drain
-                    # for the rest of the session.
-                    self._queue.task_done()
+                    # progress even if a write failed. Otherwise one bad
+                    # event would deadlock drain for the rest of the session.
+                    for _ in batch:
+                        self._queue.task_done()
+
+    def _row(self, event: Event) -> str:
+        """One event's log line ("" if it isn't this session's, or can't be
+        written)."""
+        # Only this session's events. An untagged one (emitted outside any
+        # session's task) belongs to no session: with several running it
+        # would land in every log.
+        if self.session_id is not None and event.session_id != self.session_id:
+            return ""
+        try:
+            row = asdict(event)
+            if isinstance(row.get("data"), dict):
+                row["data"] = _truncate_for_log(
+                    row["data"],
+                    _FIELD_LIMITS.get(event.kind, _MAX_EVENT_FIELD_CHARS),
+                )
+            return json.dumps(row, default=str) + "\n"
+        except Exception:
+            logger.warning("couldn't log a %s event", event.kind, exc_info=True)
+            return ""
+
+
+# Most events written in one go.
+_BATCH_EVENTS = 1000
 
 
 def read_events(path: Path) -> list[dict]:

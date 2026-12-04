@@ -146,6 +146,12 @@ NO_TOOL_CALL_NUDGE = (
     "If you cannot make progress, call `report_blocker`."
 )
 
+CUT_OFF_NUDGE = (
+    "Your last reply was cut off at the output limit before you called a "
+    "tool. Think more briefly, then call a tool (`complete` with your report "
+    "if you are done)."
+)
+
 
 def manager_prompt(name: str, parent_name: str, role_prompt: str) -> str:
     return MANAGER_ROLE_PROMPT_TEMPLATE.format(

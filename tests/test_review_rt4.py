@@ -661,7 +661,7 @@ async def test_system_lane_is_capped_and_separate() -> None:
         )
 
     client = LMStudioClient()
-    client._client = SimpleNamespace(
+    client._make_client = lambda: SimpleNamespace(  # type: ignore[method-assign]
         chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create))
     )
     client._model = "m"

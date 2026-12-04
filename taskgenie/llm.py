@@ -4,8 +4,10 @@ import asyncio
 import logging
 import random
 import re
+import threading
 import time
 import uuid
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -20,6 +22,7 @@ from openai import (
 )
 
 from taskgenie.config import CONFIG
+from taskgenie.events import SESSION_ID
 from taskgenie.scheduler import Lane, SlotScheduler
 
 logger = logging.getLogger(__name__)
@@ -103,9 +106,9 @@ def coalesce_user_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     out: list[dict[str, Any]] = []
     for msg in messages:
-        prev = out[-1] if out else None
+        prev: dict[str, Any] = out[-1] if out else {}
         if (
-            prev is not None
+            prev
             and msg.get("role") == "user"
             and prev.get("role") == "user"
             and set(msg) == {"role", "content"}
@@ -287,6 +290,15 @@ def _parse_completion(resp: Any) -> dict[str, Any]:
     }
 
 
+def _conversation_id(name: str | None) -> str | None:
+    """`session/name`: one id per agent conversation, unique across
+    sessions (agent ids are only unique within one)."""
+    if not name:
+        return None
+    session = SESSION_ID.get()
+    return f"{session}/{name}" if session else name
+
+
 class LMStudioClient:
     """Async wrapper around an OpenAI-compatible endpoint with retry, and
     TaskGenie's own queue in front of it (`scheduler`): never more requests
@@ -294,7 +306,15 @@ class LMStudioClient:
     leads before workers -- rather than by the server's arrival queue."""
 
     def __init__(self) -> None:
-        self._client = AsyncOpenAI(base_url=CONFIG.base_url, api_key=CONFIG.api_key)
+        # One HTTP client per event loop: each session runs on its own, and
+        # a client's connection pool belongs to the loop that first used it.
+        self._clients: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, AsyncOpenAI
+        ] = weakref.WeakKeyDictionary()
+        self._clients_lock = threading.Lock()
+        self._making: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Task[AsyncOpenAI]
+        ] = weakref.WeakKeyDictionary()
         self._model: str | None = CONFIG.model or None
         self.scheduler = SlotScheduler(
             CONFIG.max_concurrent_llm,
@@ -306,10 +326,52 @@ class LMStudioClient:
         # server rejects the option.
         self._stream_usage = True
 
+    async def _loop_client(self) -> AsyncOpenAI:
+        """This loop's client. Built in a thread the first time (once, however
+        many agents ask at once): building one loads the system's
+        certificates, half a second on Windows, which would stall every
+        agent of the session."""
+        loop = asyncio.get_running_loop()
+        with self._clients_lock:
+            client = self._clients.get(loop)
+            if client is not None:
+                return client
+            making = self._making.get(loop)
+            if making is None:
+                making = self._making[loop] = loop.create_task(
+                    asyncio.to_thread(self._make_client)
+                )
+        # Shielded: a caller that's cancelled mustn't cancel it for the rest.
+        made = await asyncio.shield(making)
+        with self._clients_lock:
+            self._making.pop(loop, None)
+            return self._clients.setdefault(loop, made)
+
+    def _make_client(self) -> AsyncOpenAI:
+        # No retries inside the SDK: `chat` retries itself, outside the
+        # model slot (the SDK's own would re-send while holding it).
+        return AsyncOpenAI(
+            base_url=CONFIG.base_url,
+            api_key=CONFIG.api_key,
+            max_retries=0,
+            timeout=CONFIG.request_timeout_seconds,
+        )
+
+    async def close_loop_client(self) -> None:
+        """Close this loop's HTTP client (a session's loop is ending)."""
+        loop = asyncio.get_running_loop()
+        with self._clients_lock:
+            client = self._clients.pop(loop, None)
+        if client is not None:
+            try:
+                await client.close()
+            except Exception:  # releasing connections is best-effort
+                logger.debug("closing the LLM client failed", exc_info=True)
+
     async def model_name(self) -> str:
         if self._model:
             return self._model
-        models = await self._client.models.list()
+        models = await (await self._loop_client()).models.list()
         if not models.data:
             raise RuntimeError(f"No models loaded at {CONFIG.base_url}")
         self._model = models.data[0].id
@@ -326,6 +388,7 @@ class LMStudioClient:
         label: str = "",
         model_override: str | None = None,
         on_delta: DeltaCallback | None = None,
+        conversation: str | None = None,
     ) -> dict[str, Any]:
         """Send a chat-completion request with retry-on-transient errors.
 
@@ -347,6 +410,12 @@ class LMStudioClient:
         `on_delta`, when given (and `TASKGENIE_STREAM` is on), streams the
         reply and reports each piece as it arrives -- this is what the web
         UI's live view shows. The return value is the same either way.
+
+        `conversation` names the cache this request extends (default: the
+        agent's own), sent in `TASKGENIE_CONVERSATION_FIELD` with the
+        session's id in front. A request with a different prompt (the
+        Archivist's, say) must name its own, or an engine that caches by id
+        would replace the agent's cache with it.
         """
         model = model_override or await self.model_name()
         kwargs: dict[str, Any] = {
@@ -354,6 +423,9 @@ class LMStudioClient:
             "messages": coalesce_user_turns(messages),
             "temperature": CONFIG.temperature,
         }
+        conversation_id = _conversation_id(conversation or agent_id)
+        if CONFIG.conversation_field and conversation_id:
+            kwargs["extra_body"] = {CONFIG.conversation_field: conversation_id}
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
@@ -377,7 +449,8 @@ class LMStudioClient:
                         assert on_delta is not None
                         result = await self._stream(kwargs, on_delta)
                     else:
-                        resp = await self._client.chat.completions.create(**kwargs)
+                        client = await self._loop_client()
+                        resp = await client.chat.completions.create(**kwargs)
                         result = _parse_completion(resp)
                 break
             except _TRANSIENT as e:
@@ -404,8 +477,9 @@ class LMStudioClient:
         request = dict(kwargs, stream=True)
         if self._stream_usage:
             request["stream_options"] = {"include_usage": True}
+        client = await self._loop_client()
         try:
-            stream = await self._client.chat.completions.create(**request)
+            stream = await client.chat.completions.create(**request)
         except BadRequestError as e:
             text = str(e).lower()
             if "stream_options" not in request or (
@@ -415,7 +489,7 @@ class LMStudioClient:
             # This server doesn't take stream_options; stream without usage.
             self._stream_usage = False
             request.pop("stream_options")
-            stream = await self._client.chat.completions.create(**request)
+            stream = await client.chat.completions.create(**request)
         try:
             async for chunk in stream:
                 acc.feed(chunk)

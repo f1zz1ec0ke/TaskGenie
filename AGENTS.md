@@ -27,21 +27,21 @@ Two storage zones per session:
 |---|---|
 | `taskgenie/agent.py` | `Agent` class. Run loop, tool dispatch, compaction integration, pipeline guard, mail (inbox, `message`, waking `await_results`, reply runs), `check_status`. Most "agent behavior" lives here. |
 | `taskgenie/llm.py` | `LMStudioClient`. Retry-with-backoff, streaming; every call goes through `LLM.scheduler`. |
-| `taskgenie/scheduler.py` | `SlotScheduler`: TaskGenie's own model queue. Never more requests in flight than the server's slots; lanes (CEO, managers + system, workers, background), reserved priority slots, a system cap. |
+| `taskgenie/scheduler.py` | `SlotScheduler`: TaskGenie's own model queue. Never more requests in flight than the server's slots; lanes (CEO, managers + system, workers, background), reserved priority slots, a system cap. Thread-safe: one queue for every session's loop. |
 | `taskgenie/org.py` | `Org`: one session's agents (by id) and its scratch / workspace roots; `current_org()`. |
-| `taskgenie/events.py` | In-process `EventBus`. Subscribers get `asyncio.Queue`s; producers `put_nowait`. |
+| `taskgenie/events.py` | In-process `EventBus`. Subscribers get `asyncio.Queue`s on their own loop; publishing from another thread hands events over with `call_soon_threadsafe`. |
 | `taskgenie/result.py` | `RunResult` dataclass + `to_tool_payload()` (the JSON shape parents see via `await_results`). |
 | `taskgenie/prompts.py` | System prompts for CEO / manager / worker, plus the archivist's prompt. Load-bearing for behaviour. |
 | `taskgenie/context.py` | Token counting + tool-output dumping (large tool replies spill to scratch with an in-message pointer). |
 | `taskgenie/archivist.py` | History compaction: the agent summarises itself in its own conversation (default), the Archivist only after an overflow; splices summary + fact sheet + pinned instruction. Pure async function (no bus emits) raising `CompactionSkipped` / `CompactionTransientFailure` so the agent caller distinguishes outcomes. |
-| `taskgenie/session.py` | Save / load / list. One file per agent under `agents/`, rewritten only when its fingerprint moved; `state.json` holds the session and an agent index. Atomic writes; `save_async` writes in a thread. |
+| `taskgenie/session.py` | Save / load / list. Per agent under `agents/`: a head file and an append-only message journal (`.jsonl`); a save appends what's new. `state.json` is the commit point (agent index with each journal's committed size). Atomic writes; `save_async` writes in a thread. `session.lock` keeps a session to one process. |
 | `taskgenie/replay.py` | Rebuilding a session's `ViewModel` from `events.jsonl` without reading it all: `EventIndex` (row offsets), `view.json` checkpoints, `build_view`, `update_checkpoint`. |
 | `taskgenie/event_logger.py` | Background JSONL writer; bounded per-field truncation; `Queue.join()`-based drain. |
 | `taskgenie/stats.py` | Deterministic post-run aggregation over `events.jsonl`. Skips replay events (`data["replay"] is True`). |
 | `taskgenie/mcp_client.py` | MCP server subprocess management; per-call `wait_for` timeout. |
 | `taskgenie/artifacts.py` | `final.{md,html,json}` writer; project-dir `README.md` copy. |
 | `taskgenie/__main__.py` | CLI entry: argument parsing, `--list/--stats/--tree/--delete`, and `_main` wiring the session manager, prompt broker, web server and terminal together. |
-| `taskgenie/runner.py` | `SessionRunner` (one session's turn loop: CEO turn -> prompt -> artifacts -> snapshot), `SessionManager` (one session in run mode, up to `TASKGENIE_MAX_SESSIONS` in `--serve`; `resume_async` reads a session's files in a thread), resume planning, `/reset`. |
+| `taskgenie/runner.py` | `SessionRunner` (one session's turn loop: CEO turn -> prompt -> artifacts -> snapshot), `SessionManager` (one session in run mode, up to `TASKGENIE_MAX_SESSIONS` in `--serve`, each on its own thread and loop: `ActiveSession.call` / `wait` / `cancel`; `resume_async` reads a session's files in a thread), resume planning, `/reset`. |
 | `taskgenie/interaction.py` | `PromptBroker` (the single open question/blocker/follow-up prompt, answered by browser or terminal) and `TerminalInput` (stdin reader thread). |
 | `taskgenie/terminal.py` | Terminal output: event lines, prompt panels, end-of-turn panels. Agent text is printed as plain `Text`, never Rich markup. |
 | `taskgenie/live.py` | `LIVE`: each agent's in-progress streamed reply (tokens never go on the bus). |
@@ -120,9 +120,28 @@ Two storage zones per session:
 
 - **Saving inside a running session is async.** Use
   `SessionRunner._save` (`Session.save_async`), not the blocking
-  `snapshot`: with hundreds of agents the writes take seconds. Agent
-  files are only ever written under new names; `state.json` is the
-  commit point. Don't write into `agents/` any other way.
+  `snapshot`. Heads are only ever written under new names and journals
+  only grow past what's committed; `state.json` is the commit point.
+  Don't write into `agents/` any other way.
+
+- **An agent's history is append-only between saves**, except where a
+  new list replaces it (compaction) or `seal_unanswered_tool_calls`
+  inserts on load -- the journal spots both. Never edit a message that's
+  already in `self.messages` in place: the journal has it already, and a
+  save wouldn't notice the change.
+
+- **Each session runs on its own thread and event loop.** An agent's
+  objects, tasks and futures belong to its session's loop. Code on
+  another thread (the web hub, the terminal, a test) reaches them with
+  `await active.call(lambda: ...)` -- never calls an agent method or
+  sets an asyncio primitive of a session directly -- and waits for a
+  session with `active.wait()`, not its task. Things shared between
+  sessions must be thread-safe (the bus, the model queue, `LIVE`, the
+  prompt broker are); a callback a session fires into the UI (live
+  tokens, prompt and session listeners) runs on the session's thread and
+  must hand off to its own loop. Blocking file work inside a session goes
+  to `asyncio.to_thread`, and must not change agent state off the loop
+  (see `_read_workspace`: the read in a thread, the record on the loop).
 
 - **An agent's requests share one prefix.** Every request an agent
   makes -- turns and its compaction call -- sends the same system prompt,
@@ -246,8 +265,13 @@ Two storage zones per session:
     cluster, or
   - A new `tests/test_<topic>.py` for distinct features.
 - Mock LLM `.chat()` methods MUST accept `**_kwargs` (the real call
-  passes `lane`, `agent_id`, `label`, `on_delta`, ...), and so must
-  stand-ins for `compact_messages` (it gets `agent_id`).
+  passes `lane`, `agent_id`, `label`, `on_delta`, `conversation`, ...),
+  and so must stand-ins for `compact_messages` (it gets `agent_id`).
+- A session started through `SessionManager` runs on another thread: a
+  mock model that a test releases waits on `tests.helpers.ThreadEvent`,
+  not an `asyncio.Event`; reach its agents with `active.call(...)` and
+  wait for it with `active.wait()`. To replace the LLM client's HTTP
+  client, override `_make_client`.
 - Agents made in a test join `current_org()` (the process default):
   use `current_org().agents` / `.scratch_root` / `.workspace_root`.
   A session started through `SessionManager` has its own org:

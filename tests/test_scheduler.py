@@ -186,7 +186,7 @@ async def test_llm_chat_serves_a_late_manager_first() -> None:
 
     client = LMStudioClient()
     client.scheduler = SlotScheduler(3, reserved=1)
-    client._client = SimpleNamespace(
+    client._make_client = lambda: SimpleNamespace(  # type: ignore[method-assign]
         chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create))
     )
     client._model = "m"

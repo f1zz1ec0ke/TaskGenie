@@ -475,7 +475,7 @@ async def test_the_chat_box_routes_by_state(tmp_path: Path) -> None:
         hub = WebHub(manager, broker, mode="serve", server_info={})
         conn = Connection(None)  # type: ignore[arg-type]
         # No session yet: it starts one.
-        out = hub._chat_send(conn, {"text": "Build a game"})
+        out = await hub._chat_send(conn, {"text": "Build a game"})
         assert out["routed"] == "started" and manager.started == [
             ("Build a game", None)
         ]
@@ -485,7 +485,7 @@ async def test_the_chat_box_routes_by_state(tmp_path: Path) -> None:
         ceo = Agent(name="CEO", role_type="ceo", system_prompt="c", org=active.org)
         active.ceo = ceo
         hub.open_view("s-new", {})
-        out = hub._chat_send(conn, {"text": "how's it going?"})
+        out = await hub._chat_send(conn, {"text": "how's it going?"})
         assert out["routed"] == "message" and ceo.inbox[-1]["text"] == "how's it going?"
         # A question open: it's the answer.
         from taskgenie.events import SESSION_ID
@@ -496,12 +496,12 @@ async def test_the_chat_box_routes_by_state(tmp_path: Path) -> None:
 
         asking = asyncio.create_task(ask())
         await asyncio.sleep(0.01)
-        assert hub._chat_send(conn, {"text": "blue"})["routed"] == "question"
+        assert (await hub._chat_send(conn, {"text": "blue"}))["routed"] == "question"
         assert await asking == "blue"
         # An ended session: refused, not a new session by accident.
         active.running = False
         try:
-            hub._chat_send(conn, {"text": "hello?"})
+            await hub._chat_send(conn, {"text": "hello?"})
             raise AssertionError("an ended session can't be chatted to")
         except CommandError as e:
             assert "ended" in str(e)

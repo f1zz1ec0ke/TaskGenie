@@ -20,14 +20,12 @@ from __future__ import annotations
 
 import asyncio
 import html
-import io
 import ipaddress
 import logging
 import os
 import socket
 import ssl
 import webbrowser
-import zipfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -40,7 +38,7 @@ from taskgenie.config import CONFIG
 from taskgenie.replay import build_view, index_for
 from taskgenie.runner import ActiveSession
 from taskgenie.session import Session
-from taskgenie.tools.work import _safe_open, _safe_path, is_link, walk_files
+from taskgenie.tools.work import _safe_open, _safe_path, is_link, zip_workspace
 from taskgenie.viewmodel import ViewModel
 from taskgenie.web.hub import WebHub
 from taskgenie.web.security import (
@@ -216,14 +214,15 @@ class WebApp:
         )
 
     async def _sessions(self, request: web.Request) -> web.Response:
-        rows = Session.list_all()
+        # (Reads every session's state.json: in a thread.)
+        rows = await asyncio.to_thread(Session.list_all)
         for row in rows:
             row["active"] = self.hub.manager.is_running(row["session_id"])
         return web.json_response(
             {"sessions": rows, "server": self.hub.server_state()}, dumps=_dumps
         )
 
-    def _session(self, sid: str | None) -> Session:
+    async def _session(self, sid: str | None) -> Session:
         """The session a request refers to: `sid` if given, else the newest
         one. Raises HTTPNotFound."""
         sid = sid or self.hub.latest_session_id
@@ -231,8 +230,9 @@ class WebApp:
             raise web.HTTPNotFound(text="no such session")
         try:
             # Without the agent files: no endpoint needs them all, and with
-            # hundreds of agents reading them is the slow part.
-            return Session.load(sid, agents=False)
+            # hundreds of agents reading them is the slow part. In a thread,
+            # like every file read here: this loop serves every browser.
+            return await asyncio.to_thread(Session.load, sid, agents=False)
         except (FileNotFoundError, ValueError) as e:
             raise web.HTTPNotFound(text=str(e)) from e
 
@@ -253,7 +253,7 @@ class WebApp:
         return build_view(session, until)[0]
 
     async def _session_view(self, request: web.Request) -> web.Response:
-        session = self._session(request.match_info["sid"])
+        session = await self._session(request.match_info["sid"])
         idx = await asyncio.to_thread(index_for, session)
         total = len(idx)
         until_raw = request.query.get("until")
@@ -281,7 +281,9 @@ class WebApp:
                 None,
             )
             if last_done and last_done.get("text"):
-                final_report_html = render_markdown(last_done["text"])
+                final_report_html = await asyncio.to_thread(
+                    render_markdown, last_done["text"]
+                )
         return web.json_response(
             {
                 "session_id": session.session_id,
@@ -309,22 +311,27 @@ class WebApp:
             except ValueError as e:
                 raise web.HTTPBadRequest(text="until must be an integer") from e
         active = self._live(sid) if until is None else None
-        if active is not None and active.org is not None and aid in active.org.agents:
-            agent = active.org.agents[aid]
+        agent = (
+            active.org.agents.get(aid)
+            if active is not None and active.org is not None
+            else None
+        )
+        if active is not None and agent is not None:
             vm = self.hub.view(active.session_id)
             detail = (vm.agent_detail(aid) if vm is not None else None) or {}
+            # Copies: the agent works on its session's thread meanwhile.
             detail.update(
                 live=True,
                 system_prompt=agent.system_prompt,
-                messages=agent.messages,
+                messages=list(agent.messages),
                 compaction_stats=dict(agent.compaction_stats),
                 inbox=list(agent.inbox),
                 model=agent._model_override() or CONFIG.model or "(auto)",
                 status=agent.status,
             )
             return web.json_response(detail, dumps=_dumps)
-        session = self._session(sid)
-        saved = session.load_agent(aid)
+        session = await self._session(sid)
+        saved = await asyncio.to_thread(session.load_agent, aid)
         vm = await asyncio.to_thread(self._replay, session, until)
         replayed = vm.agent_detail(aid)
         if saved is None and replayed is None:
@@ -347,23 +354,23 @@ class WebApp:
         past["live"] = False
         return web.json_response(past, dumps=_dumps)
 
-    def _project_dir(self, request: web.Request) -> Path:
+    async def _project_dir(self, request: web.Request) -> Path:
         sid = request.query.get("session") or None
         active = self._live(sid)
         if active is not None:
             return active.session.project_dir
-        return self._session(sid).project_dir
+        return (await self._session(sid)).project_dir
 
     async def _workspace(self, request: web.Request) -> web.Response:
         sid = request.query.get("session") or None
-        base = self._project_dir(request)
+        base = await self._project_dir(request)
         active = self._live(sid)
         live_vm = self.hub.view(active.session_id) if active is not None else None
         if live_vm is not None:
             attribution = live_vm.file_attribution()
         else:
             attribution = (
-                await asyncio.to_thread(self._replay, self._session(sid))
+                await asyncio.to_thread(self._replay, await self._session(sid))
             ).file_attribution()
         files, truncated = await asyncio.to_thread(_list_files, base)
         for entry in files:
@@ -372,8 +379,8 @@ class WebApp:
             {"root": str(base), "files": files, "truncated": truncated}, dumps=_dumps
         )
 
-    def _open_workspace_file(self, request: web.Request) -> tuple[Path, int]:
-        base = self._project_dir(request)
+    async def _open_workspace_file(self, request: web.Request) -> tuple[Path, int]:
+        base = await self._project_dir(request)
         rel = request.query.get("path") or ""
         try:
             target = _safe_path(str(base), rel)
@@ -383,10 +390,10 @@ class WebApp:
         return target, fd
 
     async def _workspace_file(self, request: web.Request) -> web.Response:
-        _target, fd = self._open_workspace_file(request)
+        _target, fd = await self._open_workspace_file(request)
         try:
             size = os.fstat(fd).st_size
-            data = os.read(fd, PREVIEW_LIMIT + 1)
+            data = await asyncio.to_thread(os.read, fd, PREVIEW_LIMIT + 1)
         finally:
             os.close(fd)
         truncated = len(data) > PREVIEW_LIMIT
@@ -414,7 +421,7 @@ class WebApp:
     async def _workspace_download(self, request: web.Request) -> web.StreamResponse:
         """Streamed in 1 MB pieces, each read in a thread: a big file read
         (or buffered whole) on the event loop would stall every session."""
-        target, fd = self._open_workspace_file(request)
+        target, fd = await self._open_workspace_file(request)
         try:
             size = os.fstat(fd).st_size
             if size > DOWNLOAD_LIMIT:
@@ -444,7 +451,7 @@ class WebApp:
             os.close(fd)
 
     async def _export(self, request: web.Request) -> web.Response:
-        base = self._project_dir(request)
+        base = await self._project_dir(request)
         body = await asyncio.to_thread(_zip_dir, base)
         return web.Response(
             body=body,
@@ -456,7 +463,7 @@ class WebApp:
         )
 
     async def _stats(self, request: web.Request) -> web.Response:
-        session = self._session(request.query.get("session") or None)
+        session = await self._session(request.query.get("session") or None)
         try:
             st = session.events_path.stat()
             key = (st.st_size, st.st_mtime)
@@ -529,22 +536,14 @@ def _list_files(base: Path) -> tuple[list[dict[str, Any]], bool]:
 
 
 def _zip_dir(base: Path) -> bytes:
-    if not base.exists():
-        raise web.HTTPNotFound(text="the project directory doesn't exist yet")
-    buf = io.BytesIO()
-    total = 0
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for full in walk_files(base):
-            # Links (symlinks, junctions) aren't followed out of the workspace.
-            if is_link(full) or full.name.endswith(".tg-edit-tmp"):
-                continue
-            total += full.stat().st_size
-            if total > EXPORT_LIMIT:
-                raise web.HTTPRequestEntityTooLarge(
-                    max_size=EXPORT_LIMIT, actual_size=total
-                )
-            zf.write(full, (Path(base.name) / full.relative_to(base)).as_posix())
-    return buf.getvalue()
+    try:
+        return zip_workspace(base, EXPORT_LIMIT)
+    except FileNotFoundError as e:
+        raise web.HTTPNotFound(text=str(e)) from e
+    except ValueError as e:
+        raise web.HTTPRequestEntityTooLarge(
+            max_size=EXPORT_LIMIT, actual_size=EXPORT_LIMIT + 1, text=str(e)
+        ) from e
 
 
 def lan_addresses() -> list[str]:

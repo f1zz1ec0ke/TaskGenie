@@ -41,6 +41,12 @@ include = ["taskgenie*"]
 # The web UI's frontend (no build step: HTML, CSS, ES modules, vendored libs).
 taskgenie = ["web/static/*", "web/static/**/*"]
 
+[tool.pylint."messages control"]
+# Platform-only imports (msvcrt on Linux, fcntl on Windows) and optional
+# ones (playwright) can't all resolve on one runner; mypy and the tests
+# cover imports.
+disable = ["import-error"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"

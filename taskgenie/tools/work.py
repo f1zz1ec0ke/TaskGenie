@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
+import io
 import logging
 import os
 import re
@@ -18,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -53,6 +55,10 @@ _WINDOWS_PASSTHROUGH = {
 
 # After killing a timed-out snippet, wait at most this long for it.
 _KILL_WAIT_SECONDS = 5.0
+# A snippet's output: the first and last this-many bytes of each stream are
+# kept; past _EXEC_OUTPUT_KILL_BYTES in total the snippet is stopped.
+_EXEC_KEEP_BYTES = 128 * 1024
+_EXEC_OUTPUT_KILL_BYTES = 64 * 1024 * 1024
 
 _READ_FILE_SCHEMA = {
     "type": "function",
@@ -362,6 +368,22 @@ _EXEC_WORKSPACE_SCHEMA = {
 
 
 _PATH_FORBIDDEN_RE = re.compile(r"[\x00-\x1f\x7f]")
+# Windows device names: a "file" called NUL (or nul.txt, CON, COM1...) is
+# the device, and writing to it reports success while the data is gone.
+_WINDOWS_DEVICES = frozenset(
+    {"con", "prn", "aux", "nul", "conin$", "conout$"}
+    | {f"com{i}" for i in range(10)}
+    | {f"lpt{i}" for i in range(10)}
+    | {"com¹", "com²", "com³", "lpt¹", "lpt²", "lpt³"}
+)
+
+
+def _windows_device_part(rel_path: str) -> str | None:
+    for part in re.split(r"[\\/]", rel_path):
+        stem = part.split(".", 1)[0].rstrip(" ").lower()
+        if stem in _WINDOWS_DEVICES:
+            return part
+    return None
 
 
 def _safe_path(scratch_dir: str, rel_path: str) -> Path:
@@ -370,6 +392,11 @@ def _safe_path(scratch_dir: str, rel_path: str) -> Path:
         raise ValueError(
             f"path contains control character {bad.group()!r} (0x"
             f"{ord(bad.group()):02x}): {rel_path!r}"
+        )
+    if os.name == "nt" and (device := _windows_device_part(rel_path)) is not None:
+        raise ValueError(
+            f"{device!r} is a Windows device name, not a file (NUL, CON, COM1... "
+            f"even with an extension): pick another name: {rel_path!r}"
         )
     base = Path(scratch_dir).resolve()
     base.mkdir(parents=True, exist_ok=True)
@@ -590,6 +617,10 @@ def _scratch_base(agent: Any) -> Path:
 
 
 async def _read_file(agent: Any, args: dict[str, Any]) -> str:
+    return await asyncio.to_thread(_read_file_io, agent, args)
+
+
+def _read_file_io(agent: Any, args: dict[str, Any]) -> str:
     base = _scratch_base(agent)
     p = _safe_path(str(base), args["path"])
     try:
@@ -604,6 +635,10 @@ async def _read_file(agent: Any, args: dict[str, Any]) -> str:
 
 
 async def _write_file(agent: Any, args: dict[str, Any]) -> str:
+    return await asyncio.to_thread(_write_file_io, agent, args)
+
+
+def _write_file_io(agent: Any, args: dict[str, Any]) -> str:
     base = _scratch_base(agent)
     p = _safe_path(str(base), args["path"])
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -632,27 +667,35 @@ def _normalize_workspace_path(p: str) -> str:
 
 
 async def _read_workspace(agent: Any, args: dict[str, Any]) -> str:
+    text, read = await asyncio.to_thread(_read_workspace_io, agent, args)
+    if read:
+        # Record so write_workspace(mode='overwrite') can warn the agent
+        # about read-then-overwrite (lost-update anti-pattern) even after a
+        # compaction took the original tool_call out of agent.messages.
+        # Normalised so `./foo` and `foo` are the same lookup key. Here, on
+        # the agent's loop: its saves read this set.
+        paths = getattr(agent, "read_workspace_paths", None)
+        if paths is not None:
+            paths.add(_normalize_workspace_path(args["path"]))
+    return text
+
+
+def _read_workspace_io(agent: Any, args: dict[str, Any]) -> tuple[str, bool]:
+    """(what the agent sees, whether the file was read)."""
     base = _workspace_or_error(agent)
     if isinstance(base, str):
-        return base
+        return base, False
     p = _safe_path(str(base), args["path"])
     try:
         text = _read_text_safe(p, base)
     except FileNotFoundError:
-        return f"ERROR: file does not exist in workspace: {args['path']}"
+        return f"ERROR: file does not exist in workspace: {args['path']}", False
     except OSError as e:
         msg = _path_safety_error(f"workspace/{args['path']}", e)
         if msg is not None:
-            return msg
+            return msg, False
         raise
-    # Record so write_workspace(mode='overwrite') can warn the agent about
-    # read-then-overwrite (lost-update anti-pattern) even after the
-    # Archivist has compacted the original tool_call out of agent.messages.
-    # Normalised so `./foo` and `foo` are the same lookup key.
-    paths = getattr(agent, "read_workspace_paths", None)
-    if paths is not None:
-        paths.add(_normalize_workspace_path(args["path"]))
-    return text
+    return text, True
 
 
 def _agent_read_workspace_paths(agent: Any) -> set[str]:
@@ -674,6 +717,10 @@ def _agent_read_workspace_paths(agent: Any) -> set[str]:
 
 
 async def _write_workspace(agent: Any, args: dict[str, Any]) -> str:
+    return await asyncio.to_thread(_write_workspace_io, agent, args)
+
+
+def _write_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     logger.debug(f"write_workspace: {args['path']} ({len(args['content'])} chars)")
     base = _workspace_or_error(agent)
     if isinstance(base, str):
@@ -744,6 +791,10 @@ async def _write_workspace(agent: Any, args: dict[str, Any]) -> str:
 
 
 async def _edit_workspace(agent: Any, args: dict[str, Any]) -> str:
+    return await asyncio.to_thread(_edit_workspace_io, agent, args)
+
+
+def _edit_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     base = _workspace_or_error(agent)
     if isinstance(base, str):
         return base
@@ -847,45 +898,129 @@ async def _list_workspace(agent: Any, args: dict[str, Any]) -> str:
     base = _workspace_or_error(agent)
     if isinstance(base, str):
         return base
+    # In a thread: a workspace with tens of thousands of files (say after
+    # an `npm install` in it) takes seconds to walk.
+    return await asyncio.to_thread(_workspace_listing, base)
+
+
+# Dependency, VCS and cache directories: named in a listing, not walked
+# (one node_modules is tens of thousands of entries nobody needs listed).
+_UNLISTED_DIRS = frozenset(
+    {
+        "node_modules",
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        ".next",
+        ".gradle",
+    }
+)
+# Most files a listing shows; the rest are counted. Per directory too, so
+# one folder of thousands (data, generated files) can't hide the others.
+_LIST_MAX_FILES = 2000
+_LIST_DIR_FILES = 200
+
+
+def _workspace_listing(base: Path) -> str:
     entries: list[tuple[str, str]] = []  # (relative_path, annotation)
     symlinks: list[tuple[str, str]] = []
-    for p in walk_files(base):
-        rel = p.relative_to(base)
-        # Filter edit_workspace tempfiles -- they're internal artifacts
-        # only left behind by SIGKILL mid-edit; shouldn't pollute the
-        # agent's view of what they produced.
-        if p.name.endswith(".tg-edit-tmp"):
-            continue
-        # lstat avoids following symlinks; surface them explicitly so a
-        # planted link is visible rather than blending in as a regular
-        # file. Also recon-resistant -- the agent can't use list_workspace
-        # to confirm a planted symlink's target is readable.
-        try:
-            st = p.lstat()
-        except OSError:
-            continue
-        if stat.S_ISLNK(st.st_mode):
+    skipped_dirs: list[str] = []
+    more = 0
+    for root, dirs, files in os.walk(base, followlinks=False):
+        here = Path(root)
+        keep = []
+        for d in sorted(dirs):
+            full = here / d
+            if is_link(full):
+                symlinks.append(
+                    (str(full.relative_to(base)), "(linked directory, not followed)")
+                )
+            elif d in _UNLISTED_DIRS:
+                skipped_dirs.append(str(full.relative_to(base)))
+            else:
+                keep.append(d)
+        dirs[:] = keep
+        in_dir = 0
+        dir_more = 0
+        for name in sorted(files):
+            # edit_workspace tempfiles: internal, left only by a kill mid-edit.
+            if name.endswith(".tg-edit-tmp"):
+                continue
+            p = here / name
+            rel = p.relative_to(base)
+            # lstat avoids following symlinks; surface them explicitly so a
+            # planted link is visible rather than blending in as a regular
+            # file. Also recon-resistant -- the agent can't use list_workspace
+            # to confirm a planted symlink's target is readable.
             try:
-                target = os.readlink(str(p))
+                st = p.lstat()
             except OSError:
-                target = "?"
-            symlinks.append((str(rel), f"→ {target}"))
-            continue
-        if stat.S_ISREG(st.st_mode):
-            entries.append((str(rel), f"{st.st_size} bytes"))
-            continue
-        # Dirs / sockets / pipes / etc. are ignored for the listing.
-    if not entries and not symlinks:
+                continue
+            if is_link(p):
+                try:
+                    target = os.readlink(str(p))
+                except OSError:
+                    target = "?"
+                symlinks.append((str(rel), f"→ {target}"))
+                continue
+            if stat.S_ISREG(st.st_mode):
+                if len(entries) >= _LIST_MAX_FILES:
+                    more += 1
+                elif in_dir >= _LIST_DIR_FILES:
+                    dir_more += 1
+                else:
+                    in_dir += 1
+                    entries.append((str(rel), f"{st.st_size} bytes"))
+            # Sockets / pipes / etc. are ignored for the listing.
+        if dir_more:
+            where = str(here.relative_to(base)) if here != base else "."
+            entries.append((f"{where}{os.sep}...", f"and {dir_more:,} more files here"))
+    if not entries and not symlinks and not skipped_dirs:
         return "(workspace is empty)"
     lines = [f"workspace root: {base}"]
     for rel_str, annot in entries:
         lines.append(f"  {rel_str}  ({annot})")
+    if more:
+        lines.append(
+            f"  ... and {more:,} more files (list a subdirectory's files with exec, or read what you need)"
+        )
+    if skipped_dirs:
+        lines.append("")
+        lines.append("not listed (dependencies, version control, caches):")
+        lines.extend(f"  {d}/" for d in skipped_dirs)
     if symlinks:
         lines.append("")
         lines.append("symlinks (not opened by read/write tools):")
         for rel_str, annot in symlinks:
             lines.append(f"  {rel_str}  {annot}")
     return "\n".join(lines)
+
+
+def zip_workspace(base: Path, limit: int) -> bytes:
+    """The project dir as a zip (in memory), without following links out of
+    it. Raises FileNotFoundError if it doesn't exist, ValueError past
+    `limit` bytes of files."""
+    if not base.exists():
+        raise FileNotFoundError("the project directory doesn't exist yet")
+    buf = io.BytesIO()
+    total = 0
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for full in walk_files(base):
+            # Links (symlinks, junctions) aren't followed out of the workspace.
+            if is_link(full) or full.name.endswith(".tg-edit-tmp"):
+                continue
+            total += full.stat().st_size
+            if total > limit:
+                raise ValueError(f"the project is over {limit // (1024 * 1024)} MB")
+            zf.write(full, (Path(base.name) / full.relative_to(base)).as_posix())
+    return buf.getvalue()
 
 
 def _stream_copy(src_fd: int, dst_fd: int) -> int:
@@ -905,6 +1040,10 @@ def _stream_copy(src_fd: int, dst_fd: int) -> int:
 
 
 async def _copy_to_workspace(agent: Any, args: dict[str, Any]) -> str:
+    return await asyncio.to_thread(_copy_to_workspace_io, agent, args)
+
+
+def _copy_to_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     scratch_rel = args["scratch_path"]
     workspace_rel = args["workspace_path"]
     mode = args.get("mode", "create")
@@ -982,6 +1121,10 @@ async def _copy_to_workspace(agent: Any, args: dict[str, Any]) -> str:
 
 
 async def _copy_from_workspace(agent: Any, args: dict[str, Any]) -> str:
+    return await asyncio.to_thread(_copy_from_workspace_io, agent, args)
+
+
+def _copy_from_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     workspace_rel = args["workspace_path"]
     scratch_rel = args["scratch_path"]
 
@@ -1047,6 +1190,10 @@ def _scrubbed_env(agent: Any | None = None) -> dict[str, str]:
     # files the worker wrote with `write_workspace`. Without this the agent
     # has no way to run their own deliverable (cwd is scratch, the workspace
     # path is never named anywhere they can see).
+    # Python snippets print in UTF-8 (on Windows a pipe otherwise gets the
+    # ANSI code page, and printing a check mark or an emoji crashes).
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     if agent is not None:
         if getattr(agent, "workspace_dir", None):
             env["TASKGENIE_WORKSPACE"] = str(agent.workspace_dir)
@@ -1068,6 +1215,7 @@ class _WindowsJob:
     def __init__(self, pid: int) -> None:
         if sys.platform != "win32":
             raise OSError("job objects are Windows-only")
+        # pylint: disable=no-member -- Windows-only ctypes names (pylint doesn't narrow on sys.platform)
         import ctypes
         from ctypes import wintypes
 
@@ -1120,7 +1268,7 @@ def _kill_proc_tree(
     """
     if on_posix and sys.platform != "win32":
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(proc.pid, signal.SIGKILL)  # pylint: disable=no-member -- POSIX-only
             return
         except (ProcessLookupError, PermissionError, OSError):
             # Group already gone, or we never managed to put the child in
@@ -1236,23 +1384,48 @@ async def _run_subprocess(
             job = _WindowsJob(proc.pid)
         except OSError:
             logger.debug("no job object for pid %s; taskkill on timeout", proc.pid)
+    assert proc.stdout is not None and proc.stderr is not None
+    # Read as it comes, keeping only the head and tail of each stream: a
+    # snippet printing in a loop must not fill this process's memory (every
+    # agent and session shares it). Past _EXEC_OUTPUT_KILL_BYTES it's ended.
+    too_much = asyncio.Event()
+    outs = (_CappedOutput(too_much), _CappedOutput(too_much))
+    readers = [
+        asyncio.ensure_future(outs[0].drain(proc.stdout)),
+        asyncio.ensure_future(outs[1].drain(proc.stderr)),
+    ]
+    flood = asyncio.ensure_future(too_much.wait())
+    finished = asyncio.ensure_future(asyncio.gather(proc.wait(), *readers))
+    # A cancelled gather holds its CancelledError as an exception: read it,
+    # or asyncio logs "exception was never retrieved".
+    finished.add_done_callback(lambda f: f.cancelled() or f.exception())
+    note = ""
     try:
         try:
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=CONFIG.exec_timeout_seconds
+            waiters: set[asyncio.Future[Any]] = {finished, flood}
+            done, _ = await asyncio.wait(
+                waiters,
+                timeout=CONFIG.exec_timeout_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
             )
-        except TimeoutError:
-            _kill_proc_tree(proc, on_posix, job)
-            # Bounded: something that survived the kill and still holds the
-            # pipes must not hang the call (and the agent, and its manager).
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=_KILL_WAIT_SECONDS)
-            except TimeoutError:
-                logger.warning("exec pid %s still running after the kill", proc.pid)
-            return (
-                f"[{label} TIMEOUT after {CONFIG.exec_timeout_seconds}s] "
-                "process killed. Consider shorter / chunked work."
-            )
+            if finished not in done:
+                _kill_proc_tree(proc, on_posix, job)
+                if flood in done:
+                    note = (
+                        f"[{label} stopped: more than "
+                        f"{_EXEC_OUTPUT_KILL_BYTES // (1024 * 1024)} MB of output] "
+                    )
+                else:
+                    note = (
+                        f"[{label} TIMEOUT after {CONFIG.exec_timeout_seconds}s] "
+                        "process killed. Consider shorter / chunked work.\n"
+                    )
+                # Bounded: something that survived the kill and still holds
+                # the pipes must not hang the call (the agent, its manager).
+                try:
+                    await asyncio.wait_for(asyncio.shield(finished), _KILL_WAIT_SECONDS)
+                except TimeoutError:
+                    logger.warning("exec pid %s still running after the kill", proc.pid)
         except asyncio.CancelledError:
             # The calling agent was stopped (Ctrl+C, fired). Kill the snippet
             # too, or a long-running deliverable (a server, a game loop) keeps
@@ -1260,19 +1433,72 @@ async def _run_subprocess(
             _kill_proc_tree(proc, on_posix, job)
             raise
     finally:
+        flood.cancel()
+        if not finished.done():
+            finished.cancel()
+            for r in readers:
+                r.cancel()
+        # Close the pipes now rather than at garbage collection (Windows
+        # warns about, and leaks, transports left open).
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            transport.close()
         if job is not None:
             job.close()
 
-    def _decode(b: bytes) -> str:
-        return b.decode("utf-8", errors="replace")
-
-    out = _decode(stdout)
-    err = _decode(stderr)
+    if note.startswith(f"[{label} TIMEOUT"):
+        return note.rstrip() + _partial_output(outs)
     return (
-        f"exit_code={proc.returncode}\n"
-        f"--- stdout ---\n{out or '(empty)'}\n"
+        f"{note}exit_code={proc.returncode}\n"
+        f"--- stdout ---\n{outs[0].text() or '(empty)'}\n"
+        f"--- stderr ---\n{outs[1].text() or '(empty)'}"
+    )
+
+
+def _partial_output(outs: tuple[_CappedOutput, _CappedOutput]) -> str:
+    """What a timed-out snippet printed before it was killed."""
+    out, err = outs[0].text(), outs[1].text()
+    if not out and not err:
+        return ""
+    return (
+        f"\nOutput before the timeout:\n--- stdout ---\n{out or '(empty)'}\n"
         f"--- stderr ---\n{err or '(empty)'}"
     )
+
+
+class _CappedOutput:
+    """One output stream of a snippet, read as it arrives: the first and
+    last _EXEC_KEEP_BYTES are kept, the middle only counted."""
+
+    def __init__(self, too_much: asyncio.Event) -> None:
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.total = 0
+        self._too_much = too_much
+
+    async def drain(self, stream: asyncio.StreamReader) -> None:
+        while chunk := await stream.read(1 << 16):
+            self.total += len(chunk)
+            room = _EXEC_KEEP_BYTES - len(self.head)
+            if room > 0:
+                self.head += chunk[:room]
+                chunk = chunk[room:]
+            if chunk:
+                self.tail += chunk
+                if len(self.tail) > _EXEC_KEEP_BYTES:
+                    del self.tail[: len(self.tail) - _EXEC_KEEP_BYTES]
+            if self.total > _EXEC_OUTPUT_KILL_BYTES:
+                self._too_much.set()
+
+    def text(self) -> str:
+        head = self.head.decode("utf-8", errors="replace")
+        if not self.tail:
+            return head
+        skipped = self.total - len(self.head) - len(self.tail)
+        tail = self.tail.decode("utf-8", errors="replace")
+        if skipped <= 0:
+            return head + tail
+        return f"{head}\n[... {skipped:,} bytes of output not kept ...]\n{tail}"
 
 
 async def _exec_code(agent: Any, args: dict[str, Any]) -> str:

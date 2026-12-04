@@ -25,7 +25,7 @@ from taskgenie.runner import RunOptions, SessionManager
 from taskgenie.web.hub import WebHub
 from taskgenie.web.security import parse_networks
 from taskgenie.web.server import WebApp
-from tests.helpers import quiet_console
+from tests.helpers import ThreadEvent, quiet_console
 from tests.test_web_ui import TOKEN, _origin, _sign_in, _tc, isolated
 
 
@@ -34,7 +34,7 @@ class _TeamLLM:
     the worker holds until `release` is set, so sessions overlap."""
 
     def __init__(self) -> None:
-        self.release = asyncio.Event()
+        self.release = ThreadEvent()  # set here, awaited on the session's thread
         self.turns: dict[str, int] = {}
 
     async def model_name(self) -> str:
@@ -115,8 +115,8 @@ async def test_sessions_run_side_by_side(tmp_path: Path) -> None:
             }
             for x in (a, b):
                 broker.reply(broker.pending_for(x.session_id).id, None)
-            assert await asyncio.wait_for(a.task, 5) == 0
-            assert await asyncio.wait_for(b.task, 5) == 0
+            assert await asyncio.wait_for(a.wait(), 5) == 0
+            assert await asyncio.wait_for(b.wait(), 5) == 0
         finally:
             await manager.shutdown()
         for x in (a, b):
@@ -223,7 +223,7 @@ async def test_browsers_watch_one_session_each(tmp_path: Path) -> None:
 
             # `/done` from the follower ends only the session it's watching.
             await follower.send_json({"t": "command", "name": "done", "id": 5})
-            assert await asyncio.wait_for(first.task, 5) == 0
+            assert await asyncio.wait_for(first.wait(), 5) == 0
             assert second.running
             await starter.send_json({"t": "stop_session", "id": 6})
             await _wait_for(lambda: not second.running)
@@ -254,7 +254,7 @@ async def test_resumed_view_carries_on_from_the_log(tmp_path: Path) -> None:
             await _wait_for(lambda: broker.pending_for(first.session_id) is not None)
             calls_before = hub.view(first.session_id).llm_calls
             broker.reply(broker.pending_for(first.session_id).id, None)
-            await asyncio.wait_for(first.task, 5)
+            await asyncio.wait_for(first.wait(), 5)
             await _wait_for(lambda: first.session.view_path.exists())
 
             again = manager.resume(first.session_id)
@@ -270,7 +270,7 @@ async def test_resumed_view_carries_on_from_the_log(tmp_path: Path) -> None:
             names = sorted(a.name for a in vm.agents.values())
             assert names == ["Builder", "CEO"], names
             broker.reply(broker.pending_for(again.session_id).id, None)
-            await asyncio.wait_for(again.task, 5)
+            await asyncio.wait_for(again.wait(), 5)
         finally:
             await manager.shutdown()
             await hub.stop()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import posixpath
@@ -26,7 +27,12 @@ from taskgenie.live import LIVE
 from taskgenie.llm import LLM
 from taskgenie.llm import is_context_length_error as _is_context_length_error
 from taskgenie.org import Org, current_org
-from taskgenie.prompts import NO_TOOL_CALL_NUDGE, manager_prompt, worker_prompt
+from taskgenie.prompts import (
+    CUT_OFF_NUDGE,
+    NO_TOOL_CALL_NUDGE,
+    manager_prompt,
+    worker_prompt,
+)
 from taskgenie.result import RunResult
 from taskgenie.scheduler import lane_for_role
 from taskgenie.tools import REGISTRY
@@ -127,6 +133,61 @@ def _object_arguments(raw: Any) -> str:
         except ValueError:
             pass
     return "{}"
+
+
+# Orders mail exactly (time.time() ticks every ~15 ms on Windows): what was
+# sent after a given moment is what has a higher number than mail_mark().
+_MAIL_SEQ = itertools.count(1)
+
+
+def mail_mark() -> int:
+    """A number every message sent from now on will be above."""
+    return next(_MAIL_SEQ)
+
+
+def _fit_args(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """Fit a call's arguments to the tool's schema where that's
+    unambiguous -- an object where a string belongs becomes its JSON (a task
+    sent as a dict would otherwise sit in a message's `content` and fail
+    every later request), a lone string where a list belongs becomes a
+    one-item list, "3" where an integer belongs becomes 3. Returns the
+    arguments, or what's wrong with them."""
+    schema = REGISTRY.get(name)
+    if schema is None:
+        return args, None
+    props = ((schema.get("function") or {}).get("parameters") or {}).get(
+        "properties"
+    ) or {}
+    out = dict(args)
+    for key, spec in props.items():
+        if key not in out or not isinstance(spec, dict):
+            continue
+        value, want = out[key], spec.get("type")
+        if want == "string" and not isinstance(value, str):
+            out[key] = _as_text(value)
+        elif want == "array":
+            if isinstance(value, str):
+                value = [value]
+            if not isinstance(value, list):
+                return args, f"`{key}` must be a list"
+            if (spec.get("items") or {}).get("type") == "string":
+                value = [_as_text(v) for v in value]
+            out[key] = value
+        elif want == "integer" and (
+            isinstance(value, bool) or not isinstance(value, int)
+        ):
+            try:
+                out[key] = int(str(value).strip())
+            except ValueError:
+                return args, f"`{key}` must be an integer"
+        elif want == "boolean" and not isinstance(value, bool):
+            text = str(value).strip().lower()
+            if text not in ("true", "false"):
+                return args, f"`{key}` must be true or false"
+            out[key] = text == "true"
+        elif want == "object" and not isinstance(value, dict):
+            return args, f"`{key}` must be an object"
+    return out, None
 
 
 def _as_text(value: Any) -> str:
@@ -362,7 +423,10 @@ class Agent:
         agent._restored_results = dict(d.get("pending_results", {}) or {})
         agent._delivered_handles = set()
         agent._usage_anchor = None
-        agent.inbox = list(d.get("inbox", []) or [])
+        # Sent before this process started: before every mail_mark() here.
+        agent.inbox = [
+            {**m, "seq": 0} for m in d.get("inbox", []) or [] if isinstance(m, dict)
+        ]
         agent.files_touched = dict(d.get("files_touched", {}) or {})
         agent.paused = False
         agent._resume_event = None
@@ -790,6 +854,10 @@ class Agent:
         is back where it was -- same status and task -- and the work its
         team still has running is left alone (no drain)."""
         logger.debug(f"Agent {self.name} starting run")
+        # Always text: a task that arrived as an object would sit in a
+        # message's `content` and fail every later request (servers want a
+        # string there).
+        task = _as_text(task)
         before = (self.status, self.current_task)
         self.messages.append({"role": "user", "content": task})
         self.current_task = task
@@ -800,7 +868,9 @@ class Agent:
             finally:
                 if self.status != "fired":
                     self.current_task = before[1]
-                    self._set_status(before[0])
+                    # With the task, or views keep showing the message
+                    # that was answered as what the agent is doing.
+                    self._set_status(before[0], task=before[1], restored=True)
         return await self._run_body()
 
     async def _run_body(self, *, drain: bool = True) -> RunResult:
@@ -942,7 +1012,11 @@ class Agent:
         explanation) -- never taken for something the user typed, such as
         their next follow-up (SessionRunner._take_parked_messages)."""
         self._emit("user_message", text=text, delivered=False, notice=notice)
-        entry: dict[str, Any] = {"text": text, "ts": time.time()}
+        entry: dict[str, Any] = {
+            "text": text,
+            "ts": time.time(),
+            "seq": next(_MAIL_SEQ),
+        }
         if notice:
             entry["notice"] = True
         self.inbox.append(entry)
@@ -954,6 +1028,7 @@ class Agent:
         entry = {
             "text": text,
             "ts": time.time(),
+            "seq": next(_MAIL_SEQ),
             "from_id": sender.id,
             "from_name": sender.name,
             "reply": reply,
@@ -1454,15 +1529,36 @@ class Agent:
 
             if not tool_calls:
                 empty_turn_count += 1
-                if empty_turn_count >= 2:
+                cut_off = response.get("finish_reason") == "length"
+                said = content.strip()
+                if empty_turn_count >= 2 and said:
+                    # It's answering in prose instead of calling `complete`:
+                    # take that as its report.
                     self._set_status("done", report=content)
                     self._emit("complete", report=content)
                     return self._result(
                         kind="done",
-                        report=content or "[no output]",
+                        report=content,
                         follow_ups=self._take_follow_ups(),
                     )
-                self.messages.append({"role": "user", "content": NO_TOOL_CALL_NUDGE})
+                if empty_turn_count >= 2:
+                    # Nothing at all, twice: not a success its manager
+                    # should build on.
+                    why = (
+                        "its replies were cut off at the output limit"
+                        if cut_off
+                        else "it replied with neither text nor a tool call"
+                    )
+                    err = f"{self.name} produced no answer: {why}"
+                    self._set_status("error", error=err)
+                    self._emit("error", message=err)
+                    return self._result(kind="error", error=err)
+                self.messages.append(
+                    {
+                        "role": "user",
+                        "content": CUT_OFF_NUDGE if cut_off else NO_TOOL_CALL_NUDGE,
+                    }
+                )
                 continue
             empty_turn_count = 0
 
@@ -1480,6 +1576,17 @@ class Agent:
                         f"[tool_args_error] Invalid arguments for {name}: {e}. You "
                         f"sent: {_clip(str(tc['arguments']), 300)} -- call it again "
                         "with a JSON object."
+                    )
+                    self.messages.append(
+                        {"role": "tool", "tool_call_id": tc["id"], "content": err}
+                    )
+                    self._emit("error", message=err)
+                    continue
+                args, problem = _fit_args(name, args)
+                if problem is not None:
+                    err = (
+                        f"[tool_args_error] {name}: {problem}. Call it again with "
+                        "arguments of the types its schema gives."
                     )
                     self.messages.append(
                         {"role": "tool", "tool_call_id": tc["id"], "content": err}
@@ -1632,14 +1739,25 @@ class Agent:
                     # read_workspace/exec_code output from dominating the
                     # context window. The full text remains retrievable
                     # via read_file.
-                    stored_content, dumped_paths = dump_large_tool_result(
+                    # In a thread when it writes files: a big result is
+                    # split into many, which would stall the session's loop.
+                    limit = tool_output_limit_bytes()
+                    dump_args = (
                         result_str,
                         self.scratch_dir,
                         _turn,
                         tc["id"],
                         name,
-                        tool_output_limit_bytes(),
+                        limit,
                     )
+                    if len(result_str) > limit:
+                        stored_content, dumped_paths = await asyncio.to_thread(
+                            dump_large_tool_result, *dump_args
+                        )
+                    else:
+                        stored_content, dumped_paths = dump_large_tool_result(
+                            *dump_args
+                        )
                     self.messages.append(
                         {
                             "role": "tool",

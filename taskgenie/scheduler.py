@@ -20,6 +20,11 @@ keeps everything else in its own queue, where it decides the order:
 Not on the event bus: acquire/release happens several times a second per
 agent. The web hub listens directly (`add_listener`) and sends the queue
 to browsers at its own pace.
+
+One queue for the whole process, used from every session's thread (each
+session runs on its own event loop): its state is under a lock, and a
+waiter is woken on its own loop. Listeners are called from whichever
+thread changed the queue.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ import asyncio
 import contextlib
 import itertools
 import logging
+import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
@@ -70,6 +76,7 @@ class Ticket:
     enqueued_at: float = field(default_factory=time.perf_counter)
     granted_at: float | None = None
     future: asyncio.Future[None] | None = None
+    loop: asyncio.AbstractEventLoop | None = None  # the waiter's
 
     @property
     def priority(self) -> bool:
@@ -77,6 +84,29 @@ class Ticket:
 
     def order(self) -> tuple[int, int]:
         return (_RANK[self.lane], self.seq)
+
+
+def _wake(ticket: Ticket) -> None:
+    """Tell a granted waiter, on its own loop (it may be another thread's).
+    If it was cancelled meanwhile, its own cleanup gives the slot back."""
+    future, loop = ticket.future, ticket.loop
+    assert future is not None and loop is not None
+
+    def resolve() -> None:
+        if not future.done():
+            future.set_result(None)
+
+    try:
+        here = asyncio.get_running_loop()
+    except RuntimeError:
+        here = None
+    if here is loop:
+        resolve()
+        return
+    try:
+        loop.call_soon_threadsafe(resolve)
+    except RuntimeError:
+        pass  # its loop has closed; nobody is waiting any more
 
 
 class SlotScheduler:
@@ -96,6 +126,7 @@ class SlotScheduler:
         self._waiting: list[Ticket] = []
         self._running: set[Ticket] = set()
         self._listeners: list[Listener] = []
+        self._lock = threading.RLock()
         # Lifetime totals, for the stats panel and tests.
         self.granted_total = 0
         self.wait_seconds_total = 0.0
@@ -125,6 +156,10 @@ class SlotScheduler:
 
     def snapshot(self, queue_limit: int = 500) -> dict[str, Any]:
         """What's running and who's waiting, for the web UI."""
+        with self._lock:
+            return self._snapshot(queue_limit)
+
+    def _snapshot(self, queue_limit: int) -> dict[str, Any]:
         waiting = sorted(self._waiting, key=Ticket.order)
         now = time.perf_counter()
         return {
@@ -186,23 +221,31 @@ class SlotScheduler:
             agent_id=agent_id,
             label=label,
         )
-        if self._can_start(ticket) and not self._anyone_ahead(ticket):
-            self._grant(ticket)
-            self._changed()
-            return ticket
-        ticket.future = asyncio.get_running_loop().create_future()
-        self._waiting.append(ticket)
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if self._can_start(ticket) and not self._anyone_ahead(ticket):
+                self._grant(ticket)
+                granted = True
+            else:
+                ticket.loop = loop
+                ticket.future = loop.create_future()
+                self._waiting.append(ticket)
+                granted = False
         self._changed()
+        if granted:
+            return ticket
+        assert ticket.future is not None
         try:
             await ticket.future
         except asyncio.CancelledError:
-            if ticket in self._running:
-                # Granted, then cancelled before it could run: give it back.
-                self._running.discard(ticket)
-            else:
-                with contextlib.suppress(ValueError):
-                    self._waiting.remove(ticket)
-            self._dispatch()
+            with self._lock:
+                if ticket in self._running:
+                    # Granted, then cancelled before it could run: give it back.
+                    self._running.discard(ticket)
+                else:
+                    with contextlib.suppress(ValueError):
+                        self._waiting.remove(ticket)
+                self._dispatch()
             self._changed()
             raise
         return ticket
@@ -221,15 +264,17 @@ class SlotScheduler:
         self.wait_seconds_total += ticket.granted_at - ticket.enqueued_at
 
     def release(self, ticket: Ticket) -> None:
-        if ticket not in self._running:
-            return
-        self._running.discard(ticket)
-        self._dispatch()
+        with self._lock:
+            if ticket not in self._running:
+                return
+            self._running.discard(ticket)
+            self._dispatch()
         self._changed()
 
     def _dispatch(self) -> None:
         """Hand free slots to waiters, best first. A waiter that can't start
-        (the system cap, say) doesn't hold up ones behind it that can."""
+        (the system cap, say) doesn't hold up ones behind it that can.
+        Called with the lock held."""
         progressed = True
         while progressed and self._waiting:
             progressed = False
@@ -240,10 +285,14 @@ class SlotScheduler:
                 if self._can_start(ticket):
                     self._waiting.remove(ticket)
                     self._grant(ticket)
-                    assert ticket.future is not None
-                    ticket.future.set_result(None)
+                    _wake(ticket)
                     progressed = True
                     break
+
+    def busy_snapshot(self) -> tuple[int, int]:
+        """(slots in use, requests waiting), consistently."""
+        with self._lock:
+            return len(self._running), len(self._waiting)
 
     @contextlib.asynccontextmanager
     async def slot(

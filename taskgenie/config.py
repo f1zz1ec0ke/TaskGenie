@@ -108,6 +108,13 @@ class Config:
     # turns). At scale one turn is the whole job: without these saves a
     # crash mid-turn loses all of it. Only agents that changed are written.
     autosave_seconds: float = _env_float("TASKGENIE_AUTOSAVE_SECONDS", 30.0)
+    # The request field that names an agent's conversation (session/agent),
+    # for engines that keep a cache per conversation by id ("" = don't send
+    # one). Engines that match prompt prefixes (llama.cpp, vLLM) ignore it.
+    conversation_field: str = _env("TASKGENIE_CONVERSATION_FIELD", "user")
+    # Seconds to wait for one model request (to the first streamed piece,
+    # and between pieces). A 1M-token prompt read cold takes minutes.
+    request_timeout_seconds: float = _env_float("TASKGENIE_REQUEST_TIMEOUT", 600.0)
     dump_tool_output_above_bytes: int = _env_int("TASKGENIE_DUMP_OVER_BYTES", 131072)
     data_dir: str = _env("TASKGENIE_DATA_DIR", ".taskgenie")
     mcp_config_path: str = _env("TASKGENIE_MCP_CONFIG", "./mcp.json")
@@ -148,6 +155,10 @@ class Config:
             )
         if self.max_depth < 1:
             errors.append(f"max_depth must be >= 1, got {self.max_depth}")
+        if self.request_timeout_seconds <= 0:
+            errors.append(
+                f"request_timeout_seconds must be > 0, got {self.request_timeout_seconds}"
+            )
         if self.max_turns_per_agent < 1:
             errors.append(
                 f"max_turns_per_agent must be >= 1, got {self.max_turns_per_agent}"

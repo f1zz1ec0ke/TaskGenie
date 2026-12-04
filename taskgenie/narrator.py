@@ -8,11 +8,31 @@ LLM and gets back 2-3 sentences of dry, sarcastic narration, published as
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 from dataclasses import dataclass, field
 
 from taskgenie.events import BUS, Event
 from taskgenie.llm import LLM
+
+# The narrator only needs the recent past, in brief.
+_QUEUE_EVENTS = 300
+_FIELD_CHARS = 400
+
+
+def _slim(event: Event) -> Event:
+    """A copy of `event` with every data field cut short: the narration
+    prompt only uses a few hundred characters of anything."""
+    data: dict[str, object] = {}
+    for key, value in (event.data or {}).items():
+        if isinstance(value, str):
+            data[key] = value[:_FIELD_CHARS]
+        elif isinstance(value, (int, float, bool)) or value is None:
+            data[key] = value
+        else:
+            data[key] = str(value)[:_FIELD_CHARS]
+    return dataclasses.replace(event, data=data)
+
 
 NARRATOR_SYSTEM_PROMPT = (
     "You are a sarcastic narrator watching a team of AI agents attempt to "
@@ -100,7 +120,11 @@ class StoryNarrator:
                 pass
 
     async def _loop(self) -> None:
-        queue = BUS.subscribe()
+        # A small queue: while _generate waits for a model slot (the
+        # background lane runs only when nobody else is waiting -- that can be
+        # a long time) the bus drops the oldest events, instead of this
+        # holding thousands of full ones (tool results, file contents).
+        queue = BUS.subscribe(maxsize=_QUEUE_EVENTS)
         last_narration = 0.0
         try:
             while not self._stop.is_set():
@@ -154,7 +178,7 @@ class StoryNarrator:
             return  # our own output
         if self.session_id is not None and event.session_id != self.session_id:
             return  # another session's (or nobody's) events
-        self._buf.append(event)
+        self._buf.append(_slim(event))
 
     async def _generate(self, events: list[Event]) -> str:
         prev = ""
@@ -179,5 +203,6 @@ class StoryNarrator:
             # Background: only when no agent is waiting for the model.
             lane="background",
             label="Narrator",
+            conversation="narrator",
         )
         return (response.get("content") or "").strip()

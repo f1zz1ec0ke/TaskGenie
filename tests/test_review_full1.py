@@ -401,7 +401,7 @@ async def test_resume_reads_in_a_thread_once(tmp_path: Path) -> None:
             first = manager.start_new("resume me")
             await _wait_for(lambda: broker.pending_for(first.session_id) is not None)
             broker.reply(broker.pending_for(first.session_id).id, None)
-            await asyncio.wait_for(first.task, 5)
+            await asyncio.wait_for(first.wait(), 5)
             a = asyncio.ensure_future(manager.resume_async(first.session_id))
             b = asyncio.ensure_future(manager.resume_async(first.session_id))
             done = await asyncio.gather(a, b, return_exceptions=True)
@@ -412,7 +412,7 @@ async def test_resume_reads_in_a_thread_once(tmp_path: Path) -> None:
             again = ok[0]
             await _wait_for(lambda: broker.pending_for(again.session_id) is not None)
             broker.reply(broker.pending_for(again.session_id).id, None)
-            await asyncio.wait_for(again.task, 5)
+            await asyncio.wait_for(again.wait(), 5)
         finally:
             await manager.shutdown()
     print("[resume_reads_in_a_thread_once] OK")
@@ -436,7 +436,7 @@ async def test_replay_shows_an_agent_at_the_scrub_point(tmp_path: Path) -> None:
             first = manager.start_new("replay me")
             await _wait_for(lambda: broker.pending_for(first.session_id) is not None)
             broker.reply(broker.pending_for(first.session_id).id, None)
-            await asyncio.wait_for(first.task, 5)
+            await asyncio.wait_for(first.wait(), 5)
             sid = first.session_id
             builder = next(
                 a.id for a in first.org.agents.values() if a.name == "Builder"

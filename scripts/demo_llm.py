@@ -491,9 +491,19 @@ _SELF_COMPACTION = "[Context compaction]"
 _MAIL_TOOLS = {"check_status", "message", "reply_to_user", "wait_for_messages"}
 
 
+def _mail_part(text: str) -> str | None:
+    """The mail in a user message: all of it, or -- mail that arrived as a
+    turn began is sent merged after the turn's task -- the part after it."""
+    if text.startswith(_MAIL_PREFIXES):
+        return text
+    starts = [i for p in _MAIL_PREFIXES if (i := text.find("\n\n" + p)) >= 0]
+    return text[min(starts) + 2 :] if starts else None
+
+
 def _is_mail(msg: dict[str, Any]) -> bool:
-    return msg.get("role") == "user" and str(msg.get("content", "")).startswith(
-        _MAIL_PREFIXES
+    return (
+        msg.get("role") == "user"
+        and _mail_part(str(msg.get("content", ""))) is not None
     )
 
 
@@ -572,6 +582,7 @@ def _mail_step(
     last = messages[-1] if messages else {}
     text = str(last.get("content", ""))
     if _is_mail(last):
+        text = _mail_part(text) or text
         body = text.split("]:", 1)[-1].strip()
         if who == "CEO":
             if "[Message from the user" in text:
@@ -928,6 +939,8 @@ def make_app(
         # carried reasoning back in their history (see below).
         "compactions": 0,
         "reasoning_sent_back": 0,
+        # Requests per conversation id (the `user` field TaskGenie sends).
+        "by_conversation": Counter(),
     }
 
     async def models(request: web.Request) -> web.Response:
@@ -955,6 +968,7 @@ def make_app(
                 status=400,
             )
         stats["requests"] += 1
+        stats["by_conversation"][str(req.get("user") or "(none)")] += 1
         if gate is not None:
             if gate.locked():
                 stats["queued_at_server"] += 1

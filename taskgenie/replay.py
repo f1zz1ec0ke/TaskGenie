@@ -13,6 +13,9 @@ big, long one). Three things keep the web UI fast anyway:
   - `update_checkpoint` brings the checkpoint up to the end of the log;
     the web hub calls it (in a thread) when a session ends and every so
     often while one runs.
+  - Midpoints: views part way through a log, kept in memory as scans pass
+    them (every 1/32 of the log). Scrubbing a replay starts from the nearest
+    one before the position instead of row 0.
 
 A checkpoint is only used when it matches the log (its offset falls on a
 row boundary the index knows) and was written by this version of the view
@@ -23,6 +26,7 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 import threading
 from array import array
 from pathlib import Path
@@ -49,6 +53,9 @@ class EventIndex:
         self.starts = array("q")
         self.end = 0
         self._lock = threading.Lock()
+        # Changes when the index starts over (the file was replaced):
+        # midpoints of the old file mustn't be used for the new one.
+        self.token = secrets.token_hex(6)
 
     def refresh(self) -> EventIndex:
         """Index rows appended since the last call (or start over if the
@@ -59,10 +66,12 @@ class EventIndex:
             except FileNotFoundError:
                 self.starts = array("q")
                 self.end = 0
+                self.token = secrets.token_hex(6)
                 return self
             if size < self.end:
                 self.starts = array("q")
                 self.end = 0
+                self.token = secrets.token_hex(6)
             if size == self.end:
                 return self
             with self.path.open("rb") as f:
@@ -196,17 +205,63 @@ def build_view(
     checkpoint = _load_checkpoint(session, idx)
     if checkpoint is not None and checkpoint[1] <= stop:
         vm, row = checkpoint
+    key = (str(session.events_path), idx.token)
+    nearest = _nearest_midpoint(key, stop)
+    if nearest is not None and nearest[0] > row:
+        row, vm = nearest[0], ViewModel.from_state(json.loads(nearest[1]))
     if vm is None:
         vm = ViewModel(session.session_id)
         row = 0
     vm.session_id = session.session_id
     vm.info = {**vm.info, **_info(session)}
     if stop > row:
+        spacing = max(_MIDPOINT_MIN_SPACING, len(idx) // 32)
         for _end, event in iter_events(
             session.events_path, idx.offset_of(row), stop - row
         ):
             vm.apply_dict(event)
+            row += 1
+            if row % spacing == 0 and row < stop:
+                _remember_midpoint(key, row, vm)
     return vm, stop
+
+
+# Midpoints: (log path, index token) -> {row: the view's state as of that row,
+# as JSON}. JSON, so each use gets its own copy to apply rows to.
+_MIDPOINTS: dict[tuple[str, str], dict[int, str]] = {}
+_MIDPOINTS_LOCK = threading.Lock()
+_MIDPOINT_MIN_SPACING = 2000
+_MIDPOINTS_PER_LOG = 40
+_MIDPOINT_LOGS = 4
+
+
+def _nearest_midpoint(key: tuple[str, str], stop: int) -> tuple[int, str] | None:
+    with _MIDPOINTS_LOCK:
+        points = _MIDPOINTS.get(key)
+        if not points:
+            return None
+        best = max((r for r in points if r <= stop), default=None)
+        return None if best is None else (best, points[best])
+
+
+def _remember_midpoint(key: tuple[str, str], row: int, vm: ViewModel) -> None:
+    with _MIDPOINTS_LOCK:
+        if row in _MIDPOINTS.get(key, {}):
+            return
+    state = json.dumps(vm.to_state(), default=str)
+    with _MIDPOINTS_LOCK:
+        points = _MIDPOINTS.pop(key, {})
+        _MIDPOINTS[key] = points  # most recently used last
+        points[row] = state
+        while len(points) > _MIDPOINTS_PER_LOG:
+            # Keep them spread out: drop one of the closest pair.
+            rows = sorted(points)
+            _gap, drop = min(
+                (rows[i + 1] - rows[i], rows[i + 1]) for i in range(len(rows) - 1)
+            )
+            del points[drop]
+        while len(_MIDPOINTS) > _MIDPOINT_LOGS:
+            _MIDPOINTS.pop(next(iter(_MIDPOINTS)))
 
 
 def update_checkpoint(session: Session) -> int:

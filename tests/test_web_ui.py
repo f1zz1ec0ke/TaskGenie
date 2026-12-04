@@ -16,6 +16,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -147,7 +148,7 @@ class _FakeStream:
 
 def _client_with(create) -> LMStudioClient:
     client = LMStudioClient()
-    client._client = SimpleNamespace(
+    client._make_client = lambda: SimpleNamespace(  # type: ignore[method-assign]
         chat=SimpleNamespace(completions=SimpleNamespace(create=create))
     )
     client._model = "m"
@@ -878,6 +879,16 @@ class _FakeActive:
             data=SimpleNamespace(task=f"task {session_id}", started_at=""),
         )
 
+    async def call(self, fn):
+        """As ActiveSession.call for a session on this loop: in its context."""
+        if not self.running:
+            raise RuntimeError("This session isn't running.")
+        token = SESSION_ID.set(self.session_id)
+        try:
+            return fn()
+        finally:
+            SESSION_ID.reset(token)
+
 
 class _FakeManager:
     """Just enough of SessionManager for the hub and server."""
@@ -1226,8 +1237,7 @@ async def test_session_driven_from_a_websocket_client(tmp_path: Path) -> None:
             ]
 
             await ws.send_json({"t": "command", "name": "done", "id": 2})
-            await asyncio.wait_for(latest.task, 10)
-            assert latest.task.result() == 0
+            assert await asyncio.wait_for(latest.wait(), 10) == 0
             session = Session.load(latest.session_id)
             assert session.data.status == "done"
             rows = read_events(session.events_path)
@@ -1250,14 +1260,16 @@ async def test_session_driven_from_a_websocket_client(tmp_path: Path) -> None:
 
 async def test_session_manager_runs_one_session_at_a_time(tmp_path: Path) -> None:
     with isolated(tmp_path):
-        gate = asyncio.Event()
+        # A thread's event: the session runs on its own thread and loop.
+        gate = threading.Event()
 
         class _SlowLLM:
             async def model_name(self) -> str:
                 return "slow"
 
             async def chat(self, messages, tools=None, **_kwargs):
-                await gate.wait()
+                while not gate.is_set():
+                    await asyncio.sleep(0.01)
                 return {"content": "", "tool_calls": [_tc("c", "complete", report="r")]}
 
         agent_module.LLM = _SlowLLM()
@@ -1266,7 +1278,7 @@ async def test_session_manager_runs_one_session_at_a_time(tmp_path: Path) -> Non
             broker=None, console=quiet_console(), options=RunOptions(headless=True)
         )
         manager.add_listener(lambda ev, s: events.append(ev))
-        task = manager.start_new("first").task
+        first = manager.start_new("first")
         try:
             await asyncio.sleep(0.05)
             assert manager.busy
@@ -1276,7 +1288,7 @@ async def test_session_manager_runs_one_session_at_a_time(tmp_path: Path) -> Non
             except RuntimeError:
                 pass
             gate.set()
-            code = await asyncio.wait_for(task, 5)
+            code = await asyncio.wait_for(first.wait(), 5)
         finally:
             await manager.shutdown()
         assert code == 0 and not manager.busy

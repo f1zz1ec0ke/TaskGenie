@@ -3,7 +3,7 @@
 This module is the seam where TaskGenie keeps long-running agents from
 blowing through their model's context window. Two complementary tools:
 
-1. `count_tokens(messages)` -- rough token estimate (4-char heuristic).
+1. `count_tokens(messages)` -- rough token estimate (3-char heuristic).
    Cheap, no dependencies; can be swapped for a real tokenizer later
    without changing call sites. Used by `agent.run()` to decide when to
    compact before an LLM call.

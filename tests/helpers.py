@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import threading
 from collections.abc import Iterable
 
 from rich.console import Console
@@ -37,6 +38,25 @@ def auto_answer(broker: PromptBroker, replies: Iterable[str | None]) -> list[Pro
 
     broker.add_listener(on_prompt)
     return seen
+
+
+class ThreadEvent:
+    """An event set from one thread and awaited on another's loop: sessions
+    run on their own threads, so a test's mock model waits on this, not an
+    asyncio.Event (whose set() from another loop is unsafe)."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+
+    def set(self) -> None:
+        self._event.set()
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+    async def wait(self) -> None:
+        while not self._event.is_set():
+            await asyncio.sleep(0.01)
 
 
 class BusRecorder:

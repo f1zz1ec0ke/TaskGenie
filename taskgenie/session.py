@@ -4,13 +4,21 @@ Conservative checkpointing: only saves at clean quiescent points (after the
 CEO's run loop returns). State is JSON for readability; the per-agent scratch
 directories live alongside.
 
-Each agent is saved to its own file under `agents/`, and a save rewrites
-only the agents that changed since the last one (`snapshot_agents` takes
-their fingerprints): with hundreds of agents and long histories, rewriting
-everything at every save would cost seconds. `state.json` holds the session
-record plus a small index of the agents (enough to list sessions without
-opening every agent file). Sessions saved before this (format 1) kept every
-agent inside `state.json`; they still load, and convert on their next save.
+Each agent is saved under `agents/` as two files: a small head (everything
+but its history) and a journal of its messages (`.jsonl`, one per line). A
+save touches only agents that changed since the last one (`snapshot_agents`
+takes their fingerprints), and for those it appends the messages added
+since -- so a save costs what changed, not the size of the histories (with
+hundreds of agents and 1M-token windows, rewriting whole histories would be
+hundreds of MB per save). A history that was replaced (a compaction) or
+edited (replies sealed in on resume) starts a new journal.
+
+`state.json` is the commit point: it holds the session record and an index
+of the agents with, for each journal, how many messages and bytes of it are
+committed. A crash mid-save leaves at most an uncommitted tail on a journal,
+which loading ignores and the next save cuts off. Older sessions -- format 1
+(agents inside state.json) and format 2 (each agent one whole file) -- still
+load, and convert as their agents next change.
 
 Two on-disk locations per session:
   - `.taskgenie/sessions/<id>/`  — internal: state.json, agents/, events.jsonl,
@@ -25,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as _dt
+import functools
 import hashlib
 import json
 import logging
@@ -50,7 +59,9 @@ STATE_FILE = "state.json"
 EVENTS_FILE = "events.jsonl"
 AGENTS_DIR = "agents"
 VIEW_FILE = "view.json"
-STATE_FORMAT = 2
+LOCK_FILE = "session.lock"
+STATE_FORMAT = 3
+JOURNAL_SUFFIX = ".jsonl"
 PROJECTS_ROOT_ENV = "TASKGENIE_PROJECTS_DIR"
 DEFAULT_PROJECTS_ROOT = "TaskGenie"
 
@@ -61,7 +72,7 @@ def make_session_id(task: str) -> str:
     date = _dt.date.today().isoformat()
     words = re.findall(r"\w+", task.lower())[:6]
     slug = "-".join(words)[:40] or "session"
-    suffix = secrets.token_hex(2)
+    suffix = secrets.token_hex(4)
     return f"{date}-{slug}-{suffix}"
 
 
@@ -118,13 +129,43 @@ def _unique_project_dir(name: str) -> Path:
 
 
 @dataclass
+class _Journal:
+    """An agent's history as committed by the last save."""
+
+    name: str  # file under agents/
+    count: int  # messages committed
+    nbytes: int  # bytes committed (the file may be longer: a failed save's tail)
+    history: list[Any] | None  # the in-memory list those messages are in
+    last: Any  # its last committed message (the object), to spot an insert
+
+
+@dataclass
+class _JournalOp:
+    """Messages to add to an agent's journal, serialized at prepare time."""
+
+    aid: str
+    name: str
+    new_file: bool
+    base_count: int  # messages the file already has (0 for a new file)
+    base_bytes: int
+    lines: list[bytes]  # one per message, from base_count on
+    history: list[Any]
+    last: Any
+
+
+@dataclass
 class _PreparedSave:
     """A save serialized at one moment, ready to be written anywhere."""
 
     generation: int
-    files: list[tuple[str, str, Any]]  # (agents/ file name, json, fingerprint)
-    ids: dict[str, str]  # agents/ file name -> agent id, for every agent
-    state: str  # state.json
+    heads: list[tuple[str, str, str]]  # (agents/ file name, json, agent id)
+    head_digests: dict[str, str]  # agent id -> digest of its head json
+    journals: list[_JournalOp]
+    index: dict[
+        str, dict[str, Any]
+    ]  # the agent index (journal sizes filled in on write)
+    fingerprints: dict[str, Any]  # agent id -> fingerprint, for agents written
+    state: str  # state.json without its agent index
 
 
 @dataclass
@@ -183,6 +224,11 @@ class Session:
         # False for a session loaded without its agent files: saving it
         # would write an empty agent index.
         self._agents_loaded = True
+        self._lock_fd: int | None = None
+        # Per agent: its journal as committed, and the digest of its head
+        # as last written (a head is rewritten only when it changed).
+        self._journals: dict[str, _Journal] = {}
+        self._head_digests: dict[str, str] = {}
 
     @property
     def session_id(self) -> str:
@@ -248,7 +294,17 @@ class Session:
         )
         data.add_history(HistoryEntry(kind="task", text=task))
         session = cls(data)
-        session.root_dir.mkdir(parents=True, exist_ok=True)
+        CONFIG.sessions_dir.mkdir(parents=True, exist_ok=True)
+        # A new directory, never an existing one: two sessions with one id
+        # would share state.json and events.jsonl.
+        for _ in range(20):
+            try:
+                session.root_dir.mkdir()
+                break
+            except FileExistsError:
+                data.session_id = make_session_id(task)
+        else:
+            raise RuntimeError("couldn't pick an unused session id")
         session.scratch_root.mkdir(parents=True, exist_ok=True)
         project_path.mkdir(parents=True, exist_ok=True)
         return session
@@ -290,7 +346,7 @@ class Session:
             data.agents = {}
             session._agents_loaded = agents
             if agents:
-                for aid in data.agent_index:
+                for aid, entry in data.agent_index.items():
                     loaded = session.load_agent(aid)
                     if loaded is None:
                         # Resuming without it would drop it for good (the
@@ -300,6 +356,15 @@ class Session:
                             f"from {AGENTS_DIR}/"
                         )
                     data.agents[aid] = loaded
+                    if entry.get("journal"):
+                        history = loaded.get("messages") or []
+                        session._journals[aid] = _Journal(
+                            name=entry["journal"],
+                            count=len(history),
+                            nbytes=int(entry.get("journal_bytes", 0)),
+                            history=history,
+                            last=history[-1] if history else None,
+                        )
         logger.info(
             f"Session {session.session_id} loaded ({len(data.agent_index or data.agents)} agents)"
         )
@@ -313,15 +378,29 @@ class Session:
         entry = self.data.agent_index.get(agent_id)
         if entry is None:
             return None
-        path = self.agents_dir / entry.get("file", "")
         try:
-            loaded = json.loads(_read_text(path))
-        except (OSError, json.JSONDecodeError):
+            return self._read_agent(entry)
+        except (OSError, ValueError):
             logger.warning(
-                f"Session {self.session_id}: can't read {path}", exc_info=True
+                f"Session {self.session_id}: can't read agent {agent_id}", exc_info=True
             )
             return None
-        return loaded if isinstance(loaded, dict) else None
+
+    def _read_agent(self, entry: dict[str, Any]) -> dict[str, Any]:
+        """An agent's saved state from its index entry: the head, plus the
+        committed part of its journal (format 3), or one whole file
+        (format 2). Raises OSError / ValueError if it can't be read."""
+        loaded = json.loads(_read_text(self.agents_dir / entry.get("file", "")))
+        if not isinstance(loaded, dict):
+            raise ValueError(f"{entry.get('file')} is not a JSON object")  # noqa: TRY004 -- one error type for every unreadable agent
+        journal = entry.get("journal")
+        if journal:
+            loaded["messages"] = read_journal(
+                self.agents_dir / journal,
+                int(entry.get("messages", 0)),
+                int(entry.get("journal_bytes", 0)),
+            )
+        return loaded
 
     @classmethod
     def load_latest(cls) -> Session | None:
@@ -384,8 +463,10 @@ class Session:
         keep working while it's written. Cancelling waits for the write in
         flight to finish before re-raising: a half-cancelled save must not
         overlap the next one."""
-        prepared = self._prepare()
         async with self._save_lock:
+            # Prepared once the previous save is written: what's appended to
+            # a journal follows on from what that one committed.
+            prepared = self._prepare()
             write = asyncio.ensure_future(asyncio.to_thread(self._write, prepared))
             cancelled = False
             while not write.done():
@@ -423,10 +504,14 @@ class Session:
         }
         fingerprints = self._fingerprints or {}
         index: dict[str, dict[str, Any]] = {}
-        files: list[tuple[str, str, Any]] = []  # (file name, json, fingerprint)
+        heads: list[tuple[str, str, str]] = []
+        digests: dict[str, str] = {}
+        journals: list[_JournalOp] = []
+        written: dict[str, Any] = {}
         for aid, agent in self.data.agents.items():
-            entry = {
-                "file": self.data.agent_index.get(aid, {}).get("file"),
+            prev = self.data.agent_index.get(aid) or {}
+            entry: dict[str, Any] = {
+                "file": prev.get("file"),
                 "name": agent.get("name", aid),
                 "role_type": agent.get("role_type", "?"),
                 "status": agent.get("status", "?"),
@@ -434,29 +519,82 @@ class Session:
                 "prompt_tokens": agent.get("prompt_tokens", 0),
                 "completion_tokens": agent.get("completion_tokens", 0),
             }
+            index[aid] = entry
             fp = fingerprints.get(aid)
-            unchanged = fp is not None and self._saved_fingerprints.get(aid) == fp
+            if (
+                fp is not None
+                and prev.get("file")
+                and self._saved_fingerprints.get(aid) == fp
+            ):
+                # Unchanged: its files stay as they are.
+                for key in ("journal", "messages", "journal_bytes"):
+                    if key in prev:
+                        entry[key] = prev[key]
+                continue
+            written[aid] = fp
+            head = {k: v for k, v in agent.items() if k != "messages"}
+            head_text = json.dumps(head, default=str)
+            digest = hashlib.sha256(head_text.encode("utf-8")).hexdigest()
+            digests[aid] = digest
             if not (
-                unchanged
-                and entry["file"]
-                and (self.agents_dir / entry["file"]).exists()
+                prev.get("file")
+                and prev.get("journal")
+                and self._head_digests.get(aid) == digest
             ):
                 entry["file"] = agent_file_name(aid, generation)
-                files.append((entry["file"], json.dumps(agent, default=str), fp))
-            index[aid] = entry
-        self.data.agent_index = index
+                heads.append((entry["file"], head_text, aid))
+            op = self._journal_op(aid, agent.get("messages") or [], generation)
+            entry["journal"] = op.name
+            journals.append(op)
         self.data.state_format = STATE_FORMAT
         state = {
             f.name: getattr(self.data, f.name)
             for f in fields(SessionData)
-            if f.name != "agents"
+            if f.name not in ("agents", "agent_index")
         }
-        state["agents"] = {}
         return _PreparedSave(
             generation=generation,
-            files=files,
-            ids={entry["file"]: aid for aid, entry in index.items()},
-            state=json.dumps(state, indent=2, default=str),
+            heads=heads,
+            head_digests=digests,
+            journals=journals,
+            index=index,
+            fingerprints=written,
+            state=json.dumps(state, default=str),
+        )
+
+    def _journal_op(self, aid: str, history: list[Any], generation: int) -> _JournalOp:
+        """What to write of `history`: the messages after the committed ones,
+        if the history only grew since; all of it into a new journal if it
+        was replaced or edited."""
+        cur = self._journals.get(aid)
+        grew = (
+            cur is not None
+            and cur.history is history
+            and cur.count <= len(history)
+            and (cur.count == 0 or history[cur.count - 1] is cur.last)
+        )
+        if grew:
+            assert cur is not None
+            name, start, base_bytes, new_file = cur.name, cur.count, cur.nbytes, False
+        else:
+            name, start, base_bytes, new_file = (
+                journal_file_name(aid, generation),
+                0,
+                0,
+                True,
+            )
+        lines = [
+            (json.dumps(m, default=str) + "\n").encode("utf-8") for m in history[start:]
+        ]
+        return _JournalOp(
+            aid=aid,
+            name=name,
+            new_file=new_file,
+            base_count=start,
+            base_bytes=base_bytes,
+            lines=lines,
+            history=history,
+            last=history[-1] if history else None,
         )
 
     def _write(self, prepared: _PreparedSave) -> None:
@@ -467,27 +605,69 @@ class Session:
                 return
             self.root_dir.mkdir(parents=True, exist_ok=True)
             self.agents_dir.mkdir(parents=True, exist_ok=True)
+            index = prepared.index
+            committed: dict[str, _Journal] = {}
 
-            def write_one(item: tuple[str, str, Any]) -> None:
+            def write_head(item: tuple[str, str, str]) -> None:
                 _atomic_write_text(self.agents_dir / item[0], item[1])
 
-            # In parallel: each write waits on its own fsync. New names
-            # only, so nothing a reader has open is replaced.
-            if len(prepared.files) > 1:
+            def write_journal(op: _JournalOp) -> None:
+                j = self._apply_journal_op(op)
+                if j is not None:
+                    committed[op.aid] = j
+
+            # In parallel: each write waits on its own fsync. Heads only
+            # ever get new names, journals only grow past what's committed,
+            # so nothing a reader has open changes under it.
+            jobs: list[Callable[[], None]] = [
+                *(functools.partial(write_head, h) for h in prepared.heads),
+                *(functools.partial(write_journal, op) for op in prepared.journals),
+            ]
+            if len(jobs) > 1:
                 with ThreadPoolExecutor(
                     max_workers=8, thread_name_prefix="save"
                 ) as pool:
-                    list(pool.map(write_one, prepared.files))
-            elif prepared.files:
-                write_one(prepared.files[0])
+                    for future in [pool.submit(job) for job in jobs]:
+                        future.result()
+            elif jobs:
+                jobs[0]()
+            for op in prepared.journals:
+                j = committed.get(op.aid) or self._journals.get(op.aid)
+                if j is None:
+                    raise OSError(f"no journal for agent {op.aid}")
+                index[op.aid].update(
+                    journal=j.name, messages=j.count, journal_bytes=j.nbytes
+                )
             _fsync_dir(self.agents_dir)
+            state = json.loads(prepared.state)
+            state["agent_index"] = index
+            state["agents"] = {}
             # The commit point: until this lands, the previous state.json
             # and the files it names are untouched.
-            _atomic_write_text(self.state_path, prepared.state)
+            _atomic_write_text(
+                self.state_path, json.dumps(state, indent=2, default=str)
+            )
             _fsync_dir(self.root_dir)
             self._written_generation = prepared.generation
-            for stale in self.agents_dir.glob("*.json"):
-                if stale.name not in prepared.ids:
+            self.data.agent_index = index
+            self._journals = {
+                aid: j
+                for aid, j in {**self._journals, **committed}.items()
+                if aid in index
+            }
+            self._head_digests = {
+                aid: d
+                for aid, d in {**self._head_digests, **prepared.head_digests}.items()
+                if aid in index
+            }
+            referenced = {e.get("file") for e in index.values()} | {
+                e.get("journal") for e in index.values()
+            }
+            for stale in self.agents_dir.iterdir():
+                if (
+                    stale.suffix in (".json", JOURNAL_SUFFIX)
+                    and stale.name not in referenced
+                ):
                     try:
                         stale.unlink()
                     except OSError:
@@ -495,13 +675,61 @@ class Session:
                         # tries again.
                         logger.debug(f"could not remove {stale}", exc_info=True)
             saved = dict(self._saved_fingerprints)
-            for name, _text, fp in prepared.files:
-                aid = prepared.ids.get(name)
-                if aid is not None and fp is not None:
+            for aid, fp in prepared.fingerprints.items():
+                # (Not an agent whose journal this save had to leave as it was.)
+                if fp is not None and aid in committed:
                     saved[aid] = fp
             self._saved_fingerprints = {
-                aid: fp for aid, fp in saved.items() if aid in prepared.ids.values()
+                aid: fp for aid, fp in saved.items() if aid in index
             }
+
+    def _apply_journal_op(self, op: _JournalOp) -> _Journal | None:
+        """Write one agent's new messages; returns its journal as it will
+        be once this save commits, or None to keep the committed one (the op
+        was prepared against a journal another save has since moved past)."""
+        lines, base_count, base_bytes = op.lines, op.base_count, op.base_bytes
+        path = self.agents_dir / op.name
+        if op.new_file:
+            payload = b"".join(lines)
+            with open(path, "wb") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            return _Journal(op.name, len(lines), len(payload), op.history, op.last)
+        cur = self._journals.get(op.aid)
+        if cur is None or cur.name != op.name:
+            return None
+        if cur.count > base_count:
+            # (A blocking save() overlapping an async one.) Some of these
+            # are written already -- the same messages, in the same bytes.
+            if cur.count >= base_count + len(lines):
+                return None
+            lines = lines[cur.count - base_count :]
+            base_count, base_bytes = cur.count, cur.nbytes
+        payload = b"".join(lines)
+
+        def append() -> None:
+            with open(path, "r+b") as f:
+                size = f.seek(0, os.SEEK_END)
+                if size < base_bytes:
+                    # Shorter than committed: not ours to extend. The next
+                    # save starts a new journal.
+                    self._journals.pop(op.aid, None)
+                    raise OSError(f"{path} is shorter than its committed size")
+                f.truncate(base_bytes)  # a failed save's uncommitted tail
+                f.seek(base_bytes)
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+
+        _retry_on_windows(append)
+        return _Journal(
+            op.name,
+            base_count + len(lines),
+            base_bytes + len(payload),
+            op.history,
+            op.last,
+        )
 
     def snapshot_agents(
         self,
@@ -513,6 +741,61 @@ class Session:
         the last one; without them every agent is rewritten."""
         self.data.agents = agents
         self._fingerprints = fingerprints
+
+    def acquire_run_lock(self) -> None:
+        """Hold an OS lock on this session's lock file while this process
+        runs it: two processes running one session (`--resume` while
+        `--serve` has it) would overwrite each other's saves. The OS lets
+        go of it if the process dies, so a crash leaves no stale lock.
+        Raises RuntimeError if another process holds it."""
+        if self._lock_fd is not None:
+            return
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.root_dir / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            os.close(fd)
+            raise RuntimeError(
+                "that session is running in another TaskGenie process"
+            ) from e
+        self._lock_fd = fd
+
+    def release_run_lock(self) -> None:
+        fd, self._lock_fd = self._lock_fd, None
+        if fd is None:
+            return
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass  # closing the file releases it anyway
+        finally:
+            os.close(fd)
+
+    def has_unsaved_agents(self, agents: dict[str, Any]) -> bool:
+        """True if an agent (live `Agent` objects, by id) changed since the
+        last save, or joined or left."""
+        if set(agents) != set(self._saved_fingerprints):
+            return True
+        return any(
+            self._saved_fingerprints.get(aid) != a.save_fingerprint()
+            for aid, a in agents.items()
+        )
 
     def mark_agents_saved(self, fingerprints: dict[str, Any]) -> None:
         """The agents just loaded from disk are what's saved: don't rewrite
@@ -621,6 +904,26 @@ class Session:
         return "\n".join(out)
 
 
+def journal_file_name(agent_id: str, generation: int) -> str:
+    """An agent's history journal, started by save `generation`."""
+    return agent_file_name(agent_id, generation)[: -len(".json")] + JOURNAL_SUFFIX
+
+
+def read_journal(path: Path, count: int, nbytes: int) -> list[Any]:
+    """The committed messages of a journal: its first `nbytes` bytes, which
+    must hold `count` messages (anything after is a failed save's tail)."""
+    data = _retry_on_windows(lambda: _read_shared(path))
+    if len(data) < nbytes:
+        raise ValueError(f"{path.name} is shorter than its committed size")
+    lines = data[:nbytes].splitlines()
+    messages = [json.loads(line) for line in lines if line.strip()]
+    if len(messages) != count:
+        raise ValueError(
+            f"{path.name}: {len(messages)} messages committed, expected {count}"
+        )
+    return messages
+
+
 def agent_file_name(agent_id: str, generation: int) -> str:
     """The file an agent's state is written to by save `generation`. Agent
     ids carry a name the model chose (`hire`), so keep only safe characters
@@ -681,7 +984,7 @@ def _read_shared(path: Path) -> bytes:
         str(path), generic_read, share_all, None, open_existing, 0x80, None
     )
     if handle is None or handle == wintypes.HANDLE(-1).value:
-        code = ctypes.get_last_error() or ctypes.GetLastError()
+        code = ctypes.get_last_error() or ctypes.GetLastError()  # pylint: disable=no-member -- Windows-only
         if code in (2, 3):  # not found
             raise FileNotFoundError(2, "No such file or directory", str(path))
         if code == 5:
@@ -703,21 +1006,25 @@ def _atomic_write_json(path: Path, obj: Any, *, indent: int | None) -> None:
 
 def _atomic_write_text(path: Path, text: str) -> None:
     """Write `text` to `path` atomically (temp file + fsync + os.replace)."""
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write `data` to `path` atomically (temp file + fsync + os.replace)."""
     # Capture tmp_path the moment the temp file opens, so the cleanup below
     # also runs when the write itself fails.
     tmp_path: str | None = None
     consumed = False
     try:
         with tempfile.NamedTemporaryFile(
-            "w",
+            "wb",
             dir=path.parent,
             prefix=f".{path.stem}-",
-            suffix=".json.tmp",
+            suffix=".tmp",
             delete=False,
-            encoding="utf-8",
         ) as tmp:
             tmp_path = tmp.name
-            tmp.write(text)
+            tmp.write(data)
             tmp.flush()
             os.fsync(tmp.fileno())
         _retry_on_windows(lambda: os.replace(tmp_path, path))

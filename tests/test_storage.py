@@ -55,21 +55,37 @@ def test_only_changed_agents_are_rewritten(tmp_path: Path) -> None:
             snapshot(session, ceo)
             assert written == ["state.json"], "nothing changed: only the index"
             written.clear()
+            journals = {
+                aid: (session.agents_dir / e["journal"]).stat().st_size
+                for aid, e in session.data.agent_index.items()
+            }
             kids[2].messages.append({"role": "user", "content": "more work"})
             kids[4]._set_status("working")
             snapshot(session, ceo)
+            # W2's message is appended to its journal; W4's status is in its
+            # head, the only head rewritten. Nobody else's files are touched.
             assert sorted(written) == sorted(
                 [
-                    agent_file_name(kids[2].id, session.data.save_generation),
                     agent_file_name(kids[4].id, session.data.save_generation),
                     "state.json",
                 ]
             ), written
+            entry = session.data.agent_index[kids[2].id]
+            journal = (session.agents_dir / entry["journal"]).read_bytes()
+            assert entry["messages"] == len(kids[2].messages) == journal.count(b"\n")
+            assert b"more work" in journal.splitlines()[-1]
+            for aid, size in journals.items():
+                now = (
+                    (session.agents_dir / session.data.agent_index[aid]["journal"])
+                    .stat()
+                    .st_size
+                )
+                assert (now > size) == (aid == kids[2].id), aid
         finally:
             session_module._atomic_write_text = original
 
         state = json.loads(session.state_path.read_text(encoding="utf-8"))
-        assert state["state_format"] == 2 and state["agents"] == {}
+        assert state["state_format"] == 3 and state["agents"] == {}
         assert set(state["agent_index"]) == {ceo.id, *(k.id for k in kids)}
 
         # A fired-and-forgotten agent's file goes when it leaves the org.
@@ -143,7 +159,7 @@ def test_format_one_sessions_still_load_and_convert(tmp_path: Path) -> None:
         loaded.save()
         again = Session.load(session.session_id)
         assert (
-            again.data.state_format == 2 and again.data.agents[ceo.id]["name"] == "CEO"
+            again.data.state_format == 3 and again.data.agents[ceo.id]["name"] == "CEO"
         )
     print("[format_one_sessions_still_load_and_convert] OK")
 

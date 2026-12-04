@@ -34,7 +34,7 @@ from taskgenie.viewmodel import ViewModel
 from taskgenie.web.hub import CommandError, Connection, WebHub
 from taskgenie.web.security import parse_networks
 from taskgenie.web.server import WebApp, _list_files, _zip_dir
-from tests.helpers import quiet_console
+from tests.helpers import ThreadEvent, quiet_console
 from tests.test_review_full1 import _team
 from tests.test_review_rt4 import ScriptLLM, _install, reply, tc
 from tests.test_sessions import _wait_for
@@ -108,7 +108,7 @@ class _StuckTeamLLM:
     """The CEO hires and assigns a worker that never finishes (until released)."""
 
     def __init__(self) -> None:
-        self.release = asyncio.Event()
+        self.release = ThreadEvent()  # set here, awaited on the session's thread
         self.turns: dict[str, int] = {}
 
     async def model_name(self) -> str:
@@ -434,7 +434,7 @@ async def test_a_message_for_another_session_is_refused(tmp_path: Path) -> None:
         conn = Connection(None)  # type: ignore[arg-type]
         conn.session_id = "s-other"  # the tab just followed a new session
         try:
-            hub._chat_send(conn, {"text": "for the old one", "session_id": None})
+            await hub._chat_send(conn, {"text": "for the old one", "session_id": None})
             raise AssertionError("sent to the wrong session")
         except CommandError as e:
             assert "switched" in str(e)

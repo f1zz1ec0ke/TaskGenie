@@ -100,7 +100,7 @@ async def test_stop_at_a_question_saves_running_subordinates_as_interrupted(
             manager = SessionManager(
                 broker=broker, console=quiet_console(), options=RunOptions()
             )
-            task = manager.start_new("ask while working").task
+            started = manager.start_new("ask while working")
             try:
                 if how == "stop":
                     await _wait_for(
@@ -111,7 +111,7 @@ async def test_stop_at_a_question_saves_running_subordinates_as_interrupted(
                     code = await manager.shutdown()
                     assert code == 130, code
                 else:
-                    code = await asyncio.wait_for(task, 5)
+                    code = await asyncio.wait_for(started.wait(), 5)
                     assert code == 2, code
             finally:
                 await manager.shutdown()
@@ -164,7 +164,7 @@ async def test_actions_at_the_last_prompt_are_saved(tmp_path: Path) -> None:
         manager = SessionManager(
             broker=broker, console=quiet_console(), options=RunOptions()
         )
-        task = manager.start_new("quick team").task
+        started = manager.start_new("quick team")
         try:
             await _wait_for(
                 lambda: broker.pending is not None and broker.pending.kind == "followup"
@@ -173,7 +173,7 @@ async def test_actions_at_the_last_prompt_are_saved(tmp_path: Path) -> None:
             builder = next(a for a in org.agents.values() if a.name == "Builder")
             builder.fire_by_user("not needed any more")
             broker.reply(broker.pending.id, None)  # end the session
-            assert await asyncio.wait_for(task, 5) == 0
+            assert await asyncio.wait_for(started.wait(), 5) == 0
         finally:
             await manager.shutdown()
         assert _saved_status(manager.latest.session_id, "Builder") == "fired"
@@ -257,8 +257,8 @@ async def test_a_session_crash_is_reported_and_shutdown_survives(
             manager = SessionManager(
                 broker=None, console=quiet_console(), options=RunOptions(headless=True)
             )
-            task = manager.start_new("doomed").task
-            assert await asyncio.wait_for(task, 5) == 1
+            started = manager.start_new("doomed")
+            assert await asyncio.wait_for(started.wait(), 5) == 1
             assert await manager.shutdown() == 1, "no re-raise from a finished session"
             events = []
             while not queue.empty():

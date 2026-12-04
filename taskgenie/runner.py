@@ -15,35 +15,38 @@ with its id; the server can run several at once.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextvars
 import json
 import logging
-import shutil
 import sys
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from rich.console import Console
 from rich.text import Text
 
 from taskgenie import stats as stats_module
 from taskgenie import terminal
-from taskgenie.agent import Agent
+from taskgenie.agent import Agent, mail_mark
 from taskgenie.artifacts import render_markdown, write_final
 from taskgenie.config import CONFIG
 from taskgenie.event_logger import JSONLEventLogger
 from taskgenie.events import BUS, SESSION_ID, Event
 from taskgenie.interaction import FOLLOWUP_COMMANDS, PromptBroker
 from taskgenie.live import LIVE
+from taskgenie.llm import LLM
 from taskgenie.narrator import StoryNarrator
 from taskgenie.org import CURRENT_ORG, Org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
-from taskgenie.session import Session, _atomic_write_text
+from taskgenie.session import Session, _atomic_write_bytes, _atomic_write_text
 from taskgenie.tools.registry import REGISTRY
-from taskgenie.tools.work import is_link, walk_files
+from taskgenie.tools.work import is_link, walk_files, zip_workspace
 
 logger = logging.getLogger(__name__)
 
@@ -197,19 +200,20 @@ def write_project_readme(session: Session, report: str) -> Path | None:
     return readme
 
 
+# /export: the largest project zipped (the web UI's export has the same).
+EXPORT_LIMIT = 500 * 1024 * 1024
+
+
 def export_project(session: Session) -> Path:
-    """Zip the project directory next to it; returns the archive path."""
+    """Zip the project directory next to it; returns the archive path. The
+    same as the web UI's export: links aren't followed out of the workspace.
+    Blocking: call it in a thread."""
     project_dir = session.project_dir
     if not project_dir.exists() or not any(project_dir.iterdir()):
         raise FileNotFoundError("the project directory is empty, nothing to export")
-    return Path(
-        shutil.make_archive(
-            str(project_dir),
-            "zip",
-            root_dir=str(project_dir.parent),
-            base_dir=project_dir.name,
-        )
-    )
+    archive = project_dir.with_name(f"{project_dir.name}.zip")
+    _atomic_write_bytes(archive, zip_workspace(project_dir, EXPORT_LIMIT))
+    return archive
 
 
 async def cancel_tree_tasks(org: Org, timeout: float = 2.0) -> None:
@@ -270,6 +274,35 @@ async def reset_team(session: Session, ceo: Agent) -> int:
     )
     session.mark_reset(fired_count)
     return fired_count
+
+
+def _run_session_thread(
+    active: ActiveSession, main: Callable[[], Awaitable[int]]
+) -> None:
+    """A session's thread: its own event loop, running `main` to the end."""
+    code: int | None = None
+
+    async def guarded() -> int | None:
+        current = asyncio.current_task()
+        assert current is not None
+        active._claim_task(current)
+        try:
+            return await main()
+        finally:
+            await LLM.close_loop_client()
+
+    try:
+        with asyncio.Runner() as runner:
+            active.loop = runner.get_loop()
+            code = runner.run(guarded())
+    except asyncio.CancelledError:
+        code = None  # stopped before it could save (cancelled at once)
+    except BaseException:
+        logger.exception("session %s's thread failed", active.session_id)
+        code = None
+    finally:
+        if not active.finished.done():
+            active.finished.set_result(code)
 
 
 def activate(session: Session) -> Org:
@@ -392,8 +425,10 @@ def plan_resume(session: Session) -> ResumePlan:
         # doesn't have that turn's message yet (it stopped before the next
         # save), send it again rather than asking the user to "continue".
         ceo = session.data.agents.get(session.data.ceo_id or "") or {}
+        # Inside another message counts: a compaction keeps the latest
+        # instruction verbatim inside its summary message.
         if not any(
-            m.get("role") == "user" and m.get("content") == pending
+            m.get("role") == "user" and pending in str(m.get("content", ""))
             for m in ceo.get("messages", [])
         ):
             return ResumePlan(
@@ -487,6 +522,11 @@ class SessionRunner:
         """Drive the session until it ends. Returns the CLI exit code:
         0 done / ended, 1 error, 2 abandoned / needs input in headless mode,
         130 interrupted."""
+        autosave = (
+            asyncio.create_task(self._autosave(), name="autosave")
+            if CONFIG.autosave_seconds > 0
+            else None
+        )
         try:
             return await self._run(message, plan)
         except (KeyboardInterrupt, asyncio.CancelledError):
@@ -502,6 +542,9 @@ class SessionRunner:
                 emit_json_result("error", error="interrupted")
             return 130
         finally:
+            if autosave is not None:
+                autosave.cancel()
+                await asyncio.gather(autosave, return_exceptions=True)
             await cancel_tree_tasks(self.ceo.org)
             # Save once more now that nothing is running: subordinates that
             # were still working under a question/blocker pause are only
@@ -528,6 +571,9 @@ class SessionRunner:
 
         while True:
             result = await self._run_ceo(message)
+            # The question / blocker (if that's how the turn ended) is in the
+            # chat from here on: an answer is sent after this.
+            turn_ended_at = mail_mark()
             if result.kind in ("done", "standby", "error", "exhausted"):
                 # The turn's work is over: nothing in the team may keep
                 # running (a blocked manager's workers, say, after the CEO
@@ -588,7 +634,7 @@ class SessionRunner:
                 self.phase("asking")
                 # Typed in the chat after the question showed up but before
                 # this prompt opened (it waits for the save): the answer.
-                answer = self._take_parked_messages()
+                answer = self._take_parked_messages(since=turn_ended_at)
                 if answer is None:
                     answer = await self._ask(
                         "question",
@@ -620,7 +666,7 @@ class SessionRunner:
                         f"| needs: {result.needs or '(none)'}"
                     )
                 self.phase("blocked")
-                guidance = self._take_parked_messages()  # as for a question
+                guidance = self._take_parked_messages(since=turn_ended_at)
                 if guidance is None:
                     guidance = await self._ask(
                         "blocker",
@@ -673,30 +719,25 @@ class SessionRunner:
         self.session.data.pending_turn = message
         await self._save()
         ceo_task = asyncio.create_task(self.ceo.run(message), name="ceo")
-        autosave = (
-            asyncio.create_task(self._autosave(), name="autosave")
-            if CONFIG.autosave_seconds > 0
-            else None
-        )
         try:
             result = await ceo_task
             self.session.data.pending_turn = None  # its outcome is saved next
             return result
         finally:
-            if autosave is not None:
-                autosave.cancel()
-                await asyncio.gather(autosave, return_exceptions=True)
             if not ceo_task.done():
                 ceo_task.cancel()
                 await asyncio.gather(ceo_task, return_exceptions=True)
 
     async def _autosave(self) -> None:
-        """Save every TASKGENIE_AUTOSAVE_SECONDS while the CEO's turn runs.
+        """Save every TASKGENIE_AUTOSAVE_SECONDS for the session's whole
+        life when an agent changed: during a CEO turn, and while the CEO
+        waits on a question or blocker (its team keeps working then).
         Agents mid-turn load back as 'interrupted' with their open tool
         calls sealed (Agent.bulk_load), the same as after Ctrl+C."""
         while True:
             await asyncio.sleep(CONFIG.autosave_seconds)
-            await self._save()
+            if self.session.has_unsaved_agents(self.ceo.org.agents):
+                await self._save()
 
     async def _ask(self, kind: str, data: dict[str, Any]) -> str | None:
         assert self.broker is not None, "interactive prompt without a broker"
@@ -748,7 +789,9 @@ class SessionRunner:
         terminal.print_report(self.console, report)
         if stats is not None:
             self.console.print(stats_module.render_panel(stats))
-        terminal.print_workspace(self.console, self.session.project_dir)
+        await asyncio.to_thread(
+            terminal.print_workspace, self.console, self.session.project_dir
+        )
         if paths:
             terminal.print_artifacts(self.console, paths, readme)
         self.console.print(
@@ -796,7 +839,8 @@ class SessionRunner:
                 continue
             if text == "/export":
                 try:
-                    notice = f"/export: created {export_project(self.session)}"
+                    archive = await asyncio.to_thread(export_project, self.session)
+                    notice = f"/export: created {archive}"
                     self.notice(notice)
                 except (OSError, ValueError) as e:
                     notice = f"/export failed: {e}"
@@ -812,13 +856,20 @@ class SessionRunner:
                 continue
             return text
 
-    def _take_parked_messages(self) -> str | None:
+    def _take_parked_messages(self, since: int | None = None) -> str | None:
         """What the user sent the CEO between its turn ending and this
         prompt opening (it went to the CEO's inbox, the CEO wasn't
-        running): that's the follow-up they meant, not mail for later."""
+        running): that's the follow-up they meant, not mail for later.
+
+        `since` (a `mail_mark()`): only messages sent after it count. For a
+        question or a blocker that's when it was asked: something typed while
+        the CEO was still working ("how's it going?") isn't the answer -- it
+        stays mail, and the CEO reads it with the answer."""
 
         def typed(m: dict[str, Any]) -> bool:
-            return not m.get("from_id") and not m.get("notice")
+            if m.get("from_id") or m.get("notice"):
+                return False
+            return since is None or int(m.get("seq", 0)) > since
 
         mine = [m for m in self.ceo.inbox if typed(m)]
         if not mine:
@@ -832,9 +883,12 @@ class SessionRunner:
         """Ask the question / guidance / follow-up a resumed session is waiting
         on and build the CEO's next message. None = nothing to do."""
         if plan.kind == "replay":
-            # Nothing to ask: the interrupted turn's message is sent again.
+            # Nothing to ask: the interrupted turn's message is sent again
+            # (with, like every resume, who in the team was interrupted).
             self.notice("Resuming the turn that was interrupted, from its message.")
-            return str(plan.data["message"])
+            replayed = str(plan.data["message"])
+            note = interrupted_resume_note(self.ceo)
+            return f"{replayed}\n\n{note}" if note else replayed
         if self.options.headless:
             status = self.session.data.status
             if plan.kind == "question":
@@ -950,14 +1004,31 @@ class _ExitCode(Exception):
 # -- the manager -----------------------------------------------------------------------
 
 
+_T = TypeVar("_T")
+
+
 @dataclass(eq=False)
 class ActiveSession:
-    """A session this process is running (or just ran)."""
+    """A session this process is running (or just ran).
+
+    Each session runs on its own thread with its own event loop (`loop`):
+    a stall in one -- a big save, a slow tool -- doesn't hold up the others
+    or the web UI. Its agents live on that loop: code on another thread
+    reaches them through `call`, and learns it ended from `finished`."""
 
     session: Session
-    task: asyncio.Task[int] | None = None
+    task: asyncio.Task[int | None] | None = None  # on the session's loop
     org: Org | None = None  # set once the session's task has started
     ceo: Agent | None = None
+    loop: asyncio.AbstractEventLoop | None = None
+    # The session's context (its id, its org), for calls made into it.
+    context: contextvars.Context | None = None
+    # Its exit code (None: stopped, or crashed) once it has ended.
+    finished: concurrent.futures.Future[int | None] = field(
+        default_factory=concurrent.futures.Future
+    )
+    _cancel_requested: bool = False
+    _lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
     def session_id(self) -> str:
@@ -965,7 +1036,65 @@ class ActiveSession:
 
     @property
     def running(self) -> bool:
-        return self.task is not None and not self.task.done()
+        return not self.finished.done()
+
+    async def wait(self) -> int | None:
+        """Wait (on any loop) for the session to end; its exit code."""
+        # Shielded: cancelling this wait mustn't cancel `finished`.
+        return await asyncio.shield(asyncio.wrap_future(self.finished))
+
+    def cancel(self) -> None:
+        """Ask the session to stop (it saves itself), from any thread."""
+        with self._lock:
+            self._cancel_requested = True
+            task, loop = self.task, self.loop
+        if task is not None and loop is not None:
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass  # its loop has closed: it's over already
+
+    def _claim_task(self, task: asyncio.Task[Any]) -> None:
+        with self._lock:
+            self.task = task
+            cancel = self._cancel_requested
+        if cancel:
+            task.cancel()
+
+    async def call(self, fn: Callable[[], _T]) -> _T:
+        """Run `fn` on the session's loop, inside the session's context (its
+        events tagged, its org current), and return its result here. Raises
+        RuntimeError if the session isn't running."""
+        loop = self.loop
+        if loop is None or self.context is None or self.finished.done():
+            raise RuntimeError("This session isn't running.")
+        if loop is asyncio.get_running_loop():
+            return self.context.copy().run(fn)
+        result: concurrent.futures.Future[_T] = concurrent.futures.Future()
+
+        def run() -> None:
+            if not result.set_running_or_notify_cancel():
+                return
+            try:
+                result.set_result(fn())
+            except BaseException as e:  # noqa: BLE001 -- handed to the caller
+                result.set_exception(e)
+
+        try:
+            loop.call_soon_threadsafe(run, context=self.context.copy())
+        except RuntimeError as e:
+            raise RuntimeError("This session isn't running.") from e
+        answer = asyncio.wrap_future(result)
+        ended = asyncio.ensure_future(self.wait())
+        waiters: set[asyncio.Future[Any]] = {answer, ended}
+        try:
+            done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            ended.cancel()
+        if answer in done:
+            return answer.result()
+        answer.cancel()
+        raise RuntimeError("This session isn't running.")
 
 
 # (event, active): "starting" / "ended"
@@ -996,6 +1125,9 @@ class SessionManager:
         self._listeners: list[SessionListener] = []
         # Sessions whose files are being read for a resume (resume_async).
         self._resuming: set[str] = set()
+        # The loop the manager is used on (the UI's): listeners run there,
+        # whichever session's thread reports.
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     # -- looking up --------------------------------------------------------------
 
@@ -1003,7 +1135,8 @@ class SessionManager:
         return self.sessions.get(session_id) if session_id else None
 
     def running(self) -> list[ActiveSession]:
-        return [a for a in self.sessions.values() if a.running]
+        # (A copy first: listeners call this from sessions' threads.)
+        return [a for a in list(self.sessions.values()) if a.running]
 
     def is_running(self, session_id: str | None) -> bool:
         active = self.get(session_id)
@@ -1012,12 +1145,26 @@ class SessionManager:
     @property
     def busy(self) -> bool:
         """Whether any session is running."""
-        return any(a.running for a in self.sessions.values())
+        return any(a.running for a in list(self.sessions.values()))
 
     def add_listener(self, listener: SessionListener) -> None:
         self._listeners.append(listener)
 
     def _notify(self, event: str, active: ActiveSession) -> None:
+        loop = self._loop
+        try:
+            here: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            here = None
+        if loop is None or loop is here:
+            self._notify_now(event, active)
+            return
+        try:
+            loop.call_soon_threadsafe(self._notify_now, event, active)
+        except RuntimeError:
+            pass  # the UI's loop has closed: the process is exiting
+
+    def _notify_now(self, event: str, active: ActiveSession) -> None:
         for listener in list(self._listeners):
             try:
                 listener(event, active)
@@ -1107,12 +1254,19 @@ class SessionManager:
             [Org], Awaitable[tuple[Agent, str | None, ResumePlan | None]]
         ],
     ) -> ActiveSession:
+        # One process per session at a time (raises if another one has it).
+        session.acquire_run_lock()
         active = ActiveSession(session)
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
 
         async def main() -> int:
             # Fresh org, and every event from this task (and the tasks it
             # creates) tagged with this session's id.
             org = active.org = activate(session)
+            active.context = contextvars.copy_context()
             self._notify("starting", active)
             event_logger = JSONLEventLogger(
                 session.events_path, session_id=session.session_id
@@ -1145,6 +1299,7 @@ class SessionManager:
                     await narrator.stop()
                 await event_logger.stop()
                 LIVE.clear(org.agents)
+                session.release_run_lock()
                 self._notify("ended", active)
 
         # Forget finished sessions the moment a new one starts: their state
@@ -1152,9 +1307,14 @@ class SessionManager:
         for sid, old in list(self.sessions.items()):
             if not old.running:
                 del self.sessions[sid]
-        active.task = asyncio.create_task(main(), name=f"session-{session.session_id}")
         self.sessions[session.session_id] = active
         self.latest = active
+        threading.Thread(
+            target=_run_session_thread,
+            args=(active, main),
+            name=f"session-{session.session_id[-8:]}",
+            daemon=True,
+        ).start()
         return active
 
     def _crashed(self, session: Session, exc: Exception) -> None:
@@ -1190,17 +1350,11 @@ class SessionManager:
     async def stop(self, session_id: str) -> int | None:
         """Stop one session (it saves itself). Returns its exit code."""
         active = self.get(session_id)
-        if active is None or active.task is None:
+        if active is None:
             return None
-        task = active.task
-        if task.done():
-            if task.cancelled() or task.exception() is not None:
-                return None
-            return task.result()
-        task.cancel()
-        results = await asyncio.gather(task, return_exceptions=True)
-        result = results[0]
-        return result if isinstance(result, int) else None
+        if active.running:
+            active.cancel()
+        return await active.wait()
 
     async def shutdown(self) -> int | None:
         """Stop every session. Returns the exit code of the latest one."""

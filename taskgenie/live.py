@@ -13,11 +13,16 @@ matter (spawns, status changes) and bloat the log. Instead:
     needs it -- in practice only browsers watching that agent.
   - Nothing here is persisted: once the reply is complete it lands in the
     agent's message history and the normal events, as before.
+
+Sessions run on their own threads: the buffers are under a lock, and
+listeners are called on the producing session's thread (they hand off to
+their own loop).
 """
 
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -81,49 +86,59 @@ class LiveHub:
     def __init__(self) -> None:
         self._gens: dict[str, Generation] = {}
         self._listeners: list[LiveListener] = []
+        self._lock = threading.Lock()
 
     # -- producer side (Agent._run_loop) --------------------------------
 
     def begin(self, agent_id: str, agent_name: str) -> None:
-        self._gens[agent_id] = Generation(agent_id=agent_id, agent_name=agent_name)
+        with self._lock:
+            self._gens[agent_id] = Generation(agent_id=agent_id, agent_name=agent_name)
         self._notify(agent_id, {"type": "begin", "agent_name": agent_name})
 
     def delta(self, agent_id: str, delta: dict[str, Any]) -> None:
-        gen = self._gens.get(agent_id)
-        if gen is None:
-            return  # begin() not called (or already ended); drop stragglers
-        gen.apply(delta)
+        with self._lock:
+            gen = self._gens.get(agent_id)
+            if gen is None:
+                return  # begin() not called (or already ended); drop stragglers
+            gen.apply(delta)
         self._notify(agent_id, delta)
 
     def end(self, agent_id: str) -> None:
-        if self._gens.pop(agent_id, None) is not None:
+        with self._lock:
+            ended = self._gens.pop(agent_id, None) is not None
+        if ended:
             self._notify(agent_id, {"type": "end"})
 
     # -- consumer side (web server) -------------------------------------
 
     def snapshot(self, agent_id: str) -> dict[str, Any] | None:
-        gen = self._gens.get(agent_id)
-        return gen.snapshot() if gen is not None else None
+        with self._lock:
+            gen = self._gens.get(agent_id)
+            return gen.snapshot() if gen is not None else None
 
     def active(self) -> list[str]:
         """Ids of agents currently waiting on / receiving an LLM reply."""
-        return list(self._gens)
+        with self._lock:
+            return list(self._gens)
 
     def add_listener(self, listener: LiveListener) -> None:
-        self._listeners.append(listener)
+        with self._lock:
+            self._listeners = [*self._listeners, listener]
 
     def remove_listener(self, listener: LiveListener) -> None:
-        if listener in self._listeners:
-            self._listeners.remove(listener)
+        with self._lock:
+            self._listeners = [x for x in self._listeners if x is not listener]
 
     def clear(self, agent_ids: Iterable[str] | None = None) -> None:
         """Forget the buffers of `agent_ids` (a session ended), or every
         buffer. Listeners stay."""
-        for agent_id in list(self._gens if agent_ids is None else agent_ids):
+        with self._lock:
+            ids = list(self._gens if agent_ids is None else agent_ids)
+        for agent_id in ids:
             self.end(agent_id)
 
     def _notify(self, agent_id: str, delta: dict[str, Any]) -> None:
-        for listener in list(self._listeners):
+        for listener in self._listeners:  # (replaced, never changed in place)
             try:
                 listener(agent_id, delta)
             except Exception:

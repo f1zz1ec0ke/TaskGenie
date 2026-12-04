@@ -72,7 +72,10 @@ async def _main(
             _wire_terminal(console, manager, broker, urls)
         if serve:
             if resume is not None:
-                manager.resume(resume or None)
+                try:
+                    manager.resume(resume or None)
+                except (FileNotFoundError, ValueError, RuntimeError) as e:
+                    console.print(Text(f"Not resumed: {e}", style="red"))
             terminal.print_banner(
                 console,
                 title="TaskGenie server",
@@ -112,8 +115,9 @@ async def _main(
             else:
                 assert task is not None
                 active = manager.start_new(task, project=project)
-        except (FileNotFoundError, ValueError) as e:
-            console.print(f"[red]{e}[/]")
+        except (FileNotFoundError, ValueError, RuntimeError) as e:
+            # (RuntimeError: the session runs in another process, or here.)
+            console.print(Text(str(e), style="red"))
             if json_output:
                 from taskgenie.runner import emit_json_result
 
@@ -139,8 +143,8 @@ async def _main(
                 from taskgenie.web.server import open_browser as _open
 
                 await _open(urls[0])
-        assert active.task is not None
-        return await active.task
+        code = await active.wait()
+        return 1 if code is None else code
     finally:
         await manager.shutdown()
         await printer.stop()
@@ -469,7 +473,7 @@ def cli() -> None:
         action="store_true",
         help=(
             "Run the web server persistently. Start, resume, watch and replay "
-            "sessions from the browser (one session runs at a time)."
+            "sessions from the browser (up to TASKGENIE_MAX_SESSIONS run at once)."
         ),
     )
     parser.add_argument(

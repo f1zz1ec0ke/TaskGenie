@@ -417,6 +417,8 @@ async def _summary_by_archivist(
             lane="system",
             agent_id=agent_id,
             label=f"Archivist for {target_name}",
+            # Its own cache: this prompt isn't the agent's.
+            conversation=f"{agent_id}/archivist" if agent_id else "archivist",
         )
 
     # First attempt: every message in full, so the archivist can keep what

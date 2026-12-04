@@ -22,12 +22,13 @@ import asyncio
 import contextlib
 import json
 import logging
+import threading
 from typing import Any
 
 from aiohttp import web
 
 from taskgenie.agent import Agent
-from taskgenie.events import BUS, SESSION_ID, Event
+from taskgenie.events import BUS, Event
 from taskgenie.interaction import FOLLOWUP_COMMANDS, PromptBroker
 from taskgenie.live import LIVE
 from taskgenie.llm import LLM
@@ -56,10 +57,10 @@ def coalesce_deltas(deltas: list[dict[str, Any]]) -> list[dict[str, Any]]:
     message entry, not hundreds."""
     out: list[dict[str, Any]] = []
     for d in deltas:
-        prev = out[-1] if out else None
+        prev: dict[str, Any] = out[-1] if out else {}
         kind = d.get("type")
         if (
-            prev is not None
+            prev
             and kind in ("content", "reasoning", "tool_args")
             and prev.get("type") == kind
             and prev.get("index") == d.get("index")
@@ -140,6 +141,9 @@ class WebHub:
         self._queue: asyncio.Queue[Event] | None = None
         self._dropped_seen = 0
         self._live_state: dict[str, bool] = {}
+        # Live tokens arrive on the sessions' threads: they're buffered
+        # (per connection, and _live_state) under this lock.
+        self._live_lock = threading.Lock()
         self._resync_all = False
         self._sessions_changed = False
         self._tasks: list[asyncio.Task[None]] = []
@@ -319,14 +323,17 @@ class WebHub:
         self._sched_changed = True
 
     def _on_live(self, agent_id: str, delta: dict[str, Any]) -> None:
+        """A streamed piece, on the producing session's thread: buffered for
+        the next flush (on the UI's loop)."""
         kind = delta.get("type")
-        if kind == "begin":
-            self._live_state[agent_id] = True
-        elif kind == "end":
-            self._live_state[agent_id] = False
-        for conn in self.conns:
-            if conn.watching == agent_id:
-                conn.live.append(delta)
+        with self._live_lock:
+            if kind == "begin":
+                self._live_state[agent_id] = True
+            elif kind == "end":
+                self._live_state[agent_id] = False
+            for conn in list(self.conns):
+                if conn.watching == agent_id:
+                    conn.live.append(delta)
 
     # -- pushing ---------------------------------------------------------------
 
@@ -358,7 +365,11 @@ class WebHub:
         if running_sig != self._running_sig:
             self._running_sig = running_sig
             self._sessions_changed = True
-        live_state, self._live_state = self._live_state, {}
+        with self._live_lock:
+            live_state, self._live_state = self._live_state, {}
+            live = {conn: conn.live for conn in self.conns if conn.live}
+            for conn in live:
+                conn.live = []
         sessions_changed, self._sessions_changed = self._sessions_changed, False
         sched: dict[str, Any] | None = None
         if self._sched_changed:
@@ -371,7 +382,6 @@ class WebHub:
                 if conn.session_id not in snapshots:
                     snapshots[conn.session_id] = self.snapshot_message(conn.session_id)
                 conn.send(self._snapshot_for(conn, snapshots[conn.session_id]))
-                conn.live = []
                 if conn.watching:
                     self._send_watch_state(conn)
             else:
@@ -393,15 +403,15 @@ class WebHub:
                     )
                 if live_state:
                     conn.send({"t": "live_state", "states": live_state})
-                if conn.live and conn.watching:
+                pending = live.get(conn)
+                if pending and conn.watching:
                     conn.send(
                         {
                             "t": "live",
                             "agent_id": conn.watching,
-                            "deltas": coalesce_deltas(conn.live),
+                            "deltas": coalesce_deltas(pending),
                         }
                     )
-                    conn.live = []
                 if sched is not None:
                     conn.send(sched)  # (a snapshot already carries it)
             if sessions_changed:
@@ -444,8 +454,9 @@ class WebHub:
             # Safety net for agents whose spawn events we never saw. Their
             # changes stay queued: the next patch takes them to every other
             # browser too (an agent patch is an upsert, so the one getting
-            # this snapshot doesn't mind seeing them twice).
-            vm.seed_from_registry(active.org.agents)
+            # this snapshot doesn't mind seeing them twice). A copy: the
+            # session (another thread) may be hiring right now.
+            vm.seed_from_registry(dict(active.org.agents))
         return {
             "t": "snapshot",
             "server": self.server_state(),
@@ -521,8 +532,9 @@ class WebHub:
             # Same as on connect: the detail sent below already holds any
             # pending activity, which mustn't follow in the next patch too.
             self.flush()
-            conn.watching = aid if isinstance(aid, str) and aid else None
-            conn.live = []
+            with self._live_lock:
+                conn.watching = aid if isinstance(aid, str) and aid else None
+                conn.live = []
             self._send_watch_state(conn)
             return None
         if kind == "watch_session":
@@ -537,8 +549,9 @@ class WebHub:
             # Switch first, then flush: the flush sends this browser the new
             # session's snapshot (and everyone else what's pending).
             conn.session_id = sid
-            conn.watching = None
-            conn.live = []
+            with self._live_lock:
+                conn.watching = None
+                conn.live = []
             conn.needs_resync = True
             self.flush()
             return None
@@ -565,9 +578,9 @@ class WebHub:
             self.broker.reply(pending.id, command)
             return None
         if kind in ("agent_message", "agent_pause", "agent_resume", "agent_fire"):
-            return self._agent_command(conn, kind, msg)
+            return await self._agent_command(conn, kind, msg)
         if kind == "chat_send":
-            return self._chat_send(conn, msg)
+            return await self._chat_send(conn, msg)
         if kind == "start_session":
             self._require_serve()
             task = _text(msg.get("task"), "Describe the task first.")
@@ -608,7 +621,7 @@ class WebHub:
                 "sent. Check which conversation you're in and send it again."
             )
 
-    def _chat_send(self, conn: Connection, msg: dict[str, Any]) -> dict[str, Any]:
+    async def _chat_send(self, conn: Connection, msg: dict[str, Any]) -> dict[str, Any]:
         """What the user typed in the conversation, routed by the session's
         state: it answers the CEO's open question / blocker, or is the next
         follow-up between turns; mid-run it's a message to the CEO (which
@@ -626,11 +639,12 @@ class WebHub:
             return {"routed": prompt.kind}
         active = self.manager.get(sid)
         if active is not None and active.running and active.ceo is not None:
-            token = SESSION_ID.set(active.session_id)
+            ceo = active.ceo
             try:
-                delivery = active.ceo.post_user_message(text)
-            finally:
-                SESSION_ID.reset(token)
+                # On the session's loop: the CEO lives there.
+                delivery = await active.call(lambda: ceo.post_user_message(text))
+            except RuntimeError as e:
+                raise CommandError(str(e)) from e
             return {"routed": "message", "delivery": delivery}
         if sid is not None and self.view(sid) is not None:
             raise CommandError(
@@ -658,27 +672,30 @@ class WebHub:
                 "Starting or resuming sessions from the browser needs `taskgenie --serve`."
             )
 
-    def _agent_command(
+    async def _agent_command(
         self, conn: Connection, kind: str, msg: dict[str, Any]
     ) -> dict[str, Any] | None:
         active = self.manager.get(conn.session_id)
         if active is None or not active.running or active.org is None:
             raise CommandError("This session isn't running.")
+        org = active.org
         aid = msg.get("agent_id")
-        agent = active.org.agents.get(aid) if isinstance(aid, str) else None
-        if agent is None:
-            raise CommandError("That agent isn't part of the running session.")
-        targets = _subtree(agent) if msg.get("subtree") else [agent]
-        # Run inside the session's context so the events this causes are
-        # tagged with its id like the agents' own.
-        token = SESSION_ID.set(active.session_id)
-        try:
+        text = ""
+        if kind == "agent_message":
+            text = _text(msg.get("text"), "The message is empty.")
+            if len(text) > MAX_MESSAGE_CHARS:
+                raise CommandError(
+                    f"Messages are limited to {MAX_MESSAGE_CHARS:,} characters."
+                )
+
+        def run() -> dict[str, Any]:
+            # On the session's loop (its agents live there), in its context:
+            # the events this causes are tagged with its id like the agents'.
+            agent = org.agents.get(aid) if isinstance(aid, str) else None
+            if agent is None:
+                raise CommandError("That agent isn't part of the running session.")
+            targets = _subtree(agent) if msg.get("subtree") else [agent]
             if kind == "agent_message":
-                text = _text(msg.get("text"), "The message is empty.")
-                if len(text) > MAX_MESSAGE_CHARS:
-                    raise CommandError(
-                        f"Messages are limited to {MAX_MESSAGE_CHARS:,} characters."
-                    )
                 return {"delivery": agent.post_user_message(text)}
             if kind == "agent_pause":
                 for a in targets:
@@ -692,8 +709,11 @@ class WebHub:
                 return {"result": agent.fire_by_user(str(msg.get("reason") or ""))}
             except ValueError as e:
                 raise CommandError(str(e)) from e
-        finally:
-            SESSION_ID.reset(token)
+
+        try:
+            return await active.call(run)
+        except RuntimeError as e:
+            raise CommandError(str(e)) from e
 
 
 def _info(session: Session) -> dict[str, Any]:

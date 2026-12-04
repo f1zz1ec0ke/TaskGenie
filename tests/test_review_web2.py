@@ -214,7 +214,9 @@ def test_a_crash_mid_save_leaves_the_last_save_whole(tmp_path: Path) -> None:
         snapshot(session, ceo)
         loaded = Session.load(session.session_id)
         assert hire.id in loaded.data.agents
-        referenced = {e["file"] for e in loaded.data.agent_index.values()}
+        referenced = {e["file"] for e in loaded.data.agent_index.values()} | {
+            e["journal"] for e in loaded.data.agent_index.values()
+        }
         assert {p.name for p in session.agents_dir.iterdir()} == referenced
     print("[a_crash_mid_save_leaves_the_last_save_whole] OK")
 

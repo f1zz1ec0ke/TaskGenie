@@ -476,7 +476,8 @@ class ViewModel:
             view.waiting_on = []  # stopped (fired, interrupted...) mid-wait
         if "task" in data:
             view.task = data["task"]
-            self._activity(view, "task", trunc(data["task"], 200), event.ts)
+            if not data.get("restored"):  # (back to its task after a reply)
+                self._activity(view, "task", trunc(data["task"], 200), event.ts)
         if view.status == "error" and data.get("error"):
             view.last_error = str(data["error"])
         self._touch(view, event.ts)

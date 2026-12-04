@@ -31,6 +31,9 @@ class MCPClient:
         self._registered_tools: list[str] = []
         self._connect_errors: dict[str, str] = {}
         self._closed = False
+        # The loop the servers' connections belong to (the UI's). Agents
+        # call from their sessions' threads: their calls run here.
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     @classmethod
     async def from_config(cls, config_path: str | Path) -> MCPClient:
@@ -56,6 +59,7 @@ class MCPClient:
         return dict(self._connect_errors)
 
     async def _connect_all(self, servers: dict[str, Any]) -> None:
+        self._loop = asyncio.get_running_loop()
         await self._stack.__aenter__()
         for name, spec in servers.items():
             if name.startswith("_") or not isinstance(spec, dict):
@@ -111,7 +115,7 @@ class MCPClient:
         }
 
         async def dispatcher(agent: Any, args: dict[str, Any]) -> str:
-            return await self._call_tool(server_name, original_name, args)
+            return await self._call_on_own_loop(server_name, original_name, args)
 
         REGISTRY.register(
             schema,
@@ -121,6 +125,23 @@ class MCPClient:
             dispatcher=dispatcher,
         )
         self._registered_tools.append(registered_name)
+
+    async def _call_on_own_loop(
+        self, server_name: str, original_name: str, args: dict[str, Any]
+    ) -> str:
+        """`_call_tool` on the loop the server's connection lives on (the
+        caller is usually a session's thread). Cancelling the caller
+        cancels the call."""
+        loop = self._loop
+        if loop is None or loop is asyncio.get_running_loop():
+            return await self._call_tool(server_name, original_name, args)
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                self._call_tool(server_name, original_name, args), loop
+            )
+        except RuntimeError:
+            return f"[MCP_ERROR] {server_name} is shut down"
+        return await asyncio.wrap_future(future)
 
     async def _call_tool(
         self, server_name: str, original_name: str, args: dict[str, Any]

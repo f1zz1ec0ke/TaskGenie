@@ -77,7 +77,7 @@ async def _rehearse(
         started = time.monotonic()
         try:
             active = manager.start_new("Rehearse the whole company")
-            code = await asyncio.wait_for(active.task, 240)
+            code = await asyncio.wait_for(active.wait(), 240)
         finally:
             await manager.shutdown()
             archivist_module.LLM = saved_archivist
