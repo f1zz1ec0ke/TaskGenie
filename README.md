@@ -265,6 +265,4 @@ Everything listed above is implemented and tested. See
 **Known limitations**: agents interrupted by a restart are not resumed
 automatically -- the CEO is told who was interrupted and re-assigns them;
 bus queues drop oldest on overflow (the web UI resyncs when that
-happens); MCP uses stdio transport only. The scripted demo model can't
-show self-compaction succeeding: its agents never build a long enough
-history.
+happens); MCP uses stdio transport only.
