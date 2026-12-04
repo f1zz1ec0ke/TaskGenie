@@ -1157,7 +1157,15 @@ def _copy_to_workspace_io(agent: Any, args: dict[str, Any]) -> str:
 
 
 async def _copy_from_workspace(agent: Any, args: dict[str, Any]) -> str:
-    return await asyncio.to_thread(_copy_from_workspace_io, agent, args)
+    result = await asyncio.to_thread(_copy_from_workspace_io, agent, args)
+    if result.startswith("copied "):
+        # Recorded as _read_workspace does (here, on the agent's loop), so a
+        # later copy_to_workspace(mode='overwrite') back to the same path
+        # gets the lost-update warning.
+        paths = getattr(agent, "read_workspace_paths", None)
+        if paths is not None:
+            paths.add(_normalize_workspace_path(args["workspace_path"]))
+    return result
 
 
 def _copy_from_workspace_io(agent: Any, args: dict[str, Any]) -> str:
@@ -1200,13 +1208,6 @@ def _copy_from_workspace_io(agent: Any, args: dict[str, Any]) -> str:
             os.close(dst_fd)
     finally:
         os.close(src_fd)
-
-    # Record the workspace source path the same way _read_workspace does
-    # so a subsequent copy_to_workspace(mode='overwrite') back to the
-    # same path triggers the lost-update warning.
-    paths = getattr(agent, "read_workspace_paths", None)
-    if paths is not None:
-        paths.add(_normalize_workspace_path(workspace_rel))
 
     return (
         f"copied {total} bytes from workspace/{workspace_rel} to scratch/{scratch_rel}"

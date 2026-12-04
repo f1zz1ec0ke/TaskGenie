@@ -42,9 +42,11 @@ class MCPClient:
         if not path.exists():
             return client
         try:
-            raw = json.loads(path.read_text())
-        except json.JSONDecodeError as e:
-            client._connect_errors["<config>"] = f"invalid JSON: {e}"
+            # UTF-8, whatever the system's code page (cp1252 on most Windows
+            # machines would garble or refuse non-ASCII paths and values).
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as e:  # bad JSON, not UTF-8, unreadable
+            client._connect_errors["<config>"] = f"can't read {path}: {e}"
             return client
         servers = raw.get("mcpServers", {})
         await client._connect_all(servers)

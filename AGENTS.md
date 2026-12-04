@@ -202,6 +202,12 @@ Two storage zones per session:
   holds the GIL, and so every session's loop and the UI's, for hundreds
   of ms.
 
+- **An agent doesn't end its turn under someone answering it.**
+  `stand_by` / `complete` refuse (once) while an agent it messaged is
+  still working on the answer (`Agent._unanswered_refusal`): ending the
+  turn cancels them, and the answer would be lost. A reply run always
+  answers its sender, even if cancelled before its first step.
+
 - **Harness messages on the user's behalf are notices.** Post them with
   `post_user_message(..., notice=True)`: an untagged one is taken for
   something the user typed (their next follow-up, an answer).

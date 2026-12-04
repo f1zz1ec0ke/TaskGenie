@@ -23,6 +23,7 @@ import contextlib
 import json
 import logging
 import threading
+import time
 from typing import Any
 
 from aiohttp import web
@@ -50,6 +51,8 @@ KEEP_ENDED_VIEWS = 8
 # this much (checked every CHECKPOINT_INTERVAL seconds).
 CHECKPOINT_EVERY_BYTES = 4 * 1024 * 1024
 CHECKPOINT_INTERVAL = 60.0
+# Most often the model queue is pushed to browsers (seconds).
+SCHED_INTERVAL = 1.0
 
 
 def coalesce_deltas(deltas: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -149,6 +152,7 @@ class WebHub:
         self._tasks: list[asyncio.Task[None]] = []
         self.scheduler = scheduler or LLM.scheduler
         self._sched_changed = False
+        self._sched_sent = 0.0
         self._running_sig: tuple[tuple[str, str, bool], ...] = ()
         manager.add_listener(self._on_session)
         LIVE.add_listener(self._on_live)
@@ -321,6 +325,17 @@ class WebHub:
         except Exception:
             logger.warning("view model failed on %s", event.kind, exc_info=True)
 
+    def _sched_for_browsers(self) -> dict[str, Any]:
+        """The model queue as browsers use it: counts, the outage, and each
+        waiting request as [agent id, lane, seconds waited] (no labels --
+        300 queued agents were 33 KB per update)."""
+        snap = self.scheduler.snapshot()
+        snap["queue"] = [
+            [q["agent_id"], q["lane"], q["waited"]] for q in snap.get("queue", [])
+        ]
+        snap.pop("running_agents", None)
+        return snap
+
     def _on_sched(self) -> None:
         self._sched_changed = True
 
@@ -374,9 +389,13 @@ class WebHub:
                 conn.live = []
         sessions_changed, self._sessions_changed = self._sessions_changed, False
         sched: dict[str, Any] | None = None
-        if self._sched_changed:
+        # At most once a second: with hundreds of agents the queue changes
+        # many times a second, and every browser gets each change.
+        now = time.monotonic()
+        if self._sched_changed and now - self._sched_sent >= SCHED_INTERVAL:
             self._sched_changed = False
-            sched = {"t": "sched", "sched": self.scheduler.snapshot()}
+            self._sched_sent = now
+            sched = {"t": "sched", "sched": self._sched_for_browsers()}
         snapshots: dict[str | None, dict[str, Any]] = {}
         for conn in list(self.conns):
             if resync_all or conn.needs_resync:
@@ -484,7 +503,7 @@ class WebHub:
             "server": self.server_state(),
             "session": vm.snapshot() if vm is not None else None,
             "live": LIVE.active(),
-            "sched": self.scheduler.snapshot(),
+            "sched": self._sched_for_browsers(),
         }
 
     def _send_watch_state(self, conn: Connection) -> None:
@@ -597,7 +616,11 @@ class WebHub:
             pending = self.broker.pending_for(conn.session_id)
             if pending is None or pending.kind != "followup":
                 raise CommandError(f"{command} is only available between turns.")
-            self.broker.reply(pending.id, command)
+            if not self.broker.reply(pending.id, command):
+                raise CommandError(
+                    f"{command} wasn't run: the session was just given its next "
+                    "step from somewhere else."
+                )
             return None
         if kind in ("agent_message", "agent_pause", "agent_resume", "agent_fire"):
             return await self._agent_command(conn, kind, msg)
@@ -656,10 +679,18 @@ class WebHub:
             )
         sid = conn.session_id
         prompt = self.broker.pending_for(sid) if sid else None
-        if prompt is not None:
-            self.broker.reply(prompt.id, text)
+        # (If another device answered it a moment ago, this one isn't the
+        # answer any more: it goes to the CEO as a message below.)
+        if prompt is not None and self.broker.reply(prompt.id, text):
             return {"routed": prompt.kind}
         active = self.manager.get(sid)
+        if prompt is not None and (
+            active is None or not active.running or active.ceo is None
+        ):
+            raise CommandError(
+                "That was just answered from another device, so your message "
+                "wasn't sent. Send it again."
+            )
         if active is not None and active.running and active.ceo is not None:
             ceo = active.ceo
             try:

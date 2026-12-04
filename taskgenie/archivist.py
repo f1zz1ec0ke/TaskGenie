@@ -444,6 +444,10 @@ async def _summary_in_context(
     raise _NoSummary("the agent called a tool or replied empty, twice")
 
 
+def _discard(_delta: dict[str, Any]) -> None:
+    pass
+
+
 async def _summary_by_archivist(
     target_name: str, messages: list[dict[str, Any]], plan: _Plan, agent_id: str | None
 ) -> str:
@@ -476,6 +480,10 @@ async def _summary_by_archivist(
             lane="system",
             agent_id=agent_id,
             label=f"Archivist for {target_name}",
+            # Streamed (the pieces are dropped): the request timeout then
+            # applies between pieces, not to a whole summary of a huge
+            # history read cold.
+            on_delta=_discard,
             # Its own cache: this prompt isn't the agent's.
             conversation=f"{agent_id}/archivist" if agent_id else "archivist",
         )

@@ -189,11 +189,14 @@ async def test_browsers_watch_one_session_each(tmp_path: Path) -> None:
             assert starter_conn.session_id == second.session_id, "shows what it started"
 
             # The follower switches back to the first session explicitly.
+            # (Its backlog first: a snapshot of the second session may still
+            # be queued when both started within one flush.)
+            await _ws_messages(follower, 0.3)
             await follower.send_json(
                 {"t": "watch_session", "session_id": first.session_id, "id": 3}
             )
             seen = await _ws_messages(follower, 0.6)
-            snap = next(m for m in seen if m["t"] == "snapshot")
+            snap = [m for m in seen if m["t"] == "snapshot"][-1]
             assert snap["session"]["session_id"] == first.session_id
             names = {a["name"] for a in snap["session"]["agents"].values()}
             assert names == {"CEO", "Builder"}

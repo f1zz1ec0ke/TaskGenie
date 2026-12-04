@@ -221,6 +221,10 @@ class SessionData:
     # saved before the turn starts, so a crash during it can't lose what
     # the user asked for (see runner.plan_resume).
     pending_turn: str | None = None
+    # sha256 of the README.md TaskGenie last wrote into the project: the
+    # next report replaces it only while it's unchanged (a README a worker
+    # wrote is a deliverable).
+    readme_digest: str | None = None
 
     def add_history(self, entry: HistoryEntry) -> None:
         self.history.append(asdict(entry))

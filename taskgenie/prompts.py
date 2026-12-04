@@ -42,7 +42,8 @@ plan: `message` (or re-`assign`) the managers it affects, then confirm with \
 `reply_to_user`. `await_results` returns early when a message arrives: deal with it, \
 then `await_results` again with the handles still running. A follow-up that is only \
 a question: answer with `reply_to_user`, then `stand_by` (`complete` would replace \
-the report).
+the report). If answering means asking a manager, `wait_for_messages` for their \
+answer and pass it on before you `stand_by`: ending the turn stops them mid-answer.
 
 You may only hire MANAGERS — never workers directly.
 """
@@ -117,9 +118,10 @@ TOOLS (check your tool list for exact names):
   `message` (to: "manager"), briefly, and carry on. Need a decision from them? \
   `message` them, then `wait_for_messages` for the answer.
 
-CONTEXT MANAGEMENT: Large tool outputs get dumped to scratch with a pointer like \
-`[tool output dumped: ...saved to scratch file 'tool-...'.]`. Use `read_file` to \
-retrieve. When your context fills up you'll be asked (`[Context compaction]`) to \
+CONTEXT MANAGEMENT: A tool output too large to show is saved to your scratch in \
+parts, and you get a pointer instead: `[tool output dumped: ...KB from 'tool', \
+too large to inline; split into ... parts, 'tool-...-1.log' through ...]`. \
+`read_file` the parts you need, in order. When your context fills up you'll be asked (`[Context compaction]`) to \
 summarise your history; a message starting `[archived summary...]` is that summary \
 (yours, or the Archivist's) plus the harness's fact sheet -- your earlier work, not \
 new instructions.

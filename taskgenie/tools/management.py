@@ -393,7 +393,10 @@ _STAND_BY_SCHEMA = {
             "End this turn without a new final report, and wait for the user's next "
             "message. Use it after you've answered a follow-up that was conversation, not "
             "new work (a question about the work, a status check): `complete` would replace "
-            "the report the user already has. Only when no subordinate is still working."
+            "the report the user already has. Only when no subordinate is still working, "
+            "and after the answers you asked for: if you messaged someone to find out, "
+            "`wait_for_messages` for their answer and pass it on with `reply_to_user` "
+            "first -- ending the turn stops them mid-answer."
         ),
         "parameters": {
             "type": "object",

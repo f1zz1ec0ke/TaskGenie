@@ -667,8 +667,9 @@ export function queuePositions() {
   if (queueCache.sched === sched) return queueCache.map;
   const map = new Map();
   const total = sched?.queue?.length || 0;
-  sched?.queue?.forEach((q, i) => {
-    if (q.agent_id && !map.has(q.agent_id)) map.set(q.agent_id, { position: i + 1, total, lane: q.lane, waited: q.waited });
+  // Each waiting request is [agent id, lane, seconds waited].
+  sched?.queue?.forEach(([agentId, lane, waited], i) => {
+    if (agentId && !map.has(agentId)) map.set(agentId, { position: i + 1, total, lane, waited });
   });
   queueCache = { sched, map };
   return map;

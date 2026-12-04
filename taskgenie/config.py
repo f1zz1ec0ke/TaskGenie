@@ -85,6 +85,9 @@ class Config:
     temperature: float = _env_float("TASKGENIE_TEMPERATURE", 0.1)
     max_depth: int = _env_int("TASKGENIE_MAX_DEPTH", 8)
     max_turns_per_agent: int = _env_int("TASKGENIE_MAX_TURNS", 1000)
+    # Most agents (not counting fired ones) a session may have: a runaway
+    # hiring loop's limit. 0 = no limit (hundreds of agents is the point).
+    max_agents: int = _env_int("TASKGENIE_MAX_AGENTS", 0)
     # Requests in flight at the model server at once: set it to the
     # server's parallel slots. Everything beyond waits in TaskGenie's own
     # queue, which puts the CEO, managers and system calls first (see
@@ -123,6 +126,10 @@ class Config:
     # Seconds to wait for one model request (to the first streamed piece,
     # and between pieces). A 1M-token prompt read cold takes minutes.
     request_timeout_seconds: float = _env_float("TASKGENIE_REQUEST_TIMEOUT", 600.0)
+    # How long a model call keeps retrying while the server is down
+    # (restarting, reloading a model, out of memory) before its agent's run
+    # fails. Meanwhile one call at a time probes the server.
+    llm_retry_seconds: float = _env_float("TASKGENIE_LLM_RETRY_SECONDS", 600.0)
     dump_tool_output_above_bytes: int = _env_int("TASKGENIE_DUMP_OVER_BYTES", 131072)
     data_dir: str = _env("TASKGENIE_DATA_DIR", ".taskgenie")
     mcp_config_path: str = _env("TASKGENIE_MCP_CONFIG", "./mcp.json")

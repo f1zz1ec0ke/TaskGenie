@@ -135,6 +135,14 @@ def _object_arguments(raw: Any) -> str:
     return "{}"
 
 
+# The most a `message` may carry: it lands in the recipient's recent
+# messages, which a compaction keeps verbatim.
+MAX_MESSAGE_CHARS = 20_000
+
+# Tools that only wait on others: a turn of just these doesn't use up the
+# turn limit (see _run_loop).
+_WAIT_TOOLS = frozenset({"await_results", "wait_for_messages"})
+
 # Orders mail exactly (time.time() ticks every ~15 ms on Windows): what was
 # sent after a given moment is what has a higher number than mail_mark().
 _MAIL_SEQ = itertools.count(1)
@@ -258,6 +266,10 @@ class Agent:
         # The id names the agent's scratch dir and files: built from a safe
         # slug of the name the model chose, never the raw name.
         self.id = agent_id or f"{_slug(name)}-{uuid.uuid4().hex[:6]}"
+        # Never another agent's id (same name, same random suffix: rare, but
+        # it would silently replace that agent in the org).
+        while agent_id is None and self.id in org.agents:
+            self.id = f"{_slug(name)}-{uuid.uuid4().hex[:8]}"
         self.name = name
         self.role_type: RoleType = role_type
         self.system_prompt = system_prompt
@@ -616,6 +628,17 @@ class Agent:
         self.last_said = ""
         # Agent ids this one is blocked on in await_results.
         self.waiting_on: list[str] = []
+        # Compactions that failed in a row, and the history length the next
+        # attempt waits for (see _maybe_compact).
+        self._compaction_failures = 0
+        self._compaction_retry_at = 0
+        # compaction_stats when the current run began (see _result).
+        self._run_compaction_base: dict[str, int | float] = {}
+        # Agents this one messaged and hasn't heard back from (id -> when).
+        self._awaiting: dict[str, float] = {}
+        # Who it was told about when it tried to end its turn without their
+        # answers: trying again with the same ones ends it anyway.
+        self._warned_unanswered: frozenset[str] = frozenset()
 
     def _result(self, **kwargs: Any) -> RunResult:
         """Build a RunResult with THIS agent's compaction telemetry attached.
@@ -625,7 +648,12 @@ class Agent:
         `await_results` -> `RunResult.to_tool_payload`) sees the same
         snapshot regardless of which exit branch fired.
         """
-        return RunResult(compaction_stats=dict(self.compaction_stats), **kwargs)
+        # Since this run (this assignment) began: a parent's rule "compacted
+        # 3+ times, split the work" is about this task, not the agent's
+        # whole life. (The saved stats stay cumulative.)
+        base = self._run_compaction_base
+        stats = {k: v - base.get(k, 0) for k, v in self.compaction_stats.items()}
+        return RunResult(compaction_stats=stats, **kwargs)
 
     def _take_follow_ups(self) -> list[dict[str, Any]]:
         """Follow-ups buffered since the last RunResult, marking them
@@ -690,6 +718,11 @@ class Agent:
             # and every subsequent turn runs another archivist LLM call.
             if len(self.messages) - self._compaction_floor < 4:
                 return False
+            # Backing off after failures (the model or the Archivist kept
+            # failing): each attempt can be several calls, some re-reading
+            # the whole history uncached, so not every turn.
+            if len(self.messages) < self._compaction_retry_at:
+                return False
         before = len(self.messages)
         before_tokens = count_tokens(self.messages)
         mode = "archivist" if force else "self"
@@ -738,8 +771,12 @@ class Agent:
                 outcome = "skipped"
                 return False
             except CompactionTransientFailure as e:
-                # Transient failure -- don't advance floor; let the
-                # next threshold cross retry.
+                # Transient failure -- don't advance the floor, but back off:
+                # the next try waits for 8, 16, ... 128 more messages.
+                self._compaction_failures += 1
+                self._compaction_retry_at = len(self.messages) + 4 * 2 ** min(
+                    self._compaction_failures, 5
+                )
                 end_payload.update(
                     success=False,
                     reason=f"transient: {e.reason}",
@@ -768,6 +805,8 @@ class Agent:
             self.messages = new_messages
             self._usage_anchor = None  # history replaced; old count is stale
             self._compaction_floor = len(self.messages)
+            self._compaction_failures = 0
+            self._compaction_retry_at = 0
             new_messages_len = len(new_messages)
             after_tokens = count_tokens(self.messages)
             logger.info(
@@ -881,6 +920,8 @@ class Agent:
         # string there).
         task = _as_text(task)
         before = (self.status, self.current_task)
+        base_before = self._run_compaction_base
+        self._run_compaction_base = dict(self.compaction_stats)
         self.messages.append({"role": "user", "content": task})
         self.current_task = task
         self._set_status("working", task=task)
@@ -888,6 +929,8 @@ class Agent:
             try:
                 return await self._run_body(drain=False)
             finally:
+                # Back to the assignment's counts.
+                self._run_compaction_base = base_before
                 if self.status != "fired":
                     self.current_task = before[1]
                     # With the task, or views keep showing the message
@@ -1050,6 +1093,8 @@ class Agent:
 
     def receive_mail(self, text: str, sender: Agent, *, reply: bool = False) -> str:
         """Deliver a message from another agent. Returns when it'll be read."""
+        # Whatever they send, they've answered.
+        self._awaiting.pop(sender.id, None)
         entry = {
             "text": text,
             "ts": time.time(),
@@ -1128,6 +1173,18 @@ class Agent:
             "as your reply. Keep it short."
         )
 
+        replied = False
+
+        def send_reply(text: str) -> None:
+            nonlocal replied
+            if replied:
+                return
+            replied = True
+            self._emit(
+                "mail", to_id=sender.id, to_name=sender.name, text=text, reply=True
+            )
+            sender.receive_mail(text, self, reply=True)
+
         async def answer() -> None:
             stopped = False
             try:
@@ -1140,10 +1197,7 @@ class Agent:
                 text = f"(stopped before answering: {self.name} is {self.status})"
             except Exception as e:  # noqa: BLE001 -- the sender still hears back
                 text = f"(couldn't answer: {type(e).__name__}: {e})"
-            self._emit(
-                "mail", to_id=sender.id, to_name=sender.name, text=text, reply=True
-            )
-            sender.receive_mail(text, self, reply=True)
+            send_reply(text)
             if stopped:
                 raise asyncio.CancelledError
 
@@ -1153,8 +1207,44 @@ class Agent:
         self._own_run(task, answering=True)
         self.side_tasks.add(task)
         task.add_done_callback(self.side_tasks.discard)
+        # Cancelled before its first step (a fire in the same batch, the
+        # session stopping): answer() never ran, the sender still hears back.
+        task.add_done_callback(
+            lambda _t: send_reply(
+                f"(stopped before answering: {self.name} is {self.status})"
+            )
+        )
         # The message is being read now (it's the run's prompt, not mail).
         self._emit("mail_read", count=1)
+
+    def _unanswered_refusal(self, tool: str) -> str | None:
+        """An error for `stand_by` / `complete` while someone this agent
+        messaged is still working on an answer: ending the turn stops them,
+        and the answer is lost. Said once per set of such agents -- calling
+        again ends the turn anyway (someone may never answer)."""
+        pending = []
+        for aid in list(self._awaiting):
+            other = self.org.agents.get(aid)
+            if other is None or other.status == "fired":
+                self._awaiting.pop(aid, None)
+                continue
+            # An answer can still come only while they're running.
+            if other._busy() or other.side_tasks:
+                pending.append(other)
+        ids = frozenset(a.id for a in pending)
+        if not ids or ids == self._warned_unanswered:
+            return None
+        self._warned_unanswered = ids
+        names = ", ".join(a.name for a in pending)
+        relay = (
+            " and pass it on with `reply_to_user`" if self.role_type == "ceo" else ""
+        )
+        return (
+            f"[error] {names} {'is' if len(pending) == 1 else 'are'} still working on "
+            f"an answer to your message. Ending your turn now stops them and the "
+            f"answer is lost. Call `wait_for_messages` to get it{relay}, then "
+            f"`{tool}` again. (Calling `{tool}` again right away ends the turn anyway.)"
+        )
 
     def _mail_label(self, entry: dict[str, Any]) -> str:
         """How a piece of mail introduces itself in the history."""
@@ -1238,7 +1328,14 @@ class Agent:
         text = _as_text(text).strip()
         if not text:
             return "[error] the message is empty"
+        if len(text) > MAX_MESSAGE_CHARS:
+            return (
+                f"[error] messages are limited to {MAX_MESSAGE_CHARS:,} characters "
+                f"(this one is {len(text):,}): put the long part in a workspace file "
+                "and send its path"
+            )
         self._emit("mail", to_id=target.id, to_name=target.name, text=text)
+        self._awaiting[target.id] = time.time()
         how = target.receive_mail(text, self)
         return (
             f"Sent to {target.name} ({target.status}); they'll read it {how}. "
@@ -1440,7 +1537,22 @@ class Agent:
     async def _run_loop(self) -> RunResult:
         empty_turn_count = 0
         model_override = self._model_override()
-        for _turn in range(CONFIG.max_turns_per_agent):
+        # Turns that only waited on the team (await_results /
+        # wait_for_messages that actually blocked) don't count toward
+        # TASKGENIE_MAX_TURNS: a lead's turn at scale is mostly waiting, and
+        # the CEO's one long turn is the whole job.
+        _turn = -1
+        counted = 0
+        waiting_turn = False
+        tools_started = 0.0
+        while True:
+            waited = waiting_turn and time.monotonic() - tools_started >= 1.0
+            waiting_turn = False
+            if not waited:
+                if counted >= CONFIG.max_turns_per_agent:
+                    break
+                counted += 1
+            _turn += 1
             # Turn boundary: hold here while paused from the web UI, then
             # deliver any messages the user queued for this agent.
             await self._checkpoint()
@@ -1538,6 +1650,10 @@ class Agent:
 
             content = response.get("content", "") or ""
             tool_calls = response.get("tool_calls", []) or []
+            waiting_turn = bool(tool_calls) and all(
+                tc.get("name") in _WAIT_TOOLS for tc in tool_calls
+            )
+            tools_started = time.monotonic()
             self.messages.append(
                 self._build_assistant_message(
                     content,
@@ -1620,6 +1736,14 @@ class Agent:
 
                 self._emit("tool_call", tool=name, args=args)
                 self.last_tool = (name, time.time(), _short_args(args))
+
+                if name in ("stand_by", "complete") and (
+                    refusal := self._unanswered_refusal(name)
+                ):
+                    self.messages.append(
+                        {"role": "tool", "tool_call_id": tc["id"], "content": refusal}
+                    )
+                    continue
 
                 if name == "stand_by" and self.role_type == "ceo":
                     still = [
@@ -1754,7 +1878,11 @@ class Agent:
                         self._emit("error", message=str(result))
 
                     result_str = (
-                        result if isinstance(result, str) else json.dumps(result)
+                        result
+                        if isinstance(result, str)
+                        # As written: escaped non-ASCII text costs tokens and
+                        # is harder for the model to read.
+                        else json.dumps(result, ensure_ascii=False, default=str)
                     )
                     self._note_file_written(name, args, result_str)
                     # If the result is bigger than the dump threshold,
@@ -1970,6 +2098,19 @@ class Agent:
                 )
             }
 
+        if CONFIG.max_agents > 0:
+            # (Fired agents don't count: they cost nothing any more.)
+            active = sum(1 for a in self.org.agents.values() if a.status != "fired")
+            if active >= CONFIG.max_agents:
+                return {
+                    "error": (
+                        f"the session's agent limit ({CONFIG.max_agents}, "
+                        "TASKGENIE_MAX_AGENTS) is reached: no more hires. Give the "
+                        "work to someone you have (`assign`), or `fire` someone "
+                        "who's finished to make room."
+                    )
+                }
+
         if role_type == "manager":
             full_prompt = manager_prompt(name, self.name, role_prompt)
         else:
@@ -2002,7 +2143,8 @@ class Agent:
             return {
                 "error": (
                     f"{child.name} is answering a message right now. Try again in a "
-                    "moment (`wait_for_messages` wakes you when they answer)."
+                    "moment (if the message was yours, `wait_for_messages` wakes "
+                    "you when they answer)."
                 )
             }
         if child._busy():

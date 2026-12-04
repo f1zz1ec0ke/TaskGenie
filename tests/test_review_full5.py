@@ -1,0 +1,508 @@
+"""Regression tests for the fifth full-codebase review (at 707f44e).
+
+Standalone: `python -m tests.test_review_full5`. No real model is used.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+from taskgenie import agent as agent_module
+from taskgenie import archivist as archivist_module
+from taskgenie.archivist import CompactionTransientFailure
+from taskgenie.config import CONFIG
+from taskgenie.events import SESSION_ID
+from taskgenie.interaction import PromptBroker
+from taskgenie.llm import LMStudioClient
+from taskgenie.mcp_client import MCPClient
+from taskgenie.result import RunResult
+from taskgenie.runner import REPORT_FILE, cancel_tree_tasks, write_project_readme
+from taskgenie.session import Session
+from taskgenie.tools import work
+from taskgenie.web.hub import Connection, WebHub
+from tests.test_review_full1 import _team
+from tests.test_review_rt4 import ScriptLLM, _install, reply, tc
+from tests.test_web_ui import _FakeManager, isolated
+
+# -- a model server outage is ridden out, one probe at a time ---------------------------
+
+
+async def test_an_outage_is_ridden_out(tmp_path: Path) -> None:
+    state = {
+        "down_until": time.monotonic() + 5.0,  # long enough for a probe in it
+        "in_flight": 0,
+        "peak_down": 0,
+        "calls": 0,
+    }
+
+    clients: list[LMStudioClient] = []
+
+    async def completions(request: web.Request) -> web.Response:
+        state["calls"] += 1
+        if time.monotonic() < state["down_until"]:
+            # Once the client knows it's down, only its probe comes in (the
+            # first burst, sent while it looked healthy, may overlap).
+            known_down = bool(clients) and clients[0].endpoint.down_since is not None
+            state["in_flight"] += 1
+            if known_down:
+                state["peak_down"] = max(state["peak_down"], state["in_flight"])
+            await asyncio.sleep(0.05)
+            state["in_flight"] -= 1
+            return web.json_response(
+                {"error": {"message": "loading model"}}, status=503
+            )
+        return web.json_response(
+            {
+                "id": "x",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "ok"},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            }
+        )
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", completions)
+    server = TestServer(app)
+    await server.start_server()
+    try:
+        url = f"http://{server.host}:{server.port}/v1"
+        with isolated(
+            tmp_path,
+            base_url=url,
+            api_key="x",
+            model="m",
+            stream=False,
+            llm_retry_seconds=30.0,
+        ):
+            client = LMStudioClient()
+            clients.append(client)
+            results = await asyncio.gather(
+                *(
+                    client.chat([{"role": "user", "content": str(i)}], agent_id=f"a{i}")
+                    for i in range(6)
+                )
+            )
+            assert all(r["content"] == "ok" for r in results)
+            assert state["peak_down"] == 1, (
+                f"{state['peak_down']} requests at once while down"
+            )
+            assert (
+                client.endpoint.down_since is None and client.scheduler.outage is None
+            )
+            # Past the retry budget it does fail.
+            state["down_until"] = time.monotonic() + 60
+            object.__setattr__(CONFIG, "llm_retry_seconds", 1.0)
+            started = time.monotonic()
+            try:
+                await client.chat([{"role": "user", "content": "x"}])
+                raise AssertionError("an endless outage must fail eventually")
+            except Exception as e:  # noqa: BLE001 -- any transient error type
+                assert "loading model" in str(e) or isinstance(e, TimeoutError), e
+            assert time.monotonic() - started < 10
+    finally:
+        await server.close()
+    print("[an_outage_is_ridden_out] OK")
+
+
+# -- the report never replaces the team's README -----------------------------------------
+
+
+def test_the_report_keeps_off_the_teams_readme(tmp_path: Path) -> None:
+    with isolated(tmp_path):
+        session = Session.create("readme")
+        readme = session.project_dir / "README.md"
+        path, digest = write_project_readme(session, "first report")
+        assert path == readme and digest
+        session.data.readme_digest = digest
+        # Ours and unchanged: the next report replaces it.
+        path, digest = write_project_readme(session, "second report")
+        assert path == readme and "second report" in readme.read_text(encoding="utf-8")
+        session.data.readme_digest = digest
+        # A worker rewrote it: theirs stays, the report goes beside it.
+        readme.write_text("# mytool\n\npip install mytool\n", encoding="utf-8")
+        path, digest = write_project_readme(session, "third report")
+        assert path.name == REPORT_FILE and digest is None
+        assert readme.read_text(encoding="utf-8").startswith("# mytool")
+        assert "third report" in path.read_text(encoding="utf-8")
+    print("[the_report_keeps_off_the_teams_readme] OK")
+
+
+# -- the CEO waits for an answer before standing by -------------------------------------
+
+
+async def test_stand_by_waits_for_the_answer() -> None:
+    ids: dict[str, str] = {}
+
+    async def eng_answers() -> dict[str, Any]:
+        await asyncio.sleep(0.3)
+        return reply(
+            tc("e1", "complete", report="Eng: API done, 2 of 3 endpoints tested.")
+        )
+
+    def ceo(n: int, messages: list) -> dict[str, Any]:
+        if n == 0:
+            return reply(
+                tc("c1", "message", to=ids["mgr"], text="How's it going?"),
+                tc("c2", "stand_by", note="asked Eng"),
+            )
+        if n == 1:
+            assert "still working on an answer" in str(messages[-1]["content"]), (
+                messages[-1]
+            )
+            return reply(tc("c3", "wait_for_messages", seconds=10))
+        heard = [
+            str(m["content"]) for m in messages if "Reply from" in str(m.get("content"))
+        ]
+        return reply(tc("c4", "reply_to_user", text=heard[-1]), tc("c5", "stand_by"))
+
+    restore = _install(ScriptLLM({"CEO": ceo, "Eng": lambda n, m: eng_answers()}))
+    try:
+        boss, mgr, _dev = _team()
+        ids["mgr"] = mgr.id
+        mgr.status = "done"
+        result = await boss.run("USER FOLLOW-UP: how is Eng doing?")
+        assert result.kind == "standby"
+        relayed = [
+            tc_["function"]["arguments"]
+            for m in boss.messages
+            for tc_ in m.get("tool_calls") or []
+            if tc_["function"]["name"] == "reply_to_user"
+        ]
+        assert relayed and "endpoints tested" in relayed[-1], relayed
+    finally:
+        restore()
+    print("[stand_by_waits_for_the_answer] OK")
+
+
+async def test_a_reply_cancelled_before_it_starts_still_answers() -> None:
+    restore = _install(
+        ScriptLLM({"Eng": lambda n, m: reply(tc("e", "complete", report="x"))})
+    )
+    try:
+        boss, mgr, _dev = _team()
+        mgr.status = "done"
+        await boss._tool_message(mgr.id, "status?")
+        for t in list(mgr.side_tasks):
+            t.cancel()  # before its first step (a fire in the same batch)
+        await asyncio.sleep(0.05)
+        assert any("stopped before answering" in m["text"] for m in boss.inbox), (
+            boss.inbox
+        )
+        await cancel_tree_tasks(boss.org)
+    finally:
+        restore()
+    print("[a_reply_cancelled_before_it_starts_still_answers] OK")
+
+
+def test_messages_have_a_size_limit() -> None:
+    restore = _install(ScriptLLM({}))
+    try:
+        boss, mgr, _dev = _team()
+        out = asyncio.run(
+            boss._tool_message(mgr.id, "x" * (agent_module.MAX_MESSAGE_CHARS + 1))
+        )
+        assert out.startswith("[error]") and "workspace file" in out
+    finally:
+        restore()
+    print("[messages_have_a_size_limit] OK")
+
+
+# -- compaction failures back off -----------------------------------------------------------
+
+
+async def test_failed_compactions_back_off() -> None:
+    attempts = {"n": 0}
+
+    async def failing(*_a: Any, **_k: Any) -> Any:
+        attempts["n"] += 1
+        raise CompactionTransientFailure("the model won't summarise")
+
+    restore = _install(ScriptLLM({}))
+    saved = agent_module.compact_messages, agent_module.should_compact
+    agent_module.compact_messages = failing
+    agent_module.should_compact = lambda *_a, **_k: True
+    try:
+        _boss, _mgr, dev = _team()
+        for i in range(60):
+            dev.messages.append({"role": "user", "content": f"turn {i}"})
+            await dev._maybe_compact()
+        assert attempts["n"] <= 5, attempts  # was every 4 messages: 15
+        assert dev.compaction_stats["failed"] == attempts["n"]
+        await dev._maybe_compact(force=True)  # an overflow still compacts
+        assert attempts["n"] >= 2
+    finally:
+        agent_module.compact_messages, agent_module.should_compact = saved
+        restore()
+    print("[failed_compactions_back_off] OK")
+
+
+def test_the_archivist_streams() -> None:
+    import inspect
+
+    assert "on_delta=_discard" in inspect.getsource(
+        archivist_module._summary_by_archivist
+    )
+    print("[the_archivist_streams] OK")
+
+
+# -- mcp.json is UTF-8 ---------------------------------------------------------------------------
+
+
+async def test_mcp_json_is_read_as_utf8(tmp_path: Path) -> None:
+    path = tmp_path / "mcp.json"
+    path.write_text(
+        json.dumps(
+            {"mcpServers": {"_note": {"env": {"ROOT": "C:/Users/José", "x": "č"}}}},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    seen: list[dict[str, Any]] = []
+    original = MCPClient._connect_all
+
+    async def capture(self: MCPClient, servers: dict[str, Any]) -> None:
+        seen.append(servers)
+
+    MCPClient._connect_all = capture  # type: ignore[method-assign]
+    try:
+        client = await MCPClient.from_config(path)
+    finally:
+        MCPClient._connect_all = original  # type: ignore[method-assign]
+    assert "<config>" not in client.connect_errors
+    assert seen[0]["_note"]["env"]["ROOT"] == "C:/Users/José"
+    bad = tmp_path / "bad.json"
+    bad.write_bytes(b'{"mcpServers": {"x": "\xff\xfe"}}')
+    assert "<config>" in (await MCPClient.from_config(bad)).connect_errors
+    print("[mcp_json_is_read_as_utf8] OK")
+
+
+# -- a chat message after another device's answer goes to the CEO -------------------------
+
+
+async def test_a_late_chat_message_reaches_the_ceo(tmp_path: Path) -> None:
+    restore = _install(ScriptLLM({}))
+    try:
+        with isolated(tmp_path):
+            manager = _FakeManager()
+            active = manager.add_running("s1")
+            boss, _mgr, _dev = _team()
+            active.ceo = boss
+            broker = PromptBroker()
+            hub = WebHub(manager, broker, mode="serve", server_info={})
+            hub.open_view("s1", {})
+            conn = Connection(None)  # type: ignore[arg-type]
+            conn.session_id = "s1"
+
+            async def ask() -> str | None:
+                SESSION_ID.set("s1")
+                return await broker.ask("question", {"question": "SQLite or Postgres?"})
+
+            asking = asyncio.create_task(ask())
+            await asyncio.sleep(0.01)
+            assert broker.reply(broker.pending.id, "SQLite")  # the phone, first
+            out = await hub._chat_send(conn, {"text": "Postgres, and add backups"})
+            assert out["routed"] == "message", out
+            assert boss.inbox[-1]["text"] == "Postgres, and add backups"
+            assert await asking == "SQLite"
+    finally:
+        restore()
+    print("[a_late_chat_message_reaches_the_ceo] OK")
+
+
+# -- small ones -------------------------------------------------------------------------------------
+
+
+async def test_tool_results_keep_non_ascii_text() -> None:
+    def ceo(n: int, messages: list) -> dict[str, Any]:
+        if n == 0:
+            return reply(
+                tc(
+                    "h",
+                    "hire",
+                    name="Größe",
+                    role_type="manager",
+                    role_prompt="Daten 日本",
+                )
+            )
+        return reply(tc("c", "complete", report="ok"))
+
+    restore = _install(ScriptLLM({"CEO": ceo}))
+    try:
+        boss, _mgr, _dev = _team()
+        await boss.run("hire")
+        result = next(
+            m
+            for m in boss.messages
+            if m.get("role") == "tool" and "agent_id" in str(m["content"])
+        )
+        assert "Größe" in result["content"] and "\\u" not in result["content"], result[
+            "content"
+        ]
+    finally:
+        restore()
+    print("[tool_results_keep_non_ascii_text] OK")
+
+
+def test_agent_ids_never_collide() -> None:
+    restore = _install(ScriptLLM({}))
+    real = uuid.uuid4
+    fixed = uuid.UUID("12345678123456781234567812345678")
+    calls = {"n": 0}
+
+    def fake() -> uuid.UUID:
+        calls["n"] += 1
+        return fixed if calls["n"] <= 3 else real()
+
+    uuid.uuid4 = fake  # type: ignore[assignment]
+    try:
+        boss, mgr, _dev = _team()
+        a = agent_module.Agent(
+            name="W", role_type="worker", system_prompt="w", parent=mgr, depth=2
+        )
+        b = agent_module.Agent(
+            name="W", role_type="worker", system_prompt="w", parent=mgr, depth=2
+        )
+        assert (
+            a.id != b.id and boss.org.agents[a.id] is a and boss.org.agents[b.id] is b
+        )
+    finally:
+        uuid.uuid4 = real  # type: ignore[assignment]
+        restore()
+    print("[agent_ids_never_collide] OK")
+
+
+async def test_waiting_turns_dont_use_up_the_limit() -> None:
+    def dev(n: int, messages: list) -> dict[str, Any]:
+        if n < 4:
+            return reply(tc(f"w{n}", "wait_for_messages", seconds=1))
+        return reply(tc("c", "complete", report="done"))
+
+    restore = _install(ScriptLLM({"Dev": dev}))
+    saved = CONFIG.max_turns_per_agent
+    object.__setattr__(CONFIG, "max_turns_per_agent", 2)
+    try:
+        _boss, _mgr, worker = _team()
+        result = await worker.run("wait a while, then finish")
+        assert result.kind == "done", result
+    finally:
+        object.__setattr__(CONFIG, "max_turns_per_agent", saved)
+        restore()
+    print("[waiting_turns_dont_use_up_the_limit] OK")
+
+
+async def test_compaction_counts_are_per_assignment() -> None:
+    restore = _install(
+        ScriptLLM({"Dev": lambda n, m: reply(tc("c", "complete", report="ok"))})
+    )
+    try:
+        _boss, _mgr, dev = _team()
+        dev.compaction_stats["count"] = 5  # earlier assignments
+        result = await dev.run("a new task")
+        assert result.compaction_stats.get("count") == 0, result.compaction_stats
+        assert dev.to_dict()["compaction_stats"]["count"] == 5
+        payload = RunResult(
+            kind="done", compaction_stats=result.compaction_stats
+        ).to_tool_payload()
+        assert "compaction" not in payload
+    finally:
+        restore()
+    print("[compaction_counts_are_per_assignment] OK")
+
+
+def test_the_agent_limit() -> None:
+    restore = _install(ScriptLLM({}))
+    saved = CONFIG.max_agents
+    try:
+        _boss, mgr, _dev = _team()
+        object.__setattr__(CONFIG, "max_agents", 3)
+        refused = mgr._tool_hire(name="Extra", role_type="worker", role_prompt="w")
+        assert "agent limit" in refused.get("error", ""), refused
+        object.__setattr__(CONFIG, "max_agents", 0)
+        assert "agent_id" in mgr._tool_hire(
+            name="Extra", role_type="worker", role_prompt="w"
+        )
+    finally:
+        object.__setattr__(CONFIG, "max_agents", saved)
+        restore()
+    print("[the_agent_limit] OK")
+
+
+async def test_copy_from_workspace_records_on_the_loop() -> None:
+    restore = _install(ScriptLLM({}))
+    try:
+        _boss, _mgr, dev = _team()
+        Path(dev.workspace_dir, "data.csv").write_text("a,b\n", encoding="utf-8")
+        out = await work._copy_from_workspace(
+            dev, {"workspace_path": "data.csv", "scratch_path": "d.csv"}
+        )
+        assert out.startswith("copied") and "data.csv" in dev.read_workspace_paths
+    finally:
+        restore()
+    print("[copy_from_workspace_records_on_the_loop] OK")
+
+
+def test_browsers_get_a_compact_queue(tmp_path: Path) -> None:
+    with isolated(tmp_path):
+        hub = WebHub(_FakeManager(), PromptBroker(), mode="serve", server_info={})
+        sched = hub._sched_for_browsers()
+        assert "running_agents" not in sched and isinstance(sched["queue"], list)
+        assert "outage" in sched
+    print("[browsers_get_a_compact_queue] OK")
+
+
+async def _async_tests(root: Path) -> None:
+    for name in ("outage", "mcp", "late"):
+        (root / name).mkdir()
+    await test_an_outage_is_ridden_out(root / "outage")
+    await test_stand_by_waits_for_the_answer()
+    await test_a_reply_cancelled_before_it_starts_still_answers()
+    await test_failed_compactions_back_off()
+    await test_mcp_json_is_read_as_utf8(root / "mcp")
+    await test_a_late_chat_message_reaches_the_ceo(root / "late")
+    await test_tool_results_keep_non_ascii_text()
+    await test_waiting_turns_dont_use_up_the_limit()
+    await test_compaction_counts_are_per_assignment()
+    await test_copy_from_workspace_records_on_the_loop()
+
+
+def main() -> int:
+    root = Path(tempfile.mkdtemp(prefix="tg-full5-"))
+    asyncio.run(_async_tests(root))
+    for name, fn in (
+        ("readme", test_the_report_keeps_off_the_teams_readme),
+        ("queue", test_browsers_get_a_compact_queue),
+    ):
+        (root / name).mkdir()
+        fn(root / name)
+    test_messages_have_a_size_limit()
+    test_the_archivist_streams()
+    test_agent_ids_never_collide()
+    test_the_agent_limit()
+    print("\nAll fifth-review regression tests passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

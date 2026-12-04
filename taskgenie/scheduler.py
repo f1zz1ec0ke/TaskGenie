@@ -127,6 +127,9 @@ class SlotScheduler:
         self._running: set[Ticket] = set()
         self._listeners: list[Listener] = []
         self._lock = threading.RLock()
+        # The model server not answering ({since, error, failures}), set by
+        # the LLM client; shown with the queue.
+        self.outage: dict[str, Any] | None = None
         # Lifetime totals, for the stats panel and tests.
         self.granted_total = 0
         self.wait_seconds_total = 0.0
@@ -163,6 +166,7 @@ class SlotScheduler:
         waiting = sorted(self._waiting, key=Ticket.order)
         now = time.perf_counter()
         return {
+            "outage": self.outage,
             "slots": self.slots,
             "reserved": self.reserved,
             "running": {lane: self._running_in(lane) for lane in LANES},
@@ -183,6 +187,11 @@ class SlotScheduler:
                 for t in sorted(self._running, key=lambda t: t.granted_at or 0.0)
             ],
         }
+
+    def set_outage(self, info: dict[str, Any] | None) -> None:
+        with self._lock:
+            self.outage = info
+        self._changed()
 
     def add_listener(self, listener: Listener) -> None:
         self._listeners.append(listener)

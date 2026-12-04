@@ -328,6 +328,86 @@ def _conversation_id(name: str | None) -> str | None:
     return f"{session}/{name}" if session else name
 
 
+class _EndpointDown(Exception):  # (a signal, not an error)
+    """The endpoint went down while a call waited for its slot."""
+
+
+class _Endpoint:
+    """Whether the model server is answering, shared by every session's
+    calls (each on its own thread). Healthy: everyone goes. After a
+    transient failure it's down: one call at a time probes it, after a
+    backoff growing to _PROBE_MAX_SECONDS; the others wait for it."""
+
+    _PROBE_MAX_SECONDS = 30.0
+
+    def __init__(self, scheduler: SlotScheduler) -> None:
+        self._lock = threading.Lock()
+        self._scheduler = scheduler
+        self.down_since: float | None = None  # wall clock, for the UI
+        self._failures = 0
+        self._next_probe = 0.0
+        self._prober: object | None = None
+        self._last_error: BaseException | None = None
+
+    def wait_for(self, caller: object) -> float:
+        """0: go ahead (healthy, or `caller` is the probe). Otherwise how
+        long to wait before asking again."""
+        with self._lock:
+            if self.down_since is None or self._prober is caller:
+                return 0.0
+            now = time.monotonic()
+            if self._prober is None and now >= self._next_probe:
+                self._prober = caller
+                return 0.0
+            return min(1.0, max(0.1, self._next_probe - now))
+
+    def succeeded(self, caller: object) -> None:
+        with self._lock:
+            was_down = self.down_since is not None
+            self.down_since = None
+            self._failures = 0
+            self._prober = None
+        if was_down:
+            logger.warning("the model server is answering again")
+            self._scheduler.set_outage(None)
+
+    def failed(self, caller: object, error: BaseException) -> None:
+        with self._lock:
+            self._last_error = error
+            started = self.down_since is None
+            # The backoff grows with failed probes only: calls that were
+            # already in flight when it went down fail together, and count
+            # as one failure.
+            if started or self._prober is caller:
+                self._failures += 1
+                backoff = min(self._PROBE_MAX_SECONDS, 2.0 ** min(self._failures, 6))
+                self._next_probe = time.monotonic() + backoff + random.uniform(0, 0.5)
+            if self._prober is caller:
+                self._prober = None
+            if started:
+                self.down_since = time.time()
+            info = {
+                "since": self.down_since,
+                "error": f"{type(error).__name__}: {error}"[:300],
+                "failures": self._failures,
+            }
+        if started:
+            logger.warning("the model server isn't answering: %s", info["error"])
+        self._scheduler.set_outage(info)
+
+    def release(self, caller: object) -> None:
+        """`caller` stopped (cancelled, a non-transient error): if it was
+        the probe, another call may probe."""
+        with self._lock:
+            if self._prober is caller:
+                self._prober = None
+
+    def give_up(self) -> BaseException:
+        with self._lock:
+            error = self._last_error
+        return error if error is not None else TimeoutError("the model server is down")
+
+
 class LMStudioClient:
     """Async wrapper around an OpenAI-compatible endpoint with retry, and
     TaskGenie's own queue in front of it (`scheduler`): never more requests
@@ -350,6 +430,7 @@ class LMStudioClient:
             reserved=CONFIG.reserved_priority_slots,
             system_cap=CONFIG.max_concurrent_system_llm,
         )
+        self.endpoint = _Endpoint(self.scheduler)
         # Whether to ask for token usage on streamed replies
         # (`stream_options.include_usage`). Flipped off the first time a
         # server rejects the option.
@@ -462,15 +543,33 @@ class LMStudioClient:
 
         logger.debug(f"LLM call: {len(messages)} messages, {len(tools or [])} tools")
 
-        last_exc: Exception | None = None
         start = time.perf_counter()
         queued = 0.0
         seq = self.scheduler.new_seq()
-        for attempt in range(4):  # initial + 3 retries
+        # Transient failures (the server restarting, reloading a model, out
+        # of memory for a while) are retried for up to
+        # TASKGENIE_LLM_RETRY_SECONDS: ending agents' runs on them would
+        # take whole teams down with every reload. While the endpoint is
+        # down, one call at a time probes it and the rest wait -- holding no
+        # slot, keeping their place in line.
+        deadline = time.monotonic() + CONFIG.llm_retry_seconds
+        probe = object()
+        attempt = 0
+        while True:
+            wait = self.endpoint.wait_for(probe)
+            if wait:
+                if time.monotonic() >= deadline:
+                    raise self.endpoint.give_up()
+                await asyncio.sleep(wait)
+                continue
             try:
                 async with self.scheduler.slot(
                     lane, agent_id=agent_id, label=label, seq=seq
                 ) as ticket:
+                    # It may have gone down while this call waited for the
+                    # slot: then the slot goes back, and the call waits.
+                    if self.endpoint.wait_for(probe):
+                        raise _EndpointDown
                     queued += (
                         ticket.granted_at or ticket.enqueued_at
                     ) - ticket.enqueued_at
@@ -481,16 +580,21 @@ class LMStudioClient:
                         client = await self._loop_client()
                         resp = await client.chat.completions.create(**kwargs)
                         result = _parse_completion(resp)
+                self.endpoint.succeeded(probe)
                 break
+            except _EndpointDown:
+                continue
             except _TRANSIENT as e:
-                last_exc = e
-                logger.warning(f"LLM retry {attempt + 1}/3: {type(e).__name__}: {e}")
-                if attempt == 3:
+                attempt += 1
+                self.endpoint.failed(probe, e)
+                logger.warning(
+                    "LLM call failed (attempt %d): %s: %s", attempt, type(e).__name__, e
+                )
+                if time.monotonic() >= deadline:
                     raise
-                sleep = (2**attempt) + random.uniform(0, 0.5)
-                await asyncio.sleep(sleep)
-        else:  # never executed (loop breaks on success or raises on last attempt)
-            raise last_exc  # type: ignore[misc]
+            except BaseException:
+                self.endpoint.release(probe)
+                raise
 
         result["duration_ms"] = (time.perf_counter() - start) * 1000.0
         result["queued_ms"] = queued * 1000.0

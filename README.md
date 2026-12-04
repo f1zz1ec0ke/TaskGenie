@@ -222,11 +222,12 @@ in `.env`):
 ```
 ./TaskGenie/build-a-physics-game/      ← open this folder
   game.py, entities.py, ...            ← worker-produced deliverables
-  README.md                            ← CEO's report
+  README.md                            ← CEO's report (TASKGENIE_REPORT.md if
+                                         the team wrote a README of its own)
 
 ./.taskgenie/sessions/<auto-id>/       ← session metadata
   state.json                           ← for --resume (plus an index of agents)
-  agents/                              ← one file per agent (per save that changed it)
+  agents/                              ← per agent: a head file and a message journal
   events.jsonl                         ← event log (also drives replay)
   view.json                            ← checkpoint of the web view
   final.md, final.html, final.json     ← artifacts
@@ -250,7 +251,8 @@ full list with comments. Key vars:
 | `TASKGENIE_MANAGER_MODEL` | (none) | Override model for managers |
 | `TASKGENIE_WORKER_MODEL` | (none) | Override model for workers |
 | `TASKGENIE_MAX_DEPTH` | `8` | Max hierarchy depth |
-| `TASKGENIE_MAX_TURNS` | `1000` | Max LLM turns per agent |
+| `TASKGENIE_MAX_TURNS` | `1000` | Max LLM turns per agent run (turns spent waiting on the team don't count) |
+| `TASKGENIE_MAX_AGENTS` | `0` | Most agents a session may have, fired ones aside: a stop for a runaway hiring loop (`0` = no limit) |
 | `TASKGENIE_MAX_SESSION_TOKENS` | `0` | Stop a session past this many tokens in total (`0` = no limit). Prompt tokens the server read from its cache don't count |
 | `TASKGENIE_CTX_WINDOW` | `128000` | Context window per agent (tokens): set it to your server's |
 | `TASKGENIE_COMPACT_AT_PCT` | `0.8` | Agents compact themselves at this fraction of the window |
@@ -260,7 +262,8 @@ full list with comments. Key vars:
 | `TASKGENIE_PRIORITY_SLOTS` | a quarter of the slots | Slots only the CEO, managers and the Archivist may use (`-1` = auto: 8 slots → 2; under 4 slots → none, and leads only go first in the queue) |
 | `TASKGENIE_RESEND_REASONING` | `true` | Send the model's reasoning back with each turn (under the field the server used). Needed by templates that keep earlier turns' thinking; turn off for an API that rejects it |
 | `TASKGENIE_CONVERSATION_FIELD` | `user` | Request field naming each agent's conversation (`session/agent`), for engines that cache per conversation by id; empty = don't send one |
-| `TASKGENIE_REQUEST_TIMEOUT` | `600` | Seconds to wait for a model reply to start (and between streamed pieces); a 1M-token prompt read cold takes minutes. No retries inside a slot: TaskGenie retries 3 times itself |
+| `TASKGENIE_REQUEST_TIMEOUT` | `600` | Seconds to wait for a model reply to start and between streamed pieces (with `TASKGENIE_STREAM=false`, for the whole reply); a 1M-token prompt read cold takes minutes. No retries inside a slot: TaskGenie retries itself (`TASKGENIE_LLM_RETRY_SECONDS`) |
+| `TASKGENIE_LLM_RETRY_SECONDS` | `600` | How long a model call keeps retrying while the server is down (restarting, reloading a model, out of memory) before its agent fails. Meanwhile one call at a time probes the server, and the web UI says it's down |
 | `TASKGENIE_MAX_CONCURRENT_SYSTEM_LLM` | `1` | Most Archivist compactions at once (the Archivist only runs when an agent's context overflowed; agents normally compact themselves, in their own lane) |
 | `TASKGENIE_MAX_SESSIONS` | `3` | Sessions `--serve` runs at once (they share the model queue) |
 | `TASKGENIE_STREAM` | `true` | Stream replies (powers the live view); turn off if your server's streaming is broken |

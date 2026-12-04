@@ -213,6 +213,11 @@ function Toasts() {
 
 function ConnectionBanner() {
   const s = useStore();
+  const outage = s.conn === "open" && s.sched?.outage;
+  if (outage) {
+    return html`<div class="banner warn" title=${outage.error || ""}>
+      The model server isn't answering (since ${fmtTime(outage.since)}). Agents wait and retry; nothing is lost.</div>`;
+  }
   if (s.conn === "open" || s.conn === "connecting") return null;
   if (s.conn === "locked")
     return html`<div class="banner error">Signed out. Open the link printed in the terminal (it carries the access token), or scan the pairing QR code.</div>`;
