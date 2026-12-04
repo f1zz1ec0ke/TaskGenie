@@ -4,14 +4,32 @@
 # README.md (Safety) for what this does and doesn't protect.
 #
 #   docker build -t taskgenie .
-#   docker build -t taskgenie --build-arg WITH_NODE=true .   # agents get node/npm too
+#   docker build -t taskgenie --build-arg WITH_NODE=true .     # agents get node/npm too
+#   docker build -t taskgenie --build-arg WITH_BROWSER=true .  # and a real headless
+#                                      browser (Playwright + Chromium, ~1.1 GB more)
 FROM python:3.12-slim
 
 ARG WITH_NODE=false
+ARG WITH_BROWSER=false
+ARG PLAYWRIGHT_VERSION=1.65.3
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates \
  && if [ "$WITH_NODE" = "true" ]; then apt-get install -y --no-install-recommends nodejs npm; fi \
  && rm -rf /var/lib/apt/lists/*
+
+# A real browser for testing web deliverables: Python Playwright and its
+# Chromium (with the system libraries it needs), where every user can run it.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+RUN if [ "$WITH_BROWSER" = "true" ]; then \
+      apt-get update \
+      && apt-get install -y --no-install-recommends libatomic1 \
+      && pip install --no-cache-dir "playwright==${PLAYWRIGHT_VERSION}" \
+      && playwright install --with-deps --only-shell chromium \
+      && chmod -R a+rX /opt/playwright \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
+# Workers are told they can test in it (TASKGENIE_EXEC_BROWSER).
+ENV TASKGENIE_EXEC_BROWSER=$WITH_BROWSER
 
 # Nothing runs as root. (/data and /projects belong to it: a volume takes
 # its owner from the image's folder.)

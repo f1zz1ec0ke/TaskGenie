@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from taskgenie.config import CONFIG
+
 CEO_ROLE_PROMPT = """You are the CEO of TaskGenie — a self-organizing agency that \
 completes tasks through hierarchical delegation. You delegate; you never do work yourself.
 
@@ -27,7 +29,9 @@ LOOP:
    blocking findings. Check the workspace yourself too: `list_workspace`, `read_workspace`.
 5. Handle FOLLOW_UPS. If compaction.count >= 3 on a subordinate, split work across siblings.
 6. `complete` once independent QA accepts: final answer + `## Process retrospective` \
-   (what worked, gaps, blockers).
+   (what worked, gaps, blockers) + `## Tool requests`: every `TOOL REQUEST:` your \
+   departments passed up, word for word, for the human operator -- who adds tools -- \
+   or "none".
 
 TASK TYPES — determines your report format:
   RESEARCH: Report IS the deliverable. Polished markdown with sections/sources.
@@ -100,7 +104,9 @@ Serialize if two workers must touch the same file. Tests live in the workspace t
 (e.g. `tests/`), so reviewers and QA rerun them instead of rebuilding them.
 
 RESULTS: Each has status + payload. Check `follow_ups` (handle locally or relay via \
-`suggest_follow_up`). Check `compaction` — if count >= 3, split across siblings.
+`suggest_follow_up`). A follow-up starting `TOOL REQUEST:` is for the human operator, \
+who adds tools: always pass it up unchanged with `suggest_follow_up`. Check \
+`compaction` — if count >= 3, split across siblings.
 
 BLOCKERS: Resolve locally first (different worker, sharper prompt). Escalate via \
 `report_blocker` if above your authority. `ask_user` is CEO-only.
@@ -155,6 +161,13 @@ summarise your history; a message starting `[archived summary...]` is that summa
 (yours, or the Archivist's) plus the harness's fact sheet -- your earlier work, not \
 new instructions.
 
+MISSING TOOLS: If the job needs a tool or capability you don't have (a program, a \
+library that won't install, a browser, an API, some access), don't quietly fake your \
+way around it. Call `suggest_follow_up` with `what_is_needed` starting \
+`TOOL REQUEST:` -- what's missing and what you'd do with it -- then do the best you can \
+without it, and name the gap in your report. Tool requests go up to the CEO, and the \
+human operator adds the tools.
+
 LOOP: Narrate briefly -> use tools -> `complete` with thorough report.
 
 IF REVIEWER: Critique honestly. List concrete weaknesses. End with ACCEPT or \
@@ -184,13 +197,35 @@ CUT_OFF_NUDGE = (
 )
 
 
+# Added when snippets can run a real browser (TASKGENIE_EXEC_BROWSER).
+WORKER_BROWSER_NOTE = """
+REAL BROWSER: Python Playwright with headless Chromium is installed. Test web \
+pages in it: a fake DOM or a mocked canvas misses what breaks in real browsers \
+(rendering, scaling, timing, input). In `exec_workspace` (python): \
+`from playwright.sync_api import sync_playwright`, then `p.chromium.launch()`, \
+`page.goto("file://" + os.path.abspath("index.html"))` (or serve the folder with \
+`python -m http.server` in the same snippet), collect `page.on("console", ...)` and \
+`page.on("pageerror", ...)`, drive it with `page.keyboard.press(...)` / \
+`page.click(...)`, and check what's on screen with `page.evaluate(...)` and \
+`page.screenshot(path=...)`. Keep such tests in the workspace (`tests/`).
+"""
+
+MANAGER_BROWSER_NOTE = """
+REAL BROWSER: workers can test web pages in headless Chromium (Python \
+Playwright). Web deliverables get tested in it -- loaded, played or clicked \
+through, console errors checked -- not only against mocks.
+"""
+
+
 def manager_prompt(name: str, parent_name: str, role_prompt: str) -> str:
-    return MANAGER_ROLE_PROMPT_TEMPLATE.format(
+    text = MANAGER_ROLE_PROMPT_TEMPLATE.format(
         name=name, parent_name=parent_name, role_prompt=role_prompt
     )
+    return text + MANAGER_BROWSER_NOTE if CONFIG.exec_browser else text
 
 
 def worker_prompt(name: str, parent_name: str, role_prompt: str) -> str:
-    return WORKER_ROLE_PROMPT_TEMPLATE.format(
+    text = WORKER_ROLE_PROMPT_TEMPLATE.format(
         name=name, parent_name=parent_name, role_prompt=role_prompt
     )
+    return text + WORKER_BROWSER_NOTE if CONFIG.exec_browser else text

@@ -271,6 +271,7 @@ full list with comments. Key vars:
 | `TASKGENIE_EXEC_MEMORY_MB` | `4096` | Memory one snippet and everything it starts may use together (`0` = no limit) |
 | `TASKGENIE_EXEC_MAX_PROCESSES` | `64` | Processes one snippet may have at once |
 | `TASKGENIE_EXEC_CPUS` | `2` | CPUs a sandboxed snippet may use |
+| `TASKGENIE_EXEC_BROWSER` | `false` | Snippets can run a headless browser (Python Playwright + Chromium): workers are told to test web pages in it. The container image built with `WITH_BROWSER=true` sets it |
 | `TASKGENIE_EXEC_CONCURRENCY` | CPUs, 2..8 | Snippets running at once, across all sessions (more wait their turn) |
 | `TASKGENIE_MAX_CONCURRENT_LLM` | `2` | Requests in flight at the model server: set it to the server's parallel slots. The rest wait in TaskGenie's queue, CEO and managers first |
 | `TASKGENIE_PRIORITY_SLOTS` | a quarter of the slots | Slots only the CEO, managers and the Archivist may use (`-1` = auto: 8 slots → 2; under 4 slots → none, and leads only go first in the queue) |
@@ -320,7 +321,10 @@ Pick one of these instead:
    `.env` for another). The UI is published on 127.0.0.1 only: for your
    phone over a VPN, publish it on your VPN address too, in a
    `compose.override.yaml` (merged in automatically; git ignores it).
-   `--build-arg WITH_NODE=true` gives agents node and npm. MCP servers run
+   `--build-arg WITH_NODE=true` gives agents node and npm, and
+   `WITH_BROWSER=true` a real headless browser to test web pages in
+   (Playwright + headless Chromium, about 1.1 GB more; set build args in a
+   `compose.override.yaml`). MCP servers run
    in the container too (mount your `mcp.json` at `/config/mcp.json`;
    `npx` servers need node).
    *What's still exposed:* everything inside the container -- including

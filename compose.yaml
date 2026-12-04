@@ -45,6 +45,8 @@ services:
       - "no-new-privileges:true"
     mem_limit: 8g
     pids_limit: 1024
+    # Chromium (WITH_BROWSER) needs more than Docker's 64 MB of /dev/shm.
+    shm_size: 1gb
     restart: unless-stopped
 
 volumes:

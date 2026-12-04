@@ -596,6 +596,31 @@ async def test_scratch_files_can_be_edited() -> None:
     print("[scratch_files_can_be_edited] OK")
 
 
+def test_agents_say_what_tools_are_missing() -> None:
+    from taskgenie.prompts import CEO_ROLE_PROMPT, manager_prompt, worker_prompt
+
+    assert "TOOL REQUEST:" in worker_prompt("W", "Lead", "x")
+    assert "pass it up unchanged" in manager_prompt("Lead", "CEO", "x")
+    assert "## Tool requests" in CEO_ROLE_PROMPT
+    print("[agents_say_what_tools_are_missing] OK")
+
+
+def test_the_browser_note_follows_the_setting() -> None:
+    from taskgenie.prompts import manager_prompt, worker_prompt
+
+    saved = CONFIG.exec_browser
+    try:
+        object.__setattr__(CONFIG, "exec_browser", False)
+        assert "REAL BROWSER" not in worker_prompt("W", "L", "x")
+        assert "REAL BROWSER" not in manager_prompt("L", "C", "x")
+        object.__setattr__(CONFIG, "exec_browser", True)
+        assert "sync_playwright" in worker_prompt("W", "L", "x")
+        assert "REAL BROWSER" in manager_prompt("L", "C", "x")
+    finally:
+        object.__setattr__(CONFIG, "exec_browser", saved)
+    print("[the_browser_note_follows_the_setting] OK")
+
+
 def test_tests_go_where_others_can_rerun_them() -> None:
     from taskgenie.prompts import manager_prompt, worker_prompt
 
@@ -638,6 +663,8 @@ def main() -> int:
     test_agent_ids_never_collide()
     test_the_agent_limit()
     test_tests_go_where_others_can_rerun_them()
+    test_agents_say_what_tools_are_missing()
+    test_the_browser_note_follows_the_setting()
     print("\nAll fifth-review regression tests passed.")
     return 0
 
