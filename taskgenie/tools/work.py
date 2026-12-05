@@ -28,7 +28,13 @@ from pathlib import Path
 from typing import Any
 
 from taskgenie.config import CONFIG
-from taskgenie.images import MAX_IMAGE_BYTES, ImageReply, data_url, image_info
+from taskgenie.images import (
+    MAX_IMAGE_BYTES,
+    ImageReply,
+    data_url,
+    image_info,
+    too_big,
+)
 from taskgenie.tools.registry import REGISTRY
 
 logger = logging.getLogger(__name__)
@@ -618,6 +624,11 @@ def _safe_open(p: Path, base: Path, base_flags: int, perm: int = 0o600) -> int:
     flags = base_flags
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    # A named pipe (an agent's `mkfifo`) would block the open until someone
+    # writes to it -- a worker thread stuck for good. Non-blocking, the open
+    # returns, and the type check below refuses it. (No effect on a file.)
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY
 
@@ -641,6 +652,11 @@ def _safe_open(p: Path, base: Path, base_flags: int, perm: int = 0o600) -> int:
     fd = os.open(str(p), flags, perm)
     try:
         st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise _UnsafeOpenError(
+                errno.EINVAL,
+                f"refused: {p!r} is not a regular file (a pipe, device or folder)",
+            )
         if hasattr(st, "st_nlink") and st.st_nlink > 1:
             raise _UnsafeOpenError(
                 errno.EMLINK,
@@ -841,6 +857,15 @@ async def _view_image(agent: Any, args: dict[str, Any]) -> str | ImageReply:
 
 def _view_image_io(agent: Any, args: dict[str, Any]) -> str | ImageReply:
     """The picture at `path`, as a reply the model sees, or why not."""
+    from taskgenie.llm import LLM
+
+    if LLM.pictures_refused:
+        return (
+            "ERROR: the model server doesn't take pictures (it refused one), so you "
+            "can't look at images here. Check visual work another way -- the "
+            "page's DOM and sizes, pixel colours read with Pillow -- and say in "
+            "your report that a person should look at it."
+        )
     area = args.get("area") or "workspace"
     if area == "workspace":
         base = _workspace_or_error(agent)
@@ -874,18 +899,31 @@ def _view_image_io(agent: Any, args: dict[str, Any]) -> str | ImageReply:
                 "you need (`clip=` or an element's `screenshot()`), use a smaller "
                 "viewport, or save it as JPEG."
             )
+        # No more than the limit, whatever the size said (a file still
+        # being written grows).
         chunks: list[bytes] = []
-        while chunk := os.read(fd, 1 << 16):
+        left = MAX_IMAGE_BYTES + 1
+        while left > 0 and (chunk := os.read(fd, min(1 << 16, left))):
             chunks.append(chunk)
+            left -= len(chunk)
     finally:
         os.close(fd)
     data = b"".join(chunks)
+    if len(data) > MAX_IMAGE_BYTES:
+        return f"ERROR: {path} is still growing past {MAX_IMAGE_BYTES // (1024 * 1024)} MB -- view it once it's written."
     info = image_info(data)
     if info is None:
         return (
             f"ERROR: {path} is not a picture this can show (PNG, JPEG, GIF or "
             "WebP) -- an SVG, HTML page or PDF: open it in the browser and "
             "screenshot it, then view the screenshot."
+        )
+    why = too_big(info)
+    if why:
+        return (
+            f"ERROR: {path} can't be shown: {why}. Scale it down first (Pillow: "
+            "`img.thumbnail((2048, 2048))`, then save it), or screenshot a smaller "
+            "viewport."
         )
     size_text = f"{info.width}x{info.height}, " if info.width and info.height else ""
     return ImageReply(

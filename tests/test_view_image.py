@@ -13,6 +13,7 @@ import sys
 import tempfile
 import zlib
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -92,10 +93,13 @@ def test_what_a_picture_costs() -> None:
     assert image_tokens(None, None) == images.MAX_IMAGE_TOKENS
     url = images.data_url("image/png", _png(1280, 720))
     assert url_tokens(url) == 920, "read from the header alone"
-    assert (
-        url_tokens(images.data_url("image/jpeg", _jpeg(64, 64)))
-        == images.MAX_IMAGE_TOKENS
-    )
+    # A JPEG's size comes after its metadata: read from the first 64 KB;
+    # buried past them, it counts as the most.
+    jpeg = _jpeg(64, 64)
+    buried = jpeg[:2] + b"\xff\xe2" + struct.pack(">H", 65535) + b"\x00" * 65533
+    buried += b"\xff\xe2" + struct.pack(">H", 20000) + b"\x00" * 19998 + jpeg[2:]
+    assert url_tokens(images.data_url("image/jpeg", jpeg)) == images.MIN_IMAGE_TOKENS
+    assert url_tokens(images.data_url("image/jpeg", buried)) == images.MAX_IMAGE_TOKENS
     # In a conversation's estimate: the picture, not its base64.
     reply = ImageReply("shot.png: PNG", url)
     message = {"role": "tool", "tool_call_id": "c1", "content": reply.content()}
@@ -159,6 +163,196 @@ def test_view_image_reads_safely() -> None:
         else:
             raise AssertionError(f"{escape} was read")
     print("[view_image_reads_safely] OK")
+
+
+def _png_header(width: int, height: int) -> bytes:
+    """Just a PNG's signature and IHDR: enough to say its size (a picture
+    that big needn't be built to test that it's refused)."""
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
+    crc = zlib.crc32(b"IHDR" + ihdr) & 0xFFFFFFFF
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + struct.pack(">I", 13)
+        + b"IHDR"
+        + ihdr
+        + struct.pack(">I", crc)
+    )
+
+
+def test_a_huge_picture_is_refused() -> None:
+    """A few hundred KB of PNG can hold a 30000x30000 picture the server
+    (and the browser) would decode in full: refused, with how to fix it."""
+    a = _agent_with_folders()
+    for name, (w, h), ok in (
+        ("bomb.png", (30000, 30000), False),
+        ("long.png", (20000, 100), False),  # past the side limit
+        ("big.png", (6000, 6000), True),  # 36 megapixels: fine
+    ):
+        Path(a.workspace_dir, name).write_bytes(_png_header(w, h))
+        reply = work._view_image_io(a, {"path": name})
+        if ok:
+            assert isinstance(reply, ImageReply), reply
+        else:
+            assert isinstance(reply, str) and "can't be shown" in reply, reply
+            assert "Scale it down" in reply
+    print("[a_huge_picture_is_refused] OK")
+
+
+def test_a_pipe_is_refused_not_waited_on() -> None:
+    """An agent's `mkfifo`: opening it would block until someone writes --
+    a worker thread stuck for good. Refused at once (it's not a file)."""
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not hasattr(os, "mkfifo"):
+        print("[a_pipe_is_refused_not_waited_on] skipped (no named pipes here)")
+        return
+    a = _agent_with_folders()
+    os.mkfifo(Path(a.workspace_dir, "pipe.png"))
+    with ThreadPoolExecutor(1) as pool:
+        reply = pool.submit(work._view_image_io, a, {"path": "pipe.png"}).result(
+            timeout=10
+        )
+    assert isinstance(reply, str) and "not a regular file" in reply, reply
+    print("[a_pipe_is_refused_not_waited_on] OK")
+
+
+def _refusal(status: int, message: str) -> Exception:
+    import httpx
+    from openai import BadRequestError, InternalServerError
+
+    request = httpx.Request("POST", "http://x/v1/chat/completions")
+    response = httpx.Response(status, request=request)
+    error = BadRequestError if status == 400 else InternalServerError
+    return error(message, response=response, body=None)
+
+
+async def test_a_server_that_refuses_pictures() -> None:
+    """A text-only model refuses any request with a picture in it. The
+    picture would stay in the agent's history, and every later request of
+    the agent would be refused: instead the request goes again without
+    it, and from then on no picture is sent (the same way each time) and
+    view_image says so."""
+    from types import SimpleNamespace
+
+    from taskgenie import llm as llm_module
+    from taskgenie.images import PICTURE_NOT_SHOWN
+    from taskgenie.llm import LMStudioClient
+
+    def has_picture(messages: list[dict]) -> bool:
+        return any(
+            isinstance(m.get("content"), list)
+            and any(p.get("type") == "image_url" for p in m["content"])
+            for m in messages
+        )
+
+    for status, message in (
+        (400, "This model does not support image input"),
+        (
+            500,
+            "image input is not supported - hint: you may need to provide the mmproj",
+        ),
+    ):
+        sent: list[list[dict]] = []
+
+        async def create(
+            sent: list[list[dict]] = sent,
+            status: int = status,
+            message: str = message,
+            **kwargs: Any,
+        ) -> Any:
+            sent.append(kwargs["messages"])
+            if has_picture(kwargs["messages"]):
+                raise _refusal(status, message)
+            msg = SimpleNamespace(content="Looked.", tool_calls=None)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=msg, finish_reason="stop")],
+                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
+            )
+
+        client = LMStudioClient()
+        client._make_client = lambda: SimpleNamespace(  # type: ignore[method-assign]
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        )
+        client._model = "m"
+        url = images.data_url("image/png", _png(8, 8))
+        history = [
+            {"role": "user", "content": "check the title screen"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "v1",
+                        "type": "function",
+                        "function": {"name": "view_image", "arguments": "{}"},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "v1",
+                "content": ImageReply("shot.png: PNG", url).content(),
+            },
+        ]
+        events = BUS.subscribe()
+        try:
+            result = await client.chat(list(history), agent_id="qa", label="QA")
+            assert result["content"] == "Looked."
+            assert client.pictures_refused, status
+            assert len(sent) == 2 and not has_picture(sent[1])
+            assert PICTURE_NOT_SHOWN in sent[1][-1]["content"]
+            assert history[-1]["content"][1]["type"] == "image_url", (
+                "the history is left as it is"
+            )
+            # From now on: sent without, at once.
+            await client.chat(list(history), agent_id="qa", label="QA")
+            assert len(sent) == 3 and not has_picture(sent[2])
+            told = []
+            while not events.empty():
+                e = events.get_nowait()
+                if e.kind == "error" and e.agent_id == "qa":
+                    told.append(e)
+            assert len(told) == 1 and "doesn't take pictures" in told[0].data["message"]
+        finally:
+            BUS.unsubscribe(events)
+
+    # A refusal that isn't about the picture stays what it was.
+    async def refuse_all(**kwargs: Any) -> Any:
+        raise _refusal(400, "Invalid tool schema")
+
+    client = LMStudioClient()
+    client._make_client = lambda: SimpleNamespace(  # type: ignore[method-assign]
+        chat=SimpleNamespace(completions=SimpleNamespace(create=refuse_all))
+    )
+    client._model = "m"
+    try:
+        await client.chat(list(history))
+    except Exception as e:  # noqa: BLE001
+        assert "Invalid tool schema" in str(e)
+    else:
+        raise AssertionError("the refusal was swallowed")
+    assert not client.pictures_refused
+
+    # And view_image tells agents, instead of sending more.
+    a = _agent_with_folders()
+    Path(a.workspace_dir, "shot.png").write_bytes(_png(8, 8))
+    saved = llm_module.LLM.pictures_refused
+    llm_module.LLM.pictures_refused = True
+    try:
+        reply = work._view_image_io(a, {"path": "shot.png"})
+        assert isinstance(reply, str) and "doesn't take pictures" in reply
+    finally:
+        llm_module.LLM.pictures_refused = saved
+    print("[a_server_that_refuses_pictures] OK")
+
+
+def test_a_jpeg_is_sized_and_named() -> None:
+    """A JPEG keeps its size after its metadata: read, it costs what it
+    costs (it counted as the most, 4096 tokens)."""
+    url = images.data_url("image/jpeg", _jpeg(1280, 720))
+    assert url_tokens(url) == 920
+    print("[a_jpeg_is_sized_and_named] OK")
 
 
 class _LookingLLM(ScriptedLLM):
@@ -300,12 +494,16 @@ def test_workers_are_told_their_machine() -> None:
 
 async def _amain() -> None:
     await test_the_agent_sees_the_picture()
+    await test_a_server_that_refuses_pictures()
 
 
 def main() -> None:
     test_what_a_picture_is()
     test_what_a_picture_costs()
     test_view_image_reads_safely()
+    test_a_huge_picture_is_refused()
+    test_a_pipe_is_refused_not_waited_on()
+    test_a_jpeg_is_sized_and_named()
     asyncio.run(_amain())
     test_vision_is_on_by_default()
     test_the_snippet_environment()

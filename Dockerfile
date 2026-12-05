@@ -88,7 +88,10 @@ RUN pip install --no-cache-dir "uv==${UV_VERSION}" \
 # `python -m playwright`). The global packages load from any folder:
 # NODE_PATH for `require`, and /node_modules for `import` (which ignores
 # NODE_PATH but looks in every parent folder's node_modules; a project's
-# own come first).
+# own come first). And npx finds their commands in /node_modules/.bin: it
+# looks in every parent's node_modules/.bin, then the global prefix --
+# which is a session's own folder in a snippet (so `npm -g` works), where
+# `npx tsc` would otherwise fetch a stranger's "tsc" package.
 ENV NODE_PATH=/usr/local/lib/node_modules
 RUN if [ "$WITH_NODE" = "true" ]; then \
       if [ "$WITH_BROWSER" = "true" ]; then \
@@ -97,7 +100,13 @@ RUN if [ "$WITH_NODE" = "true" ]; then \
       fi \
       && npm install -g --no-fund --no-audit typescript $runner $EXTRA_NPM \
       && npm cache clean --force \
-      && ln -s /usr/local/lib/node_modules /node_modules; \
+      && ln -s /usr/local/lib/node_modules /node_modules \
+      && mkdir /usr/local/lib/node_modules/.bin \
+      && for bin in /usr/local/bin/*; do \
+           case "$(readlink "$bin")" in \
+             ../lib/node_modules/*) ln -s "$bin" /usr/local/lib/node_modules/.bin/ ;; \
+           esac; \
+         done; \
     fi
 
 # Nothing runs as root. (/data and /projects belong to it: a volume takes

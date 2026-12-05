@@ -26,7 +26,7 @@ from typing import Any
 from taskgenie import voices as voices_module
 from taskgenie.config import CONFIG
 from taskgenie.events import BUS, Event
-from taskgenie.llm import LLM
+from taskgenie.llm import LLM, is_context_length_error
 
 # The narrator only needs the recent past, in brief.
 _QUEUE_EVENTS = 300
@@ -58,11 +58,19 @@ _TURN_OVER = frozenset(
 )
 # The closing narration when a session stops waits at most this long.
 FINAL_SECONDS = 60.0
-# A voice's conversation, at this share of the narrator's budget
-# (TASKGENIE_NARRATOR_CONTEXT), condenses all but its last KEEP_TURNS turns
-# to the lines said in them -- in one go: the server's cache restarts once.
+# A voice's conversation condenses at this share of the narrator's budget
+# (TASKGENIE_NARRATOR_CONTEXT) -- or sooner, so the reply still fits: a
+# server counts the room a reply may take (TASKGENIE_MAX_OUTPUT_TOKENS)
+# against its window. All but its newest turns become the lines said in
+# them, in one go: the server's cache restarts once.
 CONDENSE_AT = 0.8
+# The newest turns kept in full: at most KEEP_TURNS, and at most KEEP_SHARE
+# of the budget (a thinking model's turns are big). The transcript keeps at
+# most TRANSCRIPT_SHARE (its oldest lines go first): together well under the
+# condensing point, so the next turns don't condense again.
 KEEP_TURNS = 10
+KEEP_SHARE = 0.25
+TRANSCRIPT_SHARE = 0.35
 
 
 @dataclass
@@ -95,20 +103,49 @@ def _budget() -> int:
     return max(4096, min(CONFIG.ctx_window_tokens, CONFIG.narrator_context_tokens))
 
 
-def _condense(conversation: _Conversation, partner_name: str | None) -> None:
-    """All but the last KEEP_TURNS turns become transcript lines (what
-    the co-host said, what this voice said); the events and reasoning go.
-    If the transcript itself passes half the budget, its oldest lines go."""
+def _condense_at() -> int:
+    """Tokens at which a voice's conversation condenses (see CONDENSE_AT)."""
+    budget = _budget()
+    reply_room = min(max(0, CONFIG.max_output_tokens), budget // 4)
+    return min(int(CONDENSE_AT * budget), budget - reply_room)
+
+
+def _turn_tokens(turn: dict[str, Any]) -> int:
+    return (
+        sum(len(str(v)) for m in (turn["user"], turn["assistant"]) for v in m.values())
+        // 4
+    )
+
+
+def _condense(
+    conversation: _Conversation,
+    partner_name: str | None,
+    keep_share: float = KEEP_SHARE,
+) -> bool:
+    """The older turns become transcript lines (what the co-host said, what
+    this voice said); the events and reasoning go. The newest turns that fit
+    in `keep_share` of the budget stay whole (at most KEEP_TURNS). Past
+    TRANSCRIPT_SHARE of the budget, the transcript's oldest lines go.
+    Whether the conversation got any smaller."""
+    budget = _budget()
+    keep = size = 0
+    for t in reversed(conversation.turns):
+        size += _turn_tokens(t)
+        if keep >= KEEP_TURNS or size > keep_share * budget:
+            break
+        keep += 1
     turns = conversation.turns
-    keep = KEEP_TURNS if len(turns) > KEEP_TURNS else len(turns) // 2
     old, conversation.turns = turns[: len(turns) - keep], turns[len(turns) - keep :]
     for t in old:
         if t["heard"] and partner_name:
             conversation.transcript.append(f"{partner_name}: {t['heard']}")
         conversation.transcript.append(f"You: {t['said']}")
     lines = conversation.transcript
-    while lines and sum(len(line) for line in lines) // 4 > _budget() // 2:
+    shrank = bool(old)
+    while lines and sum(len(line) for line in lines) // 4 > TRANSCRIPT_SHARE * budget:
         del lines[: max(1, len(lines) // 4)]
+        shrank = True
+    return shrank
 
 
 # What a session phase change means, for the narration prompt.
@@ -266,13 +303,17 @@ class StoryNarrator:
         speaker = voices[self._turn % len(voices)]
         partner = next((v for v in voices if v != speaker), None)
         new = self._fresh()[-MAX_EVENTS_IN_PROMPT:]
-        self._new = 0
+        taken, self._new = self._new, 0
         heard = (
             self._last_line[1]
             if self._last_line is not None and self._last_line[0] == partner
             else None
         )
-        text = await self._generate(speaker, partner, new, heard)
+        try:
+            text = await self._generate(speaker, partner, new, heard)
+        except BaseException:
+            self._new += taken  # untold: the next narration takes them again
+            raise
         self._last = time.time()
         if not text:
             return
@@ -338,8 +379,8 @@ class StoryNarrator:
             BUS.unsubscribe(queue)
 
     def _take(self, event: Event) -> None:
-        if event.kind in ("story", "narrator"):
-            return  # our own output
+        if event.kind in ("story", "narrator") or event.agent_id == "narrator":
+            return  # our own output (and our calls' llm_call records)
         if self.session_id is not None and event.session_id != self.session_id:
             return  # another session's (or nobody's) events
         if event.kind == "session" and event.data.get("phase") in _TURN_OVER:
@@ -366,22 +407,26 @@ class StoryNarrator:
             parts.append(f'Your co-host, {names[partner].name}, just said: "{heard}"')
         parts.append("Your turn." if partner is not None else "Narrate this.")
         turn = {"role": "user", "content": "\n\n".join(parts)}
-        messages = conversation.messages(
-            voices_module.system_prompt(speaker, partner), turn
-        )
-        response = await LLM.chat(
-            messages=messages,
-            tools=None,
-            # Background: never in a worker's place (see scheduler).
-            lane="background",
-            label=f"Narrator: {names[speaker].name}",
-            # Its own conversation: the server caches each voice's.
-            conversation=f"narrator-{speaker}-{partner or 'solo'}",
-        )
+        system = voices_module.system_prompt(speaker, partner)
+        partner_name = names[partner].name if partner else None
+        messages = conversation.messages(system, turn)
+        condensed = False
+        try:
+            response = await _ask(messages, speaker, partner)
+        except Exception as e:
+            # Too long for the server (it counted sooner than this did: the
+            # reply's room, or its own tokens): condense harder, once.
+            if not is_context_length_error(e) or not _condense(
+                conversation, partner_name, keep_share=KEEP_SHARE / 2
+            ):
+                raise
+            condensed = True
+            messages = conversation.messages(system, turn)
+            response = await _ask(messages, speaker, partner)
         reply = (response.get("content") or "").strip()
         usage = response.get("usage") or {}
         if not reply:
-            _log_call(speaker, response, conversation, condensed=False)
+            _log_call(speaker, response, conversation, condensed=condensed)
             return ""
         line = voices_module.strip_label(reply, speaker)
         said: dict[str, Any] = {"role": "assistant", "content": reply}
@@ -404,11 +449,24 @@ class StoryNarrator:
         )
         if not used:
             used = sum(len(str(v)) for m in [*messages, said] for v in m.values()) // 4
-        condensed = used > CONDENSE_AT * _budget()
-        if condensed:
-            _condense(conversation, names[partner].name if partner else None)
+        if used > _condense_at():
+            condensed = _condense(conversation, partner_name) or condensed
         _log_call(speaker, response, conversation, condensed=condensed)
         return line
+
+
+async def _ask(
+    messages: list[dict[str, Any]], speaker: str, partner: str | None
+) -> dict[str, Any]:
+    return await LLM.chat(
+        messages=messages,
+        tools=None,
+        # Background: never in a worker's place (see scheduler).
+        lane="background",
+        label=f"Narrator: {voices_module.all_voices()[speaker].name}",
+        # Its own conversation: the server caches each voice's.
+        conversation=f"narrator-{speaker}-{partner or 'solo'}",
+    )
 
 
 def _log_call(

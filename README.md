@@ -300,7 +300,7 @@ full list with comments. Key vars:
 | `TASKGENIE_EXEC_MEMORY_MB` | `4096` | Memory one snippet and everything it starts may use together (`0` = no limit) |
 | `TASKGENIE_EXEC_MAX_PROCESSES` | `64` | Processes one snippet may have at once |
 | `TASKGENIE_EXEC_CPUS` | `2` | CPUs a sandboxed snippet may use |
-| `TASKGENIE_VISION` | `true` | The model takes pictures: agents get `view_image`, and a screenshot, chart or piece of art comes back as the tool's result for them to look at (the History tab shows it too). Set `false` for a text-only model: it would refuse every request after the first picture |
+| `TASKGENIE_VISION` | `true` | The model takes pictures: agents get `view_image`, and a screenshot, chart or piece of art comes back as the tool's result for them to look at (the History tab shows it too). Set `false` for a text-only model. (If the server refuses a request with a picture anyway, TaskGenie sends it again without, sends no picture after that, and `view_image` tells agents so.) |
 | `TASKGENIE_EXEC_BROWSER` | `false` | Snippets can run a headless browser (Python Playwright + Chromium): workers are told to test web pages in it. The container image built with `WITH_BROWSER=true` sets it |
 | `TASKGENIE_EXEC_CONCURRENCY` | CPUs, 2..8 | Snippets running at once, across all sessions (more wait their turn) |
 | `TASKGENIE_MAX_CONCURRENT_LLM` | `2` | Requests in flight at the model server: set it to the server's parallel slots. The rest wait in TaskGenie's queue, CEO and managers first |
@@ -315,7 +315,7 @@ full list with comments. Key vars:
 | `TASKGENIE_STREAM` | `true` | Stream replies (powers the live view); turn off if your server's streaming is broken |
 | `TASKGENIE_NARRATOR` | `true` | Story Mode narration (an extra LLM call about every 30s that never takes a worker's place: a free slot nobody is waiting for, or an idle reserved one) |
 | `TASKGENIE_NARRATOR_STYLE` | `cynic` | Who narrates new sessions: `cynic`, `zoomer`, `nature`, `noir`, `sports`, `linkedin`, `bard`, `mission`, `haiku`, `coach`, `surprise` (one at random), or two joined with `+` for a commentary duo that takes turns, each answering the other (`sports+nature`). The Story tab changes it while a session runs |
-| `TASKGENIE_NARRATOR_CONTEXT` | `262144` | Tokens each narrator voice's conversation may use (at most the window). At 80% all but its last 10 turns condense to the lines said in them: it keeps the whole story, only the details go |
+| `TASKGENIE_NARRATOR_CONTEXT` | `262144` | Tokens each narrator voice's conversation may use (at most the window). At 80% (or sooner, so the reply still fits) its older turns condense to the lines said in them: it keeps the whole story, only the details go. A server that says it's too long anyway gets it condensed further and asked again |
 | `TASKGENIE_NARRATOR_VOICES` | (none) | A JSON file of your own voices: `{"pirate": {"name": "Pirate", "blurb": "Arr", "style": "A pirate captain who..."}}` |
 | `TASKGENIE_WEB_HOST` | `127.0.0.1` | Web UI bind address; `0.0.0.0` for LAN / VPN access |
 | `TASKGENIE_WEB_PORT` | `8765` | Web UI port (the next free one is used if taken) |

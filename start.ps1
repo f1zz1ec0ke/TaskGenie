@@ -18,7 +18,6 @@ param(
 # Native commands report through $LASTEXITCODE; "Stop" would turn their
 # stderr into errors in Windows PowerShell.
 $ErrorActionPreference = "Continue"
-Set-Location -LiteralPath $PSScriptRoot
 
 $script:KeepOpen = $false
 
@@ -109,21 +108,27 @@ function Get-ServerLimits([string]$Url, [string]$Key) {
     # the server runs at once (Slots), as far as it says: llama.cpp's /props
     # (and servers like it), the model list (vLLM's max_model_len, n_ctx),
     # LM Studio's loaded models, Ollama's running ones. 0: it didn't say.
+    # Vision: whether it takes pictures ($null: it didn't say) -- /props'
+    # modalities, or LM Studio's "vlm" for a model that sees.
     $root = $Url -replace '/v1$', ''
-    $limits = @{ Context = 0; Slots = 0 }
+    $limits = @{ Context = 0; Slots = 0; Vision = $null }
     $props = Get-Json "$root/props" $Key
     if ($props) {
         if ($props.default_generation_settings.n_ctx) { $limits.Context = [int]$props.default_generation_settings.n_ctx }
         if ($props.total_slots) { $limits.Slots = [int]$props.total_slots }
+        if ($null -ne $props.modalities.vision) { $limits.Vision = [bool]$props.modalities.vision }
     }
     if (-not $limits.Context) {
         $first = @((Get-Json "$Url/models" $Key).data)[0]
         if ($first.max_model_len) { $limits.Context = [int]$first.max_model_len }
         elseif ($first.meta.n_ctx) { $limits.Context = [int]$first.meta.n_ctx }
     }
-    if (-not $limits.Context) {
-        $loaded = @((Get-Json "$root/api/v0/models" $Key).data | Where-Object { $_.state -eq "loaded" -and $_.loaded_context_length })[0]
-        if ($loaded) { $limits.Context = [int]$loaded.loaded_context_length }
+    if (-not $limits.Context -or $null -eq $limits.Vision) {
+        $loaded = @((Get-Json "$root/api/v0/models" $Key).data | Where-Object { $_.state -eq "loaded" })[0]
+        if ($loaded) {
+            if (-not $limits.Context -and $loaded.loaded_context_length) { $limits.Context = [int]$loaded.loaded_context_length }
+            if ($null -eq $limits.Vision -and $loaded.type -in @("vlm", "llm")) { $limits.Vision = ($loaded.type -eq "vlm") }
+        }
     }
     if (-not $limits.Context) {
         $running = @((Get-Json "$root/api/ps" $Key).models | Where-Object { $_.context_length })[0]
@@ -132,20 +137,25 @@ function Get-ServerLimits([string]$Url, [string]$Key) {
     return $limits
 }
 
-function Read-Number([string]$Question, [int]$Default) {
+function Read-Number([string]$Question, [int]$Default, [int]$Minimum = 1) {
+    # A whole number (32768, or 32k), at least $Minimum.
+    if ($Default -lt $Minimum) { $Default = $Minimum }
     while ($true) {
         $answer = (Read-Host "$Question [$Default]").Trim()
-        if (-not $answer) { return $Default }
-        if ($answer -match '^(\d+)\s*[kK]$') { return [int]$Matches[1] * 1024 }
-        if ($answer -match '^\d+$' -and [int]$answer -gt 0) { return [int]$answer }
-        Write-Host "A whole number, please (32768, or 32k)."
+        $number = $null
+        if (-not $answer) { $number = $Default }
+        elseif ($answer -match '^(\d+)\s*[kK]$') { $number = [int]$Matches[1] * 1024 }
+        elseif ($answer -match '^\d+$') { $number = [int]$answer }
+        if ($null -ne $number -and $number -ge $Minimum) { return $number }
+        if ($null -ne $number) { Write-Host "At least $Minimum, please (tokens: 32k is 32768)." }
+        else { Write-Host "A whole number, please (32768, or 32k)." }
     }
 }
 
 function ConvertTo-ContainerUrl([string]$Url) {
     # Inside the container "localhost" is the container itself: this
     # machine is host.docker.internal.
-    return ($Url -replace '^(https?://)(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])', '${1}host.docker.internal')
+    return ($Url -replace '^(https?://)(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?=[:/]|$)', '${1}host.docker.internal')
 }
 
 function Write-Utf8([string]$Name, [string]$Text) {
@@ -226,19 +236,23 @@ function Initialize-Settings {
     # and never sends more requests at once than the server runs: too high,
     # and requests fail (or queue behind workers); too low only costs speed.
     Write-Host ""
-    $limits = if ($probe.Status -eq 200) { Get-ServerLimits $url $key } else { @{ Context = 0; Slots = 0 } }
+    $limits = if ($probe.Status -eq 200) { Get-ServerLimits $url $key } else { @{ Context = 0; Slots = 0; Vision = $null } }
     $said = @()
     if ($limits.Context) { $said += "$($limits.Context) tokens per request" }
     if ($limits.Slots) { $said += "$($limits.Slots) requests at once" }
+    if ($limits.Vision -eq $true) { $said += "it takes pictures" }
+    if ($limits.Vision -eq $false) { $said += "no pictures" }
     if ($said.Count -gt 0) { Write-Host ("The server says: " + ($said -join ", ") + ".") -ForegroundColor Green }
     if (-not $limits.Context) {
         Write-Host "How much one request can hold is your server's setting for the model (LM Studio: Context Length)."
     }
     $contextDefault = if ($limits.Context) { $limits.Context } else { 32768 }
     $slotsDefault = if ($limits.Slots) { $limits.Slots } else { 2 }
-    $context = Read-Number "Context window: tokens one request can hold" $contextDefault
+    $context = Read-Number "Context window: tokens one request can hold" $contextDefault 1000
     $slots = Read-Number "Requests the server runs at once (its parallel slots)" $slotsDefault
-    $vision = Read-YesNo "Can the model see pictures (a vision model)? Agents can then look at their screenshots." $true
+    # (Unknown: yes. A server that refuses one, TaskGenie stops sending them.)
+    $see = $limits.Vision -ne $false
+    $vision = Read-YesNo "Can the model see pictures (a vision model)? Agents can then look at their screenshots." $see
     Write-EnvFile $url $key $vision $context $slots
     Write-Host "Saved to .env."
 }
@@ -256,10 +270,10 @@ function Get-Link([int]$WaitSeconds = 120) {
     $deadline = (Get-Date).AddSeconds($WaitSeconds)
     $token = $null
     while (-not $token) {
-        $logs = (docker compose logs --no-log-prefix taskgenie 2>$null) -join "`n"
-        $found = [regex]::Matches($logs, 'token=([A-Za-z0-9_-]+)')
-        if ($found.Count -gt 0) {
-            $token = $found[$found.Count - 1].Groups[1].Value
+        $line = docker compose logs --no-log-prefix taskgenie 2>$null |
+            Select-String -Pattern 'Web UI:\s+https?://\S*\?token=([A-Za-z0-9_-]+)' | Select-Object -First 1
+        if ($line) {
+            $token = $line.Matches[0].Groups[1].Value
         } elseif ((Get-Date) -gt $deadline) {
             return $null
         } else {
@@ -308,6 +322,7 @@ function Start-TaskGenie([bool]$Rebuild) {
 # Dot-sourced (tests): the functions only.
 if ($MyInvocation.InvocationName -eq ".") { return }
 
+Set-Location -LiteralPath $PSScriptRoot
 $script:KeepOpen = Test-FromExplorer
 switch ($Action) {
     "start" { Start-TaskGenie $false }

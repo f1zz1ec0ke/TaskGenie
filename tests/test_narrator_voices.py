@@ -179,7 +179,9 @@ async def test_a_duo_takes_turns_in_their_own_conversations() -> None:
         assert solo["conversation"].startswith("narrator-haiku")
         events = []
         while not seen.empty():
-            events.append(seen.get_nowait())
+            e = seen.get_nowait()
+            if e.session_id == "s-duo":  # not another test's session
+                events.append(e)
         stories = [e for e in events if e.kind == "story"]
         assert [e.data["lines"][0]["voice"] for e in stories] == [
             "noir",
@@ -282,7 +284,7 @@ async def test_the_server_count_triggers_condensing() -> None:
         logged = []
         while not seen.empty():
             e = seen.get_nowait()
-            if e.kind == "llm_call":
+            if e.kind == "llm_call" and e.agent_id == "narrator":
                 logged.append(e)
         assert len(logged) == 13 and all(e.agent_id == "narrator" for e in logged)
         assert (
@@ -337,6 +339,149 @@ def test_the_narrator_hears_the_user() -> None:
     assert lines[1].startswith("- A note from TaskGenie to GameLead")
     assert lines[2] == '- GameLead: messaged EngineWorker: "Status?"'
     print("[the_narrator_hears_the_user] OK")
+
+
+def test_the_narrator_ignores_its_own_calls() -> None:
+    """Its calls' llm_call records are its own output: taken as news, every
+    session's end got a closing narration about "Narrator: Cynic: llm_call"."""
+    n = narrator_module.StoryNarrator(session_id=None, voices=["cynic"])
+    n._take(Event("llm_call", "narrator", "Narrator: Cynic", data={"voice": "cynic"}))
+    n._take(Event("story", "narrator", "Narrator", data={"text": "x"}))
+    assert n._new == 0 and not n._untold()
+    n._take(Event("tool_call", "w1", "Dev", data={"tool": "write_file"}))
+    assert n._new == 1 and n._untold()
+    print("[the_narrator_ignores_its_own_calls] OK")
+
+
+def _context_error() -> Exception:
+    import httpx
+    from openai import BadRequestError
+
+    request = httpx.Request("POST", "http://x/v1/chat/completions")
+    return BadRequestError(
+        "the request exceeds the available context size",
+        response=httpx.Response(400, request=request),
+        body={"error": {"type": "exceed_context_size_error"}},
+    )
+
+
+async def test_a_refused_context_condenses_and_retries() -> None:
+    """A server that says the conversation is too long (sooner than the
+    narrator counted) gets it condensed and asked again, once -- before,
+    that voice was refused every 30 s for the rest of the session. Another
+    kind of failure loses nothing: the events go to the next narration."""
+    calls: list[list[dict[str, Any]]] = []
+    fail: list[str] = ["context"]
+
+    class _Model:
+        async def chat(self, messages: list, **_kwargs: Any) -> dict[str, Any]:
+            calls.append(list(messages))
+            if fail:
+                kind = fail.pop()
+                raise _context_error() if kind == "context" else RuntimeError("hiccup")
+            return {
+                "content": "Still here.",
+                "usage": {"prompt_tokens": 900, "completion_tokens": 9},
+            }
+
+    saved = narrator_module.LLM
+    narrator_module.LLM = _Model()  # type: ignore[assignment]
+    seen = BUS.subscribe()
+    try:
+        n = narrator_module.StoryNarrator(session_id=None, voices=["cynic"])
+        conv = n._contexts.setdefault(("cynic", None), narrator_module._Conversation())
+        for i in range(12):
+            conv.turns.append(
+                {
+                    "user": {"role": "user", "content": "events " * 50},
+                    "assistant": {"role": "assistant", "content": f"line {i}"},
+                    "heard": None,
+                    "said": f"line {i}",
+                }
+            )
+        n._take(Event("tool_call", "e1", "Dev", data={"tool": "write_file"}))
+        await n._narrate()
+        refused, retried = calls
+        assert len(refused) == 1 + 24 + 1
+        assert retried[1]["content"].startswith("The story so far")
+        assert "You: line 0" in retried[1]["content"] and len(retried) < len(refused)
+        assert conv.turns[-1]["said"] == "Still here."
+        logged = []
+        while not seen.empty():
+            e = seen.get_nowait()
+            if e.kind == "llm_call" and e.agent_id == "narrator":
+                logged.append(e)
+        assert len(logged) == 1 and logged[0].data["condensed"] is True
+
+        fail.append("other")
+        n._take(Event("tool_call", "e1", "Dev", data={"tool": "exec_code"}))
+        try:
+            await n._narrate()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("the failure was swallowed")
+        assert n._new == 1 and n._fresh()[-1].data.get("tool") == "exec_code"
+    finally:
+        BUS.unsubscribe(seen)
+        narrator_module.LLM = saved
+    print("[a_refused_context_condenses_and_retries] OK")
+
+
+def test_the_condensing_point_leaves_room_for_the_reply() -> None:
+    """A server counts the room a reply may take against its window: the
+    conversation condenses before prompt + reply room passes it."""
+    saved = (
+        CONFIG.ctx_window_tokens,
+        CONFIG.narrator_context_tokens,
+        CONFIG.max_output_tokens,
+    )
+    cases = [
+        # window, narrator budget, reply room -> condenses at
+        (128000, 262144, 32768, 96000),  # the reply's room decides
+        (262144, 262144, 32768, 209715),  # 80% decides
+        (8192, 262144, 32768, 6144),  # a small window: a quarter for the reply
+        (128000, 262144, 0, 102400),  # no reply limit sent
+    ]
+    try:
+        for window, narrator, reply, expected in cases:
+            object.__setattr__(CONFIG, "ctx_window_tokens", window)
+            object.__setattr__(CONFIG, "narrator_context_tokens", narrator)
+            object.__setattr__(CONFIG, "max_output_tokens", reply)
+            got = narrator_module._condense_at()
+            assert got == expected, (window, narrator, reply, got)
+    finally:
+        object.__setattr__(CONFIG, "ctx_window_tokens", saved[0])
+        object.__setattr__(CONFIG, "narrator_context_tokens", saved[1])
+        object.__setattr__(CONFIG, "max_output_tokens", saved[2])
+    print("[the_condensing_point_leaves_room_for_the_reply] OK")
+
+
+def test_recent_turns_are_kept_by_size() -> None:
+    """A thinking model's turns are big: the newest turns kept whole are
+    the ones that fit in a quarter of the budget (at most 10), so the
+    condensed conversation isn't over the line again at once."""
+    c = narrator_module._Conversation()
+    for i in range(8):
+        c.turns.append(
+            {
+                "user": {"role": "user", "content": "events"},
+                "assistant": {
+                    "role": "assistant",
+                    "content": f"line {i}",
+                    "reasoning_content": "r" * 40_000,  # ~10k tokens
+                },
+                "heard": None,
+                "said": f"line {i}",
+            }
+        )
+    budget = narrator_module._budget()
+    assert narrator_module._condense(c, None)
+    kept = sum(narrator_module._turn_tokens(t) for t in c.turns)
+    assert kept <= narrator_module.KEEP_SHARE * budget, (kept, budget)
+    assert c.turns and c.turns[-1]["said"] == "line 7"
+    assert c.transcript[0] == "You: line 0"
+    print("[recent_turns_are_kept_by_size] OK")
 
 
 def test_stats_count_the_narrator() -> None:
@@ -520,6 +665,7 @@ def test_the_session_keeps_its_voices(tmp_path: Path) -> None:
 async def _async_tests(root: Path) -> None:
     await test_a_duo_takes_turns_in_their_own_conversations()
     await test_the_server_count_triggers_condensing()
+    await test_a_refused_context_condenses_and_retries()
     (root / "hub").mkdir()
     await test_the_story_tab_changes_the_voices(root / "hub")
 
@@ -530,6 +676,9 @@ def main() -> int:
     test_choosing_voices()
     test_a_name_label_is_stripped()
     test_a_long_conversation_keeps_its_story()
+    test_the_narrator_ignores_its_own_calls()
+    test_the_condensing_point_leaves_room_for_the_reply()
+    test_recent_turns_are_kept_by_size()
     test_the_narrator_hears_the_user()
     test_stats_count_the_narrator()
     test_the_view_keeps_voices_and_lines()

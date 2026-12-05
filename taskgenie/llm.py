@@ -14,15 +14,18 @@ from typing import Any
 import httpx
 from openai import (
     APIConnectionError,
+    APIStatusError,
     APITimeoutError,
     AsyncOpenAI,
     BadRequestError,
     InternalServerError,
     RateLimitError,
+    UnprocessableEntityError,
 )
 
 from taskgenie.config import CONFIG
-from taskgenie.events import SESSION_ID
+from taskgenie.events import BUS, SESSION_ID, Event
+from taskgenie.images import has_pictures, without_pictures
 from taskgenie.scheduler import Lane, SlotScheduler
 
 logger = logging.getLogger(__name__)
@@ -55,6 +58,21 @@ _CTX_LIMIT_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+
+# Words a server's error uses when it's the picture it can't take.
+_PICTURE_WORDS = ("image", "vision", "multimodal", "mmproj", "picture")
+
+
+def _refuses_pictures(exc: BaseException) -> bool:
+    """Whether a refused request could be refused for its picture: any
+    400 / 422 but a context overflow, or a server error naming images."""
+    if isinstance(exc, (BadRequestError, UnprocessableEntityError)):
+        return not is_context_length_error(exc)
+    if isinstance(exc, APIStatusError):
+        text = str(exc).lower()
+        return any(word in text for word in _PICTURE_WORDS)
+    return False
 
 
 def is_context_length_error(exc: Exception) -> bool:
@@ -435,6 +453,10 @@ class LMStudioClient:
         # (`stream_options.include_usage`). Flipped off the first time a
         # server rejects the option.
         self._stream_usage = True
+        # The server refused a request with a picture in it, and took it
+        # without: from then on every request goes without (the same way
+        # each time, so caches still match), and view_image says so.
+        self.pictures_refused = False
 
     async def _loop_client(self) -> AsyncOpenAI:
         """This loop's client. Built in a thread the first time (once, however
@@ -489,6 +511,64 @@ class LMStudioClient:
         return self._model
 
     async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        lane: Lane = "worker",
+        agent_id: str | None = None,
+        label: str = "",
+        model_override: str | None = None,
+        on_delta: DeltaCallback | None = None,
+        conversation: str | None = None,
+    ) -> dict[str, Any]:
+        """`_chat`, for a server that may not take pictures: when one refuses
+        a request with a picture in it (view_image's), the request goes again
+        without; if that's taken, pictures were the trouble, and none are sent
+        again (`pictures_refused`). Otherwise an agent would carry the picture
+        in its history and every later request of its would be refused."""
+        if self.pictures_refused:
+            messages = without_pictures(messages)
+
+        async def send(msgs: list[dict[str, Any]]) -> dict[str, Any]:
+            return await self._chat(
+                msgs,
+                tools,
+                lane=lane,
+                agent_id=agent_id,
+                label=label,
+                model_override=model_override,
+                on_delta=on_delta,
+                conversation=conversation,
+            )
+
+        try:
+            return await send(messages)
+        except APIStatusError as e:
+            if not has_pictures(messages) or not _refuses_pictures(e):
+                raise
+            logger.warning("the model server refused a request with a picture: %s", e)
+            try:
+                result = await send(without_pictures(messages))
+            except Exception:  # noqa: BLE001 -- any failure without the picture: the picture wasn't (only) it
+                raise e from None
+            if not self.pictures_refused:
+                self.pictures_refused = True
+                BUS.publish(
+                    Event(
+                        "error",
+                        agent_id or "llm",
+                        label or "Model",
+                        data={
+                            "message": "The model server doesn't take pictures: "
+                            "TaskGenie sends none from now on, and view_image tells "
+                            "agents so (set TASKGENIE_VISION=false for this model)."
+                        },
+                    )
+                )
+            return result
+
+    async def _chat(
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
@@ -564,6 +644,7 @@ class LMStudioClient:
         deadline = time.monotonic() + CONFIG.llm_retry_seconds
         probe = object()
         attempt = 0
+        pictures = has_pictures(messages)
         while True:
             wait = self.endpoint.wait_for(probe)
             if wait:
@@ -594,6 +675,11 @@ class LMStudioClient:
             except _EndpointDown:
                 continue
             except _TRANSIENT as e:
+                if pictures and _refuses_pictures(e):
+                    # A server error about the picture: not the server
+                    # being down (chat() goes again without it).
+                    self.endpoint.release(probe)
+                    raise
                 attempt += 1
                 self.endpoint.failed(probe, e)
                 logger.warning(

@@ -11,6 +11,7 @@ pixels (16-pixel patches merged 2x2: Qwen's vision encoders), between 8 and
 from __future__ import annotations
 
 import base64
+import functools
 import struct
 from dataclasses import dataclass
 from typing import Any
@@ -22,6 +23,14 @@ MAX_IMAGE_TOKENS = 4096
 # Bigger files are refused (the agent is told to take a smaller one): the
 # picture is resent with every request until the history is compacted.
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
+# And bigger pictures: a few hundred KB of PNG can hold a 30000x30000 picture
+# that the server (and the browser showing it) would decode in full, ~2.7
+# GB, before scaling it down to MAX_IMAGE_TOKENS anyway.
+MAX_IMAGE_PIXELS = 40_000_000
+MAX_IMAGE_SIDE = 16384
+# Where a server refused pictures (see LMStudioClient.chat), what's sent in
+# a picture's place.
+PICTURE_NOT_SHOWN = "[picture not shown: the model server doesn't take pictures]"
 
 
 @dataclass(frozen=True)
@@ -132,15 +141,62 @@ def data_url(mime: str, data: bytes) -> str:
     return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
 
 
+def too_big(info: ImageInfo) -> str | None:
+    """Why a picture this size isn't shown (None: it's fine)."""
+    if not info.width or not info.height:
+        return "its size can't be read"
+    if max(info.width, info.height) > MAX_IMAGE_SIDE:
+        return (
+            f"it is {info.width}x{info.height} (the most is {MAX_IMAGE_SIDE} on a side)"
+        )
+    if info.width * info.height > MAX_IMAGE_PIXELS:
+        return (
+            f"it is {info.width}x{info.height}, {info.width * info.height // 1_000_000} "
+            f"megapixels (the most is {MAX_IMAGE_PIXELS // 1_000_000})"
+        )
+    return None
+
+
+@functools.lru_cache(maxsize=256)
 def url_tokens(url: str) -> int:
-    """`image_tokens` for a data: URL, from the header alone (PNG, GIF and
-    WebP keep their size in the first bytes; a JPEG counts as the most)."""
-    head = url.partition(",")[2][:64]
+    """`image_tokens` for a data: URL, from its first bytes: PNG, GIF and
+    WebP keep their size in the first few, a JPEG after its metadata (the
+    first 64 KB are read; past that it counts as the most). Cached: the
+    same picture is counted every turn."""
+    data = url.partition(",")[2]
+    head = data[:64] if data.startswith(("iVBOR", "R0lG", "UklG")) else data[:87384]
     try:
         info = image_info(base64.b64decode(head[: len(head) // 4 * 4]))
     except ValueError:
         info = None
     return image_tokens(info.width, info.height) if info else MAX_IMAGE_TOKENS
+
+
+def _is_picture(part: Any) -> bool:
+    return isinstance(part, dict) and part.get("type") == "image_url"
+
+
+def has_pictures(messages: list[dict[str, Any]]) -> bool:
+    return any(
+        isinstance(m.get("content"), list) and any(_is_picture(p) for p in m["content"])
+        for m in messages
+    )
+
+
+def without_pictures(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The messages with every picture replaced by PICTURE_NOT_SHOWN (as
+    plain text content), for a server that refuses pictures. A new list;
+    the messages given are left as they are."""
+    out = []
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, list) and any(_is_picture(p) for p in content):
+            text = "\n".join(
+                PICTURE_NOT_SHOWN if _is_picture(p) else part_text(p) for p in content
+            )
+            m = {**m, "content": text}
+        out.append(m)
+    return out
 
 
 def part_text(part: Any) -> str:

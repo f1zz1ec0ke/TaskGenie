@@ -10,9 +10,6 @@
 #   ./start.sh logs         follow the server's output
 #   ./start.sh link         open the web UI again (and print its link)
 #   ... --no-browser        print the link, don't open it
-set -uo pipefail
-cd "$(dirname "$0")" || exit 1
-
 no_browser=false
 
 fail() { printf '\n\033[31m%s\033[0m\n' "$1" >&2; exit 1; }
@@ -68,49 +65,70 @@ fetch() {
 # A whole-number field of the JSON on stdin: the first "name": 123.
 json_number() { grep -o "\"$1\" *: *[0-9][0-9]*" | head -n 1 | grep -o '[0-9]*$'; }
 
-# How many tokens one request can hold, then how many requests the server
-# runs at once, as far as it says (0: it didn't): llama.cpp's /props (and
-# servers like it), the model list (vLLM's max_model_len, n_ctx), LM
-# Studio's loaded models, Ollama's running ones.
+# How many tokens one request can hold, how many requests the server runs
+# at once, and whether it takes pictures, as far as it says (0 / unknown:
+# it didn't): llama.cpp's /props (and servers like it: context, slots,
+# modalities), the model list (vLLM's max_model_len, n_ctx), LM Studio's
+# loaded model (context, and "vlm" for one that sees), Ollama's running one.
 server_limits() {
-  local url=$1 key=$2 root=${1%/v1} body context="" slots=""
+  local url=$1 key=$2 root=${1%/v1} body context="" slots="" vision="" kind
   body=$(fetch "$root/props" "$key")
   if [ -n "$body" ]; then
     context=$(printf '%s' "$body" | json_number n_ctx)
     slots=$(printf '%s' "$body" | json_number total_slots)
+    vision=$(printf '%s' "$body" | grep -oE '"vision" *: *(true|false)' | head -n 1 | grep -oE '(true|false)$')
   fi
   if [ -z "$context" ]; then
     body=$(fetch "$url/models" "$key")
     context=$(printf '%s' "$body" | json_number max_model_len)
     [ -z "$context" ] && context=$(printf '%s' "$body" | json_number n_ctx)
   fi
-  [ -z "$context" ] && context=$(fetch "$root/api/v0/models" "$key" | json_number loaded_context_length)
+  if [ -z "$context" ] || [ -z "$vision" ]; then
+    body=$(fetch "$root/api/v0/models" "$key")
+    [ -z "$context" ] && context=$(printf '%s' "$body" | json_number loaded_context_length)
+    kind=$(printf '%s' "$body" | grep -oE '"type" *: *"[a-z]+"[^{}]*"state" *: *"loaded"' |
+      head -n 1 | grep -oE '"(vlm|llm)"' | tr -d '"')
+    if [ -z "$vision" ] && [ -n "$kind" ]; then
+      if [ "$kind" = vlm ]; then vision=true; else vision=false; fi
+    fi
+  fi
   [ -z "$context" ] && context=$(fetch "$root/api/ps" "$key" | json_number context_length)
-  echo "${context:-0} ${slots:-0}"
+  echo "${context:-0} ${slots:-0} ${vision:-unknown}"
 }
 
-# read_number QUESTION DEFAULT: a whole number (32768, or 32k).
+# read_number QUESTION DEFAULT [MINIMUM]: a whole number (32768, or 32k),
+# at least MINIMUM (1 if not given).
 read_number() {
-  local reply
+  local reply number min=${3:-1} default=$2
+  [ "$default" -lt "$min" ] && default=$min
   while :; do
-    read -r -p "$1 [$2] " reply
-    reply=${reply:-$2}
+    read -r -p "$1 [$default] " reply
+    reply=${reply:-$default}
+    number=""
     case "$reply" in
       *[kK])
         reply=${reply%[kK]}
         reply=${reply% }
-        case "$reply" in '' | *[!0-9]*) ;; *) echo $((10#$reply * 1024)); return ;; esac ;;
+        case "$reply" in '' | *[!0-9]*) ;; *) number=$((10#$reply * 1024)) ;; esac ;;
       '' | *[!0-9]*) ;;
-      *) if [ $((10#$reply)) -gt 0 ]; then echo $((10#$reply)); return; fi ;;
+      *) number=$((10#$reply)) ;;
     esac
-    echo "A whole number, please (32768, or 32k)." >&2
+    if [ -n "$number" ] && [ "$number" -ge "$min" ]; then
+      echo "$number"
+      return
+    fi
+    if [ -n "$number" ]; then
+      echo "At least $min, please (tokens: 32k is 32768)." >&2
+    else
+      echo "A whole number, please (32768, or 32k)." >&2
+    fi
   done
 }
 
 # Inside the container "localhost" is the container itself: this machine is
 # host.docker.internal.
 container_url() {
-  printf '%s' "$1" | sed -E 's#^(https?://)(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])#\1host.docker.internal#'
+  printf '%s' "$1" | sed -E 's#^(https?://)(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])([:/]|$)#\1host.docker.internal\3#'
 }
 
 # .env from .env.example, with the answers filled in: url, key, vision,
@@ -170,11 +188,14 @@ setup() {
   echo
   echo "TaskGenie needs a model server with an OpenAI-compatible API (LM Studio,"
   echo "llama.cpp's server, vLLM, Ollama...), with a model that calls tools."
-  local url key="" vision=false result status="" models limits context slots said=""
+  local url key="" vision=false result status="" models limits context slots seen said=""
   read -r -p "Its address [http://localhost:1234/v1]: " url
   url=${url:-http://localhost:1234/v1}
   url=${url%/}
   case "$url" in http://* | https://*) ;; *) url="http://$url" ;; esac
+  if [ "$(uname -s)" = Linux ] && [ "$(container_url "$url")" != "$url" ]; then
+    warn "On Linux, TaskGenie's container reaches this machine through Docker's network, not its localhost: the model server has to listen there too (llama-server --host 0.0.0.0; Ollama: OLLAMA_HOST=0.0.0.0; LM Studio: Serve on Local Network)."
+  fi
   if command -v curl >/dev/null 2>&1; then
     result=$(probe_models "$url" "")
     status=$(printf '%s\n' "$result" | head -n 1)
@@ -196,21 +217,25 @@ setup() {
   # never sends more requests at once than the server runs: too high, and
   # requests fail (or queue behind workers); too low only costs speed.
   echo
-  limits="0 0"
+  limits="0 0 unknown"
   [ "$status" = 200 ] && limits=$(server_limits "$url" "$key")
-  context=${limits% *}
-  slots=${limits#* }
+  read -r context slots seen <<<"$limits"
   [ "$context" != 0 ] && said="$context tokens per request"
   [ "$slots" != 0 ] && said="${said:+$said, }$slots requests at once"
+  [ "$seen" = true ] && said="${said:+$said, }it takes pictures"
+  [ "$seen" = false ] && said="${said:+$said, }no pictures"
   [ -n "$said" ] && ok "The server says: $said."
   if [ "$context" = 0 ]; then
     echo "How much one request can hold is your server's setting for the model (LM Studio: Context Length)."
     context=32768
   fi
   [ "$slots" = 0 ] && slots=2
-  context=$(read_number "Context window: tokens one request can hold" "$context")
+  context=$(read_number "Context window: tokens one request can hold" "$context" 1000)
   slots=$(read_number "Requests the server runs at once (its parallel slots)" "$slots")
-  yes_no "Can the model see pictures (a vision model)? Agents can then look at their screenshots." y && vision=true
+  # (Unknown: yes. A server that refuses one, TaskGenie stops sending them.)
+  local see=y
+  [ "$seen" = false ] && see=n
+  yes_no "Can the model see pictures (a vision model)? Agents can then look at their screenshots." "$see" && vision=true
   write_env "$url" "$key" "$vision" "$context" "$slots"
   echo "Saved to .env."
 }
@@ -231,7 +256,7 @@ get_link() {
   local deadline=$((SECONDS + ${1:-120})) token="" mapped port=8765
   while [ -z "$token" ]; do
     token=$(docker compose logs --no-log-prefix taskgenie 2>/dev/null |
-      grep -o 'token=[A-Za-z0-9_-]*' | tail -n 1 | cut -d= -f2)
+      grep -m 1 -oE 'Web UI: +https?://[^ ]*\?token=[A-Za-z0-9_-]+' | sed -E 's/.*token=//')
     if [ -z "$token" ]; then
       [ "$SECONDS" -ge "$deadline" ] && return 1
       sleep 2
@@ -266,7 +291,7 @@ start_taskgenie() {
   start_docker
   setup
   toolbox
-  if running && [ "$1" != rebuild ]; then
+  if running && [ "${1:-}" != rebuild ]; then
     echo "TaskGenie is already running (./start.sh update rebuilds it with the latest code)."
   else
     echo
@@ -306,5 +331,7 @@ main() {
 
 # Sourced (tests): the functions only.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  set -uo pipefail
+  cd "$(dirname "$0")" || exit 1
   main "$@"
 fi
