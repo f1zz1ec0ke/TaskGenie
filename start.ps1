@@ -1,0 +1,263 @@
+# TaskGenie launcher for Windows: starts Docker if it isn't running, sets
+# TaskGenie up on the first run, builds and starts its container (agents'
+# code runs in there, not on your machine) and opens the web UI.
+#
+#   start.cmd               start TaskGenie and open the web UI
+#   start.cmd update        rebuild it with the latest code, restart it
+#   start.cmd stop          stop it (sessions are kept)  -- or stop.cmd
+#   start.cmd logs          follow the server's output
+#   start.cmd link          open the web UI again (and print its link)
+#   ... -NoBrowser          print the link, don't open it
+param(
+    [Parameter(Position = 0)]
+    [ValidateSet("start", "update", "stop", "logs", "link")]
+    [string]$Action = "start",
+    [switch]$NoBrowser
+)
+
+# Native commands report through $LASTEXITCODE; "Stop" would turn their
+# stderr into errors in Windows PowerShell.
+$ErrorActionPreference = "Continue"
+Set-Location -LiteralPath $PSScriptRoot
+
+$script:KeepOpen = $false
+
+function Test-FromExplorer {
+    # Double-clicked (start.cmd, or "Run with PowerShell"): the window
+    # closes when this ends, so it waits to be read.
+    try {
+        $self = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop
+        $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($self.ParentProcessId)" -ErrorAction Stop
+        if ($parent.Name -eq "explorer.exe") { return $true }
+        if ($parent.Name -ne "cmd.exe") { return $false }
+        $grandparent = Get-Process -Id $parent.ParentProcessId -ErrorAction Stop
+        return $grandparent.ProcessName -eq "explorer"
+    } catch {
+        return $false
+    }
+}
+
+function Wait-ToClose {
+    if ($script:KeepOpen) { [void](Read-Host "Press Enter to close") }
+}
+
+function Fail([string]$Message) {
+    Write-Host ""
+    Write-Host $Message -ForegroundColor Red
+    Wait-ToClose
+    exit 1
+}
+
+function Test-DockerUp {
+    cmd /c "docker info >nul 2>&1"
+    return $LASTEXITCODE -eq 0
+}
+
+function Start-DockerIfNeeded {
+    if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+        Fail "Docker isn't installed. Install Docker Desktop (https://docs.docker.com/desktop/setup/install/windows-install/), then run this again."
+    }
+    if (Test-DockerUp) { return }
+    $exe = Join-Path $env:ProgramFiles "Docker\Docker\Docker Desktop.exe"
+    if (-not (Test-Path -LiteralPath $exe)) {
+        Fail "Docker isn't running. Start Docker Desktop, then run this again."
+    }
+    Write-Host "Starting Docker Desktop (this can take a minute)..."
+    Start-Process -FilePath $exe
+    $deadline = (Get-Date).AddMinutes(3)
+    while (-not (Test-DockerUp)) {
+        if ((Get-Date) -gt $deadline) {
+            Fail "Docker didn't come up within 3 minutes. Start Docker Desktop yourself, then run this again."
+        }
+        Start-Sleep -Seconds 3
+    }
+    Write-Host "Docker is running."
+}
+
+function Test-Running {
+    $id = docker compose ps --status running -q taskgenie 2>$null
+    return [bool]$id
+}
+
+function Get-Models([string]$Url, [string]$Key) {
+    # What the server at $Url offers: Status (its HTTP status; 0: no
+    # answer) and Models (their ids).
+    $headers = @{}
+    if ($Key) { $headers["Authorization"] = "Bearer $Key" }
+    try {
+        $reply = Invoke-RestMethod -Uri "$Url/models" -Headers $headers -TimeoutSec 5 -UseBasicParsing
+        return @{ Status = 200; Models = @($reply.data | ForEach-Object { $_.id }) }
+    } catch {
+        $status = 0
+        if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
+        return @{ Status = $status; Models = @() }
+    }
+}
+
+function ConvertTo-ContainerUrl([string]$Url) {
+    # Inside the container "localhost" is the container itself: this
+    # machine is host.docker.internal.
+    return ($Url -replace '^(https?://)(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])', '${1}host.docker.internal')
+}
+
+function Write-Utf8([string]$Name, [string]$Text) {
+    $path = Join-Path (Get-Location).Path $Name
+    [System.IO.File]::WriteAllText($path, ($Text -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding $false))
+}
+
+function Write-EnvFile([string]$Url, [string]$Key, [bool]$Vision) {
+    # .env from .env.example, with the answers filled in.
+    if (-not (Test-Path -LiteralPath ".env.example")) {
+        Fail "No .env.example here: run this from TaskGenie's folder."
+    }
+    $lines = @(Get-Content -LiteralPath ".env.example" -Encoding UTF8)
+    $out = foreach ($line in $lines) {
+        if ($line -like "TASKGENIE_BASE_URL=*") { "TASKGENIE_BASE_URL=$Url" }
+        elseif ($line -like "TASKGENIE_API_KEY=*") { "TASKGENIE_API_KEY=$Key" }
+        elseif ($Vision -and $line -like "TASKGENIE_VISION=*") { "TASKGENIE_VISION=true" }
+        else { $line }
+    }
+    $out += ""
+    $out += "# Where TaskGenie's container reaches the model server (the launcher wrote this)."
+    $out += "TASKGENIE_CONTAINER_BASE_URL=$(ConvertTo-ContainerUrl $Url)"
+    Write-Utf8 ".env" (($out -join "`n") + "`n")
+}
+
+function Write-OverrideFile([bool]$Tools) {
+    $flag = if ($Tools) { '"true"' } else { '"false"' }
+    Write-Utf8 "compose.override.yaml" @"
+# This machine's additions to compose.yaml (the launcher wrote this; docker
+# compose merges it in, git ignores it). Change a line, then: start.cmd update
+services:
+  taskgenie:
+    build:
+      args:
+        # Node.js for the agents, and a real browser to test web pages in.
+        WITH_NODE: $flag
+        WITH_BROWSER: $flag
+        # More for the agents (when one asks for a tool: a TOOL REQUEST):
+        # EXTRA_APT: "ffmpeg imagemagick pandoc golang default-jdk-headless"
+        # EXTRA_PIP: "scipy scikit-learn"
+        # EXTRA_NPM: "vite eslint"
+
+"@
+}
+
+function Read-YesNo([string]$Question, [bool]$Default) {
+    $hint = if ($Default) { "[Y/n]" } else { "[y/N]" }
+    $answer = (Read-Host "$Question $hint").Trim()
+    if (-not $answer) { return $Default }
+    return $answer.ToLower().StartsWith("y")
+}
+
+function Initialize-Settings {
+    if (Test-Path -LiteralPath ".env") { return }
+    Write-Host "First run: a few questions (the answers go into .env; edit it any time)."
+    Write-Host ""
+    Write-Host "TaskGenie needs a model server with an OpenAI-compatible API (LM Studio,"
+    Write-Host "llama.cpp's server, vLLM, Ollama...), with a model that calls tools."
+    $url = (Read-Host "Its address [http://localhost:1234/v1]").Trim().TrimEnd("/")
+    if (-not $url) { $url = "http://localhost:1234/v1" }
+    if ($url -notmatch '^https?://') { $url = "http://$url" }
+    $key = ""
+    $probe = Get-Models $url ""
+    if ($probe.Status -eq 401 -or $probe.Status -eq 403) {
+        $key = (Read-Host "It asks for an API key").Trim()
+        $probe = Get-Models $url $key
+    }
+    if ($probe.Models.Count -gt 0) {
+        Write-Host ("Found it. Models: " + ($probe.Models -join ", ")) -ForegroundColor Green
+    } elseif ($probe.Status -eq 0) {
+        Write-Host "No answer from $url right now: fine if it isn't running yet (TaskGenie waits for it)." -ForegroundColor Yellow
+    } else {
+        Write-Host "$url answered with HTTP $($probe.Status): check the address (it usually ends in /v1)." -ForegroundColor Yellow
+    }
+    $vision = Read-YesNo "Can the model see pictures (a vision model)? Agents can then look at their screenshots." $false
+    Write-EnvFile $url $key $vision
+    Write-Host "Saved to .env."
+}
+
+function Initialize-Toolbox {
+    if (Test-Path -LiteralPath "compose.override.yaml") { return }
+    Write-Host ""
+    $tools = Read-YesNo "Give agents Node.js and a real browser (Chromium) to test web pages in? About 1.5 GB more to download, once." $true
+    Write-OverrideFile $tools
+}
+
+function Get-Link([int]$WaitSeconds = 120) {
+    # The sign-in link the server printed (its token is kept between
+    # restarts), on the port this machine reaches it at.
+    $deadline = (Get-Date).AddSeconds($WaitSeconds)
+    $token = $null
+    while (-not $token) {
+        $logs = (docker compose logs --no-log-prefix taskgenie 2>$null) -join "`n"
+        $found = [regex]::Matches($logs, 'token=([A-Za-z0-9_-]+)')
+        if ($found.Count -gt 0) {
+            $token = $found[$found.Count - 1].Groups[1].Value
+        } elseif ((Get-Date) -gt $deadline) {
+            return $null
+        } else {
+            Start-Sleep -Seconds 2
+        }
+    }
+    $port = "8765"
+    $mapped = docker compose port taskgenie 8765 2>$null | Select-Object -First 1
+    if ($mapped -match ':(\d+)\s*$') { $port = $Matches[1] }
+    return "http://127.0.0.1:$port/?token=$token"
+}
+
+function Open-Ui([int]$WaitSeconds = 120) {
+    $link = Get-Link $WaitSeconds
+    if (-not $link) { Fail "TaskGenie didn't start. See what it said:  start.cmd logs" }
+    Write-Host ""
+    Write-Host "TaskGenie is running: $link" -ForegroundColor Green
+    if (-not $NoBrowser) { Start-Process $link }
+}
+
+function Get-ProjectsDir {
+    $dir = "TaskGenie-projects"
+    $line = Get-Content -LiteralPath ".env" -ErrorAction SilentlyContinue |
+        Where-Object { $_ -match '^\s*TASKGENIE_PROJECTS_HOST_DIR=(.+)$' } | Select-Object -Last 1
+    if ($line -match '=(.+)$') { $dir = $Matches[1].Trim() }
+    return [System.IO.Path]::GetFullPath([System.IO.Path]::Combine((Get-Location).Path, $dir))
+}
+
+function Start-TaskGenie([bool]$Rebuild) {
+    Start-DockerIfNeeded
+    Initialize-Settings
+    Initialize-Toolbox
+    if ((Test-Running) -and -not $Rebuild) {
+        Write-Host "TaskGenie is already running (start.cmd update rebuilds it with the latest code)."
+    } else {
+        Write-Host ""
+        Write-Host "Building and starting TaskGenie (the first build takes a few minutes)..."
+        docker compose up -d --build
+        if ($LASTEXITCODE -ne 0) { Fail "docker compose couldn't start TaskGenie (see above)." }
+    }
+    Open-Ui
+    Write-Host "Your projects land in: $(Get-ProjectsDir)"
+    Write-Host "Stop it with stop.cmd (sessions are kept). start.cmd opens it again."
+}
+
+# Dot-sourced (tests): the functions only.
+if ($MyInvocation.InvocationName -eq ".") { return }
+
+$script:KeepOpen = Test-FromExplorer
+switch ($Action) {
+    "start" { Start-TaskGenie $false }
+    "update" { Start-TaskGenie $true }
+    "link" {
+        if (-not (Test-DockerUp) -or -not (Test-Running)) { Fail "TaskGenie isn't running: start.cmd starts it." }
+        Open-Ui 5
+    }
+    "logs" { docker compose logs -f --tail 200 taskgenie }
+    "stop" {
+        if (-not (Test-DockerUp) -or -not (Test-Running)) {
+            Write-Host "TaskGenie isn't running."
+        } else {
+            docker compose stop
+            Write-Host "Stopped. Sessions are kept: start.cmd starts it again (and resumes them from the UI)."
+        }
+    }
+}
+Wait-ToClose

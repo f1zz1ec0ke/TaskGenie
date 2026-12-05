@@ -37,6 +37,32 @@ the hood.
 - **Blockers + questions** -- Agents `report_blocker` up the chain; only the CEO asks you (`ask_user`).
 - **MCP tools** -- Drop a `mcp.json` and workers get external tools automatically.
 
+## Quick start
+
+You need [Docker](https://docs.docker.com/get-docker/) (Docker Desktop on
+Windows and macOS) and a model server with an OpenAI-compatible API (LM
+Studio, llama.cpp, vLLM, Ollama...) running a model that calls tools.
+
+- **Windows:** double-click `start.cmd`
+- **Linux / macOS:** `./start.sh`
+
+The first time, it asks where your model server is (and checks it
+answers), whether the model can see pictures, and whether agents get Node.js
+and a real browser to test web pages in. Then it builds TaskGenie's
+container -- agents' code runs in there, not on your machine -- starts it
+and opens the web UI, signed in. It starts Docker Desktop if it isn't
+running.
+
+Run it again any time to open the UI. `update` rebuilds TaskGenie with the
+latest code, `stop` stops it (`stop.cmd` on Windows; sessions are kept),
+`logs` follows the server's output and `link` opens the UI again:
+`start.cmd update`, `./start.sh logs`. Deliverables land in
+`TaskGenie-projects/`; the answers are in `.env` and
+`compose.override.yaml`, yours to edit (see
+[Configuration](#configuration)).
+
+To run it without Docker, read on.
+
 ## Requirements
 
 - Python 3.11+

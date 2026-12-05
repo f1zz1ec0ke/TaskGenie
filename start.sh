@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# TaskGenie launcher for Linux and macOS: starts Docker if it isn't running
+# (macOS), sets TaskGenie up on the first run, builds and starts its
+# container (agents' code runs in there, not on your machine) and opens the
+# web UI.
+#
+#   ./start.sh              start TaskGenie and open the web UI
+#   ./start.sh update       rebuild it with the latest code, restart it
+#   ./start.sh stop         stop it (sessions are kept)
+#   ./start.sh logs         follow the server's output
+#   ./start.sh link         open the web UI again (and print its link)
+#   ... --no-browser        print the link, don't open it
+set -uo pipefail
+cd "$(dirname "$0")" || exit 1
+
+no_browser=false
+
+fail() { printf '\n\033[31m%s\033[0m\n' "$1" >&2; exit 1; }
+ok() { printf '\033[32m%s\033[0m\n' "$1"; }
+warn() { printf '\033[33m%s\033[0m\n' "$1"; }
+
+docker_up() { docker info >/dev/null 2>&1; }
+
+start_docker() {
+  command -v docker >/dev/null 2>&1 ||
+    fail "Docker isn't installed. Install it (https://docs.docker.com/get-docker/), then run this again."
+  if ! docker_up; then
+    if [ "$(uname -s)" = Darwin ]; then
+      echo "Starting Docker Desktop (this can take a minute)..."
+      open -a Docker || fail "Docker isn't running. Start Docker Desktop, then run this again."
+    else
+      fail "Docker isn't running, or you can't use it. Start it (sudo systemctl start docker); if it's running, add yourself to the docker group (sudo usermod -aG docker \$USER, then log in again)."
+    fi
+    local i
+    for i in $(seq 60); do
+      docker_up && break
+      [ "$i" = 60 ] && fail "Docker didn't come up within 3 minutes. Start it yourself, then run this again."
+      sleep 3
+    done
+    echo "Docker is running."
+  fi
+  docker compose version >/dev/null 2>&1 ||
+    fail "This needs Docker Compose v2 (the 'docker compose' command): update Docker."
+}
+
+running() { [ -n "$(docker compose ps --status running -q taskgenie 2>/dev/null)" ]; }
+
+# The server's HTTP status for its model list (000: no answer), then its
+# models, one per line.
+probe_models() {
+  local url=$1 key=$2 body status
+  local auth=()
+  [ -n "$key" ] && auth=(-H "Authorization: Bearer $key")
+  body=$(mktemp)
+  status=$(curl -s -m 5 -o "$body" -w '%{http_code}' ${auth[@]+"${auth[@]}"} "$url/models" 2>/dev/null) || status=000
+  echo "${status:-000}"
+  [ "$status" = 200 ] && grep -o '"id" *: *"[^"]*"' "$body" | sed 's/.*: *"\(.*\)"$/\1/'
+  rm -f "$body"
+}
+
+# Inside the container "localhost" is the container itself: this machine is
+# host.docker.internal.
+container_url() {
+  printf '%s' "$1" | sed -E 's#^(https?://)(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])#\1host.docker.internal#'
+}
+
+# .env from .env.example, with the answers filled in: url, key, vision.
+write_env() {
+  local url=$1 key=$2 vision=$3 line
+  [ -f .env.example ] || fail "No .env.example here: run this from TaskGenie's folder."
+  {
+    while IFS= read -r line || [ -n "$line" ]; do
+      line=${line%$'\r'}
+      case "$line" in
+        TASKGENIE_BASE_URL=*) printf 'TASKGENIE_BASE_URL=%s\n' "$url" ;;
+        TASKGENIE_API_KEY=*) printf 'TASKGENIE_API_KEY=%s\n' "$key" ;;
+        TASKGENIE_VISION=*)
+          if [ "$vision" = true ]; then echo "TASKGENIE_VISION=true"; else printf '%s\n' "$line"; fi ;;
+        *) printf '%s\n' "$line" ;;
+      esac
+    done < .env.example
+    echo
+    echo "# Where TaskGenie's container reaches the model server (the launcher wrote this)."
+    printf 'TASKGENIE_CONTAINER_BASE_URL=%s\n' "$(container_url "$url")"
+  } > .env
+}
+
+write_override() {
+  local flag='"false"'
+  [ "$1" = true ] && flag='"true"'
+  cat > compose.override.yaml <<EOF
+# This machine's additions to compose.yaml (the launcher wrote this; docker
+# compose merges it in, git ignores it). Change a line, then: ./start.sh update
+services:
+  taskgenie:
+    build:
+      args:
+        # Node.js for the agents, and a real browser to test web pages in.
+        WITH_NODE: $flag
+        WITH_BROWSER: $flag
+        # More for the agents (when one asks for a tool: a TOOL REQUEST):
+        # EXTRA_APT: "ffmpeg imagemagick pandoc golang default-jdk-headless"
+        # EXTRA_PIP: "scipy scikit-learn"
+        # EXTRA_NPM: "vite eslint"
+EOF
+}
+
+# yes_no QUESTION DEFAULT(y|n)
+yes_no() {
+  local hint="[y/N]" reply
+  [ "$2" = y ] && hint="[Y/n]"
+  read -r -p "$1 $hint " reply
+  case "${reply:-$2}" in [Yy]*) return 0 ;; *) return 1 ;; esac
+}
+
+setup() {
+  [ -f .env ] && return
+  echo "First run: a few questions (the answers go into .env; edit it any time)."
+  echo
+  echo "TaskGenie needs a model server with an OpenAI-compatible API (LM Studio,"
+  echo "llama.cpp's server, vLLM, Ollama...), with a model that calls tools."
+  local url key="" vision=false result status models
+  read -r -p "Its address [http://localhost:1234/v1]: " url
+  url=${url:-http://localhost:1234/v1}
+  url=${url%/}
+  case "$url" in http://* | https://*) ;; *) url="http://$url" ;; esac
+  if command -v curl >/dev/null 2>&1; then
+    result=$(probe_models "$url" "")
+    status=$(printf '%s\n' "$result" | head -n 1)
+    if [ "$status" = 401 ] || [ "$status" = 403 ]; then
+      read -r -p "It asks for an API key: " key
+      result=$(probe_models "$url" "$key")
+      status=$(printf '%s\n' "$result" | head -n 1)
+    fi
+    models=$(printf '%s\n' "$result" | tail -n +2 | paste -sd, - | sed 's/,/, /g')
+    if [ -n "$models" ]; then
+      ok "Found it. Models: $models"
+    elif [ "$status" = 000 ]; then
+      warn "No answer from $url right now: fine if it isn't running yet (TaskGenie waits for it)."
+    else
+      warn "$url answered with HTTP $status: check the address (it usually ends in /v1)."
+    fi
+  fi
+  yes_no "Can the model see pictures (a vision model)? Agents can then look at their screenshots." n && vision=true
+  write_env "$url" "$key" "$vision"
+  echo "Saved to .env."
+}
+
+toolbox() {
+  [ -f compose.override.yaml ] && return
+  echo
+  if yes_no "Give agents Node.js and a real browser (Chromium) to test web pages in? About 1.5 GB more to download, once." y; then
+    write_override true
+  else
+    write_override false
+  fi
+}
+
+# The sign-in link the server printed (its token is kept between restarts),
+# on the port this machine reaches it at. $1: seconds to wait for it.
+get_link() {
+  local deadline=$((SECONDS + ${1:-120})) token="" mapped port=8765
+  while [ -z "$token" ]; do
+    token=$(docker compose logs --no-log-prefix taskgenie 2>/dev/null |
+      grep -o 'token=[A-Za-z0-9_-]*' | tail -n 1 | cut -d= -f2)
+    if [ -z "$token" ]; then
+      [ "$SECONDS" -ge "$deadline" ] && return 1
+      sleep 2
+    fi
+  done
+  mapped=$(docker compose port taskgenie 8765 2>/dev/null | head -n 1 | tr -d '\r')
+  [ -n "$mapped" ] && port=${mapped##*:}
+  printf 'http://127.0.0.1:%s/?token=%s\n' "$port" "$token"
+}
+
+open_ui() {
+  local link
+  link=$(get_link "${1:-120}") || fail "TaskGenie didn't start. See what it said:  ./start.sh logs"
+  echo
+  ok "TaskGenie is running: $link"
+  $no_browser && return
+  if [ "$(uname -s)" = Darwin ]; then
+    open "$link"
+  elif command -v xdg-open >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+    xdg-open "$link" >/dev/null 2>&1 &
+  fi
+}
+
+projects_dir() {
+  local dir
+  dir=$(grep -E '^[[:space:]]*TASKGENIE_PROJECTS_HOST_DIR=' .env 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r')
+  dir=${dir:-TaskGenie-projects}
+  case "$dir" in /*) echo "$dir" ;; *) echo "$PWD/${dir#./}" ;; esac
+}
+
+start_taskgenie() {
+  start_docker
+  setup
+  toolbox
+  if running && [ "$1" != rebuild ]; then
+    echo "TaskGenie is already running (./start.sh update rebuilds it with the latest code)."
+  else
+    echo
+    echo "Building and starting TaskGenie (the first build takes a few minutes)..."
+    docker compose up -d --build || fail "docker compose couldn't start TaskGenie (see above)."
+  fi
+  open_ui
+  echo "Your projects land in: $(projects_dir)"
+  echo "Stop it with ./start.sh stop (sessions are kept). ./start.sh opens it again."
+}
+
+main() {
+  local action=start arg
+  for arg in "$@"; do
+    case "$arg" in
+      --no-browser) no_browser=true ;;
+      start | update | stop | logs | link) action=$arg ;;
+      *) echo "usage: ./start.sh [start|update|stop|logs|link] [--no-browser]" >&2; exit 2 ;;
+    esac
+  done
+  case "$action" in
+    start) start_taskgenie ;;
+    update) start_taskgenie rebuild ;;
+    link)
+      { docker_up && running; } || fail "TaskGenie isn't running: ./start.sh starts it."
+      open_ui 5 ;;
+    logs) docker compose logs -f --tail 200 taskgenie ;;
+    stop)
+      if docker_up && running; then
+        docker compose stop
+        echo "Stopped. Sessions are kept: ./start.sh starts it again (and resumes them from the UI)."
+      else
+        echo "TaskGenie isn't running."
+      fi ;;
+  esac
+}
+
+# Sourced (tests): the functions only.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi
