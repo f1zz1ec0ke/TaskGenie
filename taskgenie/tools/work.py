@@ -446,6 +446,21 @@ _AREAS = {
 }
 
 
+def _plain_path(p: Path) -> Path:
+    """`p` without Windows' extended-length prefix (\\\\?\\). `resolve()`
+    keeps that prefix when a folder on the path appears while it runs -- one
+    another agent's write just created (CPython's ntpath.realpath strips it
+    only if a second lookup fails the same way as the first) -- and the
+    containment check would then refuse a path inside the workspace: 1 in 2
+    concurrent writes into new folders, in a stress test."""
+    s = str(p)
+    if s.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + s[len("\\\\?\\UNC\\") :])
+    if s.startswith("\\\\?\\"):
+        return Path(s[len("\\\\?\\") :])
+    return p
+
+
 def _safe_path(scratch_dir: str, rel_path: str, area: str = "scratch") -> Path:
     bad = _PATH_FORBIDDEN_RE.search(rel_path)
     if bad is not None:
@@ -458,9 +473,9 @@ def _safe_path(scratch_dir: str, rel_path: str, area: str = "scratch") -> Path:
             f"{device!r} is a Windows device name, not a file (NUL, CON, COM1... "
             f"even with an extension): pick another name: {rel_path!r}"
         )
-    base = Path(scratch_dir).resolve()
+    base = _plain_path(Path(scratch_dir).resolve())
     base.mkdir(parents=True, exist_ok=True)
-    target = (base / rel_path).resolve()
+    target = _plain_path((base / rel_path).resolve())
     # Use parents-containment (NOT str.startswith) so a sibling whose
     # name shares a prefix with base -- e.g. /tmp/scratch-evil vs
     # /tmp/scratch -- is correctly rejected. target == base is also fine.

@@ -721,6 +721,48 @@ async def test_a_runaway_reasoning_is_clipped() -> None:
     print("[a_runaway_reasoning_is_clipped] OK")
 
 
+def test_concurrent_writes_into_new_folders_stay_inside(tmp_path: Path) -> None:
+    """Windows: `resolve()` keeps the extended-length prefix when a folder on the path
+    appears while it runs -- another agent's write creating it -- and the
+    containment check then refused a write inside the workspace ("'src/
+    physics.py' leads outside the workspace"): half of all concurrent writes
+    into new folders in a stress test, and an intermittent smoke failure."""
+    import threading
+
+    assert work._plain_path(Path("\\\\?\\C:\\ws\\a.py")) == Path("C:\\ws\\a.py")
+    assert work._plain_path(Path("\\\\?\\UNC\\srv\\share\\a.py")) == Path(
+        "\\\\srv\\share\\a.py"
+    )
+    assert work._plain_path(Path("/tmp/ws/a.py")) == Path("/tmp/ws/a.py")
+    refused: list[str] = []
+    for rnd in range(40):
+        start = threading.Barrier(12)
+
+        def write(i: int, rnd: int = rnd, start: threading.Barrier = start) -> None:
+            start.wait()
+            try:
+                p = work._safe_path(str(tmp_path), f"r{rnd}/src/f{i}.py", "workspace")
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("x", encoding="utf-8")
+            except ValueError as e:
+                refused.append(str(e))
+
+        threads = [threading.Thread(target=write, args=(i,)) for i in range(12)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+    assert not refused, f"{len(refused)} refused, e.g. {refused[0]}"
+    # Real escapes are still refused.
+    for bad in ("../outside.py", "r0/../../outside.py"):
+        try:
+            work._safe_path(str(tmp_path), bad, "workspace")
+            raise AssertionError(f"accepted {bad}")
+        except ValueError:
+            pass
+    print("[concurrent_writes_into_new_folders_stay_inside] OK")
+
+
 def test_small_things_from_the_second_run() -> None:
     """The 4D run: 8 of its 11 errors were exec calls without `language`
     (the refusal didn't say what it takes), and a tests/__pycache__ folder
@@ -769,6 +811,8 @@ def main() -> int:
     test_the_agent_limit()
     test_tests_go_where_others_can_rerun_them()
     test_small_things_from_the_second_run()
+    (root / "race").mkdir()
+    test_concurrent_writes_into_new_folders_stay_inside(root / "race")
     test_agents_say_what_tools_are_missing()
     test_the_browser_note_follows_the_setting()
     print("\nAll fifth-review regression tests passed.")
