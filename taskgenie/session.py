@@ -227,6 +227,9 @@ class SessionData:
     readme_digest: str | None = None
     # Who narrates this session's story (voice ids; two for a duo).
     narrator_voices: list[str] | None = None
+    # Tokens spent by agents /reset dropped from the org: still the
+    # session's, for TASKGENIE_MAX_SESSION_TOKENS.
+    retired_tokens: int = 0
 
     def add_history(self, entry: HistoryEntry) -> None:
         self.history.append(asdict(entry))
@@ -509,7 +512,7 @@ class Session:
         Files no longer referenced are removed afterwards."""
         self._write(self._prepare())
 
-    async def save_async(self) -> None:
+    async def save_async(self, stage: Callable[[], None] | None = None) -> None:
         """`save`, with the disk writes (one fsync per changed agent: with
         hundreds of agents, seconds) in a thread. What's written is
         serialized here first, so it's this moment's state even if agents
@@ -517,6 +520,12 @@ class Session:
         flight to finish before re-raising: a half-cancelled save must not
         overlap the next one."""
         async with self._save_lock:
+            # `stage` (copying the agents' state in) runs here too, not before
+            # the lock: staged while an earlier save was still writing, a
+            # worker's completion could land in its journal with its head
+            # and its parent's pending results from before it.
+            if stage is not None:
+                stage()
             # Prepared once the previous save is written: what's appended to
             # a journal follows on from what that one committed.
             prepared = self._prepare()
@@ -768,7 +777,14 @@ class Session:
         payload = b"".join(lines)
 
         def append() -> None:
-            with open(path, "r+b") as f:
+            try:
+                f = open(path, "r+b")  # noqa: SIM115 -- closed by the with below
+            except FileNotFoundError:
+                # Deleted under us (a --delete, a cleanup): the next save
+                # starts a new journal, as for one shorter than committed.
+                self._journals.pop(op.aid, None)
+                raise OSError(f"{path} is gone") from None
+            with f:
                 size = f.seek(0, os.SEEK_END)
                 if size < base_bytes:
                     # Shorter than committed: not ours to extend. The next
@@ -801,6 +817,32 @@ class Session:
         self.data.agents = agents
         self._fingerprints = fingerprints
 
+    @staticmethod
+    def run_lock_held(root_dir: Path) -> bool:
+        """Whether a process holds `root_dir`'s run lock (it's running that
+        session). Takes the lock to see, and lets go at once."""
+        try:
+            fd = _take_run_lock(root_dir)
+        except RuntimeError:
+            return True
+        _drop_run_lock(fd)
+        return False
+
+    @staticmethod
+    def lock_and_load(session_id: str) -> Session:
+        """`load`, with the run lock taken first (RuntimeError if another
+        process runs it). Locked after loading, another process could save
+        the session in between: the stale load would later write over what
+        it saved."""
+        fd = _take_run_lock(CONFIG.sessions_dir / session_id)
+        try:
+            session = Session.load(session_id)
+        except BaseException:
+            _drop_run_lock(fd)
+            raise
+        session._lock_fd = fd
+        return session
+
     def acquire_run_lock(self) -> None:
         """Hold an OS lock on this session's lock file while this process
         runs it: two processes running one session (`--resume` while
@@ -809,42 +851,12 @@ class Session:
         Raises RuntimeError if another process holds it."""
         if self._lock_fd is not None:
             return
-        self.root_dir.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.root_dir / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
-        try:
-            if sys.platform == "win32":
-                import msvcrt
-
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as e:
-            os.close(fd)
-            raise RuntimeError(
-                "that session is running in another TaskGenie process"
-            ) from e
-        self._lock_fd = fd
+        self._lock_fd = _take_run_lock(self.root_dir)
 
     def release_run_lock(self) -> None:
         fd, self._lock_fd = self._lock_fd, None
-        if fd is None:
-            return
-        try:
-            if sys.platform == "win32":
-                import msvcrt
-
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass  # closing the file releases it anyway
-        finally:
-            os.close(fd)
+        if fd is not None:
+            _drop_run_lock(fd)
 
     def has_unsaved_agents(self, agents: dict[str, Any]) -> bool:
         """True if an agent (live `Agent` objects, by id) changed since the
@@ -1066,6 +1078,45 @@ def _atomic_write_json(path: Path, obj: Any, *, indent: int | None) -> None:
 def _atomic_write_text(path: Path, text: str) -> None:
     """Write `text` to `path` atomically (temp file + fsync + os.replace)."""
     _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def _take_run_lock(root: Path) -> int:
+    """The OS lock on a session folder's lock file, as an open fd (see
+    `Session.acquire_run_lock`). RuntimeError if another process has it."""
+    root.mkdir(parents=True, exist_ok=True)
+    fd = os.open(root / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        os.close(fd)
+        raise RuntimeError(
+            "that session is running in another TaskGenie process"
+        ) from e
+    return fd
+
+
+def _drop_run_lock(fd: int) -> None:
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass  # closing the file releases it anyway
+    finally:
+        os.close(fd)
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:

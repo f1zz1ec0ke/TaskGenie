@@ -134,18 +134,47 @@ def _condense(
         if keep >= KEEP_TURNS or size > keep_share * budget:
             break
         keep += 1
+    shrank = _to_transcript(conversation, keep, partner_name)
+    lines = conversation.transcript
+    while lines and sum(len(line) for line in lines) // 4 > TRANSCRIPT_SHARE * budget:
+        del lines[: max(1, len(lines) // 4)]
+        shrank = True
+    return shrank
+
+
+def _to_transcript(
+    conversation: _Conversation, keep: int, partner_name: str | None
+) -> bool:
+    """All but the newest `keep` turns become transcript lines. Whether any did."""
     turns = conversation.turns
     old, conversation.turns = turns[: len(turns) - keep], turns[len(turns) - keep :]
     for t in old:
         if t["heard"] and partner_name:
             conversation.transcript.append(f"{partner_name}: {t['heard']}")
         conversation.transcript.append(f"You: {t['said']}")
+    return bool(old)
+
+
+def _shrink(conversation: _Conversation, partner_name: str | None) -> bool:
+    """The server refused the conversation as too long -- its window is
+    smaller than TASKGENIE_CTX_WINDOW says, say. Halve what's there (not
+    what the budget allows, which may be nothing to drop): the kept turns
+    to half their size, the older ones into the transcript, and the
+    transcript's older half. Each refusal halves it again. Whether it got
+    any smaller."""
+    size = sum(_turn_tokens(t) for t in conversation.turns)
+    keep = kept = 0
+    for t in reversed(conversation.turns):
+        kept += _turn_tokens(t)
+        if kept > size / 2:
+            break
+        keep += 1
+    shrank = False
     lines = conversation.transcript
-    shrank = bool(old)
-    while lines and sum(len(line) for line in lines) // 4 > TRANSCRIPT_SHARE * budget:
-        del lines[: max(1, len(lines) // 4)]
+    if len(lines) > 1:  # (before the turns join it: those are kept as lines)
+        del lines[: len(lines) // 2]
         shrank = True
-    return shrank
+    return _to_transcript(conversation, keep, partner_name) or shrank
 
 
 # What a session phase change means, for the narration prompt.
@@ -273,7 +302,13 @@ class StoryNarrator:
             self._task.cancel()
             try:
                 await self._task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110 -- stopping our own background task at session end; its errors don't matter
+            except asyncio.CancelledError:
+                # Ours ending is expected; this task being cancelled isn't
+                # ours to swallow (the session's cleanup goes on).
+                me = asyncio.current_task()
+                if me is not None and me.cancelling():
+                    raise
+            except Exception:  # noqa: BLE001, S110 -- stopping our own background task at session end; its errors don't matter
                 pass
         if self._queue is not None:
             # What arrived after the loop's last look.
@@ -415,9 +450,10 @@ class StoryNarrator:
             response = await _ask(messages, speaker, partner)
         except Exception as e:
             # Too long for the server (it counted sooner than this did: the
-            # reply's room, or its own tokens): condense harder, once.
-            if not is_context_length_error(e) or not _condense(
-                conversation, partner_name, keep_share=KEEP_SHARE / 2
+            # reply's room, its own tokens, a smaller window): halve it, and
+            # ask once more.
+            if not is_context_length_error(e) or not _shrink(
+                conversation, partner_name
             ):
                 raise
             condensed = True

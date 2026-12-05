@@ -454,7 +454,15 @@ class ViewModel:
     def _on_spawn(self, event: Event, data: dict[str, Any]) -> None:
         aid = event.agent_id
         if aid in self.agents:
-            return  # resume re-emits spawns (replay=True) for known agents
+            # Resume re-emits spawns (replay=True) for known agents; one that
+            # isn't a replay (a rehire) still goes in the log.
+            if not data.get("replay"):
+                self._log(
+                    event,
+                    "spawn",
+                    f"{self.agents[aid].name} joined as {data.get('role_type', '?')}",
+                )
+            return
         parent_id = data.get("parent_id")
         view = AgentView(
             agent_id=aid,
@@ -879,12 +887,14 @@ class ViewModel:
         self._story_dirty = True
 
     def _on_report(self, event: Event, data: dict[str, Any]) -> None:
-        self.report = dict(data)
-        self._session_dirty = True
-        self._report_dirty = True
         from taskgenie.artifacts import render_markdown
 
         text = str(data.get("report") or "")
+        # The HTML the browser renders is made here, from the text (raw HTML
+        # off) -- never taken as given from the event (or the log replayed).
+        self.report = {**data, "report_html": render_markdown(text or "_(no answer)_")}
+        self._session_dirty = True
+        self._report_dirty = True
         # An excerpt, cut at a line so a table or list isn't cut mid-row,
         # rendered like the report itself (raw HTML off).
         excerpt = text if len(text) <= 1500 else text[:1500].rsplit("\n", 1)[0]

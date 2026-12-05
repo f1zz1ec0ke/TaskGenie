@@ -261,6 +261,15 @@ def test_bash_launcher() -> None:
                     "the localhost warning"
                 )
 
+    # .env values as compose reads them: a key with $, # or a space quoted
+    # (it expanded `$` and stopped at " #"); the browser flag left to the image.
+    d3 = _scratch()
+    r = _run_bash("write_env \"http://localhost:1234/v1\" 'k$ey#1 x' true 32768 4", d3)
+    env = _env_lines(d3)
+    assert env["TASKGENIE_API_KEY"] == "'k$ey#1 x'", (env, r.stderr)
+    assert env["TASKGENIE_BASE_URL"] == "http://localhost:1234/v1"
+    assert "TASKGENIE_EXEC_BROWSER" not in env, "the image's setting isn't overridden"
+
     # Numbers: "32" isn't a context window (TaskGenie's minimum is 1000).
     r = _run_bash('read_number "Context" 4096 1000', d, stdin="32\n32k\n")
     assert r.stdout.strip() == "32768" and "At least 1000" in r.stderr, (
@@ -341,6 +350,12 @@ def test_powershell_launcher() -> None:
         assert env["TASKGENIE_CTX_WINDOW"] == ctx, (shape, env, r.stdout, r.stderr)
         assert env["TASKGENIE_MAX_CONCURRENT_LLM"] == slots
         assert env["TASKGENIE_VISION"] == vision
+
+    d3 = _scratch()
+    r = _run_ps("Write-EnvFile 'http://localhost:1234/v1' 'k$ey#1 x' $true 32768 4", d3)
+    env = _env_lines(d3)
+    assert env["TASKGENIE_API_KEY"] == "'k$ey#1 x'", (env, r.stderr)
+    assert "TASKGENIE_EXEC_BROWSER" not in env
 
     r = _run_ps("Read-Number 'Context' 4096 1000", d, stdin="32\n32k\n")
     assert (

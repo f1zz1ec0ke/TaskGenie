@@ -762,20 +762,44 @@ function HistoryPane({ agent }) {
   return html`<div class="pane history">
     <div class="row between small muted"><span>${msgs.length} messages${data.live ? "" : " (as saved at the end of the session)"}</span>
       <button class="btn small" onClick=${load}>Refresh</button></div>
-    ${msgs.map((m, i) => html`<${Message} m=${m} i=${i} />`)}
+    ${msgs.map((m, i) => html`<${Message} m=${m} i=${i} aid=${agent.id} />`)}
   </div>`;
 }
 
-function Message({ m, i }) {
+// A picture the agent looked at (view_image), as it saw it: only the
+// bitmap data: URLs TaskGenie itself makes, never a link to elsewhere.
+const PICTURE_URL = /^data:image\/(png|jpeg|gif|webp);base64,/;
+
+function PictureImg({ url }) {
+  return html`<a href=${url} download=${`view_image.${url.slice(11, url.indexOf(";")).replace("jpeg", "jpg")}`} title="Download"><img class="msg-image" src=${url} alt="The picture the agent looked at" loading="lazy" /></a>`;
+}
+
+// A picture in the history comes as a placeholder (its data would make the
+// history MBs): loaded when asked for.
+function Picture({ aid, part }) {
+  const [url, setUrl] = useState(null);
+  const [err, setErr] = useState(null);
+  const show = () => {
+    const q = [sessionQuery(), `n=${part.n}`].filter(Boolean).join("&");
+    api(`/api/agents/${encodeURIComponent(aid)}/picture?${q}`).then(
+      (d) => (PICTURE_URL.test(d.url || "") ? setUrl(d.url) : setErr("not a picture")),
+      (e) => setErr(e.message),
+    );
+  };
+  if (url) return html`<${PictureImg} url=${url} />`;
+  return html`<div class="small muted">Picture (${(part.kind || "?").toUpperCase()}, ${fmtBytes(part.bytes || 0)})
+    <button class="link small" onClick=${show}>Show</button>${err && html` <span class="error">${err}</span>`}</div>`;
+}
+
+function Message({ m, i, aid }) {
   const [open, setOpen] = useState(false);
   const parts = Array.isArray(m.content) ? m.content : null;
   const text = parts
-    ? parts.filter((p) => p?.type !== "image_url").map((p) => (typeof p === "string" ? p : p?.text || "")).join("\n")
+    ? parts.filter((p) => p?.type !== "image_url" && p?.type !== "picture").map((p) => (typeof p === "string" ? p : p?.text || "")).join("\n")
     : typeof m.content === "string" ? m.content : JSON.stringify(m.content);
-  // A picture the agent looked at (view_image), as it saw it: only the
-  // bitmap data: URLs TaskGenie itself makes, never a link to elsewhere.
   const images = (parts || []).map((p) => (p?.type === "image_url" && p.image_url?.url) || "")
-    .filter((u) => /^data:image\/(png|jpeg|gif|webp);base64,/.test(u));
+    .filter((u) => PICTURE_URL.test(u));
+  const pictures = (parts || []).filter((p) => p?.type === "picture");
   const long = text.length > 900;
   const label = { system: "Charter (system prompt)", user: "Instruction", assistant: "Agent", tool: "Tool result" }[m.role] || m.role;
   // The model's reasoning, kept with its turn (see Agent._build_assistant_message).
@@ -785,7 +809,8 @@ function Message({ m, i }) {
     ${thinking && html`<details class="thinking"><summary>Thinking</summary><div class="pre">${thinking}</div></details>`}
     ${text && html`<div class="pre">${long && !open ? clip(text, 900) : text}</div>`}
     ${long && html`<button class="link small" onClick=${() => setOpen(!open)}>${open ? "Show less" : `Show all (${fmtCount(text.length)} chars)`}</button>`}
-    ${images.map((u) => html`<a href=${u} download=${`view_image.${u.slice(11, u.indexOf(";")).replace("jpeg", "jpg")}`} title="Download"><img class="msg-image" src=${u} alt="The picture the agent looked at" loading="lazy" /></a>`)}
+    ${images.map((u) => html`<${PictureImg} url=${u} />`)}
+    ${pictures.map((p) => html`<${Picture} aid=${aid} part=${p} />`)}
     ${m.tool_calls?.map((tc) => html`<div class="toolcall"><div class="tc-name">${tc.function?.name}</div><div class="pre mono small">${clip(prettyArgs(tc.function?.arguments || ""), 4000)}</div></div>`)}
   </div>`;
 }

@@ -35,7 +35,9 @@ MCP servers can run the same way (`"docker": {...}` in mcp.json, see
 from __future__ import annotations
 
 import asyncio
+import csv
 import hashlib
+import io
 import logging
 import os
 import shutil
@@ -64,6 +66,18 @@ def _container_user() -> str:
     if sys.platform != "win32" and hasattr(os, "getuid"):
         return f"{os.getuid()}:{os.getgid()}"  # pylint: disable=no-member -- POSIX-only
     return "1000:1000"  # (Docker Desktop's bind mounts don't map users)
+
+
+def _mount(source: str, target: str, *, readonly: bool = False) -> str:
+    """A `--mount` value. Docker reads it as CSV: a comma in a path (a
+    project named "proj,v2") ended the field -- breaking every snippet, or
+    adding an option of its own ("x,readonly"). Quoted where needed."""
+    fields = ["type=bind", f"source={source}", f"target={target}"]
+    if readonly:
+        fields.append("readonly")
+    out = io.StringIO()
+    csv.writer(out, lineterminator="").writerow(fields)
+    return out.getvalue()
 
 
 class DockerSandbox:
@@ -136,12 +150,22 @@ class DockerSandbox:
     def _setup_egress(self, docker: str, image: str) -> str | None:
         """The internal network snippets sit on, and the proxy that's their
         only way out (recreated when the allowlist changes)."""
-        if not _run([docker, "network", "inspect", NETWORK_NAME], 30)[0]:
+        exists, internal = _run(
+            [docker, "network", "inspect", "-f", "{{.Internal}}", NETWORK_NAME], 30
+        )
+        if not exists:
             ok, out = _run(
                 [docker, "network", "create", "--internal", NETWORK_NAME], 60
             )
             if not ok:
                 return f"can't create the sandbox network: {out.strip()[:300]}"
+        elif internal.strip() != "true":
+            # One of that name, made by someone else: snippets on it would
+            # reach anywhere, not only through the proxy.
+            return (
+                f"a Docker network named {NETWORK_NAME} exists and isn't internal: "
+                f"remove it (docker network rm {NETWORK_NAME}) and TaskGenie makes its own"
+            )
         allow = CONFIG.exec_allowed_hosts
         digest = hashlib.sha256(f"{image}|{allow}".encode()).hexdigest()[:16]
         ok, out = _run(
@@ -183,7 +207,7 @@ class DockerSandbox:
                 "--user",
                 "65534:65534",
                 "--mount",
-                f"type=bind,source={script},target=/proxy.py,readonly",
+                _mount(str(script), "/proxy.py", readonly=True),
                 image,
                 "python",
                 "/proxy.py",
@@ -259,7 +283,7 @@ class DockerSandbox:
             workdir,
         ]
         for source, target in mounts:
-            argv += ["--mount", f"type=bind,source={source},target={target}"]
+            argv += ["--mount", _mount(source, target)]
         env_args, client_env = _env_args(env)
         argv += [*env_args, CONFIG.exec_image, *command]
         return argv, client_env

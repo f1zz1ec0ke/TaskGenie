@@ -204,6 +204,10 @@ CUT_OFF_NUDGE = (
 )
 
 
+# What the harness itself says as a `user` message: never the agent's
+# instruction (compaction keeps the latest instruction pinned).
+HARNESS_NUDGES = frozenset({NO_TOOL_CALL_NUDGE, CUT_OFF_NUDGE})
+
 # Added when snippets can run a real browser (TASKGENIE_EXEC_BROWSER).
 WORKER_BROWSER_NOTE = """
 REAL BROWSER: Python Playwright with headless Chromium is installed. Test web \
@@ -319,13 +323,21 @@ def machine_note() -> str:
     )
 
 
+def _sees() -> bool:
+    """Whether agents are told to look at pictures: vision on, and the model
+    not found to refuse them (see LMStudioClient.chat)."""
+    from taskgenie.llm import LLM
+
+    return CONFIG.vision and LLM.takes_pictures()
+
+
 def manager_prompt(name: str, parent_name: str, role_prompt: str) -> str:
     text = MANAGER_ROLE_PROMPT_TEMPLATE.format(
         name=name, parent_name=parent_name, role_prompt=role_prompt
     )
     if CONFIG.exec_browser:
         text += MANAGER_BROWSER_NOTE
-    if CONFIG.vision:
+    if _sees():
         text += MANAGER_VISION_NOTE
     return text
 
@@ -336,6 +348,6 @@ def worker_prompt(name: str, parent_name: str, role_prompt: str) -> str:
     )
     if CONFIG.exec_browser:
         text += WORKER_BROWSER_NOTE
-    if CONFIG.vision:
+    if _sees():
         text += WORKER_VISION_NOTE
     return text + machine_note()

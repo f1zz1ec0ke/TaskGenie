@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import functools
 import hashlib
-import io
 import logging
 import os
 import re
@@ -19,13 +19,13 @@ import stat
 import subprocess
 import sys
 import sysconfig
-import tempfile
 import threading
+import time
 import uuid
 import zipfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from taskgenie.config import CONFIG
 from taskgenie.images import (
@@ -56,6 +56,8 @@ _DEFAULT_PASSTHROUGH = {
     # the globally installed Node packages (`require` finds them anywhere).
     "PLAYWRIGHT_BROWSERS_PATH",
     "NODE_PATH",
+    # (The image's NODE_OPTIONS loads the hook that lets `import` find them.)
+    "NODE_OPTIONS",
 }
 # Windows programs need these to work at all (without SYSTEMROOT, Python's
 # asyncio, sockets and pip fail with WinError 10106). None are secrets.
@@ -538,6 +540,14 @@ def _safe_path(scratch_dir: str, rel_path: str, area: str = "scratch") -> Path:
             f"{device!r} is a Windows device name, not a file (NUL, CON, COM1... "
             f"even with an extension): pick another name: {rel_path!r}"
         )
+    if os.name == "nt" and ":" in rel_path:
+        # "notes: draft.md" would write a hidden stream named " draft.md" of
+        # an empty "notes" (NTFS): the content reads back, but no listing,
+        # export or person sees it.
+        raise ValueError(
+            f"':' can't be in a file name on Windows (it would hide the content in "
+            f"a stream of the file before it): use '-' instead: {rel_path!r}"
+        )
     base = _plain_path(Path(scratch_dir).resolve())
     base.mkdir(parents=True, exist_ok=True)
     target = _plain_path((base / rel_path).resolve())
@@ -551,6 +561,57 @@ def _safe_path(scratch_dir: str, rel_path: str, area: str = "scratch") -> Path:
             f"and stay inside it.{' (' + other + '.)' if other else ''}"
         )
     return target
+
+
+def _make_parents(p: Path, base: Path | str) -> None:
+    """Make `p`'s missing parent folders inside `base` without following a
+    link: a folder swapped for one while they're made can't send the new
+    folders (or the file after them) elsewhere. POSIX: each folder is made
+    and opened (O_NOFOLLOW) relative to the one before. Elsewhere: made,
+    then checked to be inside (the file's own open checks again)."""
+    root = _plain_path(Path(base).resolve())
+    parts = p.parent.relative_to(root).parts
+    if not parts:
+        return
+    if hasattr(os, "O_DIRECTORY") and os.mkdir in os.supports_dir_fd:
+        flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)  # pylint: disable=no-member -- POSIX-only (hasattr above)
+        fd = os.open(root, flags)
+        try:
+            for part in parts:
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                try:
+                    nxt = os.open(part, flags, dir_fd=fd)
+                except OSError as e:
+                    if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise _UnsafeOpenError(
+                            e.errno,
+                            f"refused: {part!r} in the path is a link or a file, not a folder",
+                        ) from None
+                    raise
+                os.close(fd)
+                fd = nxt
+        finally:
+            os.close(fd)
+        return
+    p.parent.mkdir(parents=True, exist_ok=True)
+    real = _plain_path(Path(os.path.realpath(p.parent)))
+    if real != root and root not in real.parents:
+        raise _UnsafeOpenError(
+            errno.EXDEV, f"refused: {p.parent!r} leads outside its folder"
+        )
+
+
+# The most read_file / read_workspace return: a bigger file is read in part
+# from a snippet (head, tail, grep). Whole, it held hundreds of MB in the
+# process every session shares, and came back in thousands of pieces.
+READ_MAX_BYTES = 4 * 1024 * 1024
+
+
+class _TooLargeError(OSError):
+    """A file over READ_MAX_BYTES (see `_read_text_safe`)."""
 
 
 class _UnsafeOpenError(OSError):
@@ -731,7 +792,7 @@ def _write_text_safe(p: Path, base: Path, content: str, mode: str) -> None:
         os.close(fd)
 
 
-def _read_text_safe(p: Path, base: Path) -> str:
+def _read_text_safe(p: Path, base: Path, limit: int | None = None) -> str:
     """UTF-8 read with the same safety guarantees as `_write_text_safe`.
 
     Raises FileNotFoundError when `p` doesn't exist (caller maps to a
@@ -740,6 +801,8 @@ def _read_text_safe(p: Path, base: Path) -> str:
     """
     fd = _safe_open(p, base, os.O_RDONLY)
     try:
+        if limit is not None and (size := os.fstat(fd).st_size) > limit:
+            raise _TooLargeError(errno.EFBIG, f"{size} bytes")
         chunks: list[bytes] = []
         while True:
             chunk = os.read(fd, 1 << 16)
@@ -755,8 +818,18 @@ def _path_safety_error(label: str, e: OSError) -> str | None:
     """Map an OSError from `_safe_open` to a friendly agent-facing error
     string, or None if it's not a path-safety error (caller should re-raise).
     """
+    if isinstance(e, _TooLargeError):
+        return (
+            f"ERROR: {label} is too large to read whole ({e.strerror}; the most is "
+            f"{READ_MAX_BYTES // (1024 * 1024)} MB). Read the part you need from a "
+            "snippet instead: head, tail or grep (exec_code / exec_workspace), or "
+            "Python reading a slice of it."
+        )
     if isinstance(e, _UnsafeOpenError):
         return f"ERROR: refused unsafe path at {label!r}: {e.strerror}"
+    if e.errno in (errno.ENXIO, errno.EISDIR):
+        # A named pipe nobody reads (its write-open fails), or a folder.
+        return f"ERROR: refused {label!r}: it is not a regular file (a pipe, device or folder)"
     if e.errno == errno.ELOOP:
         return (
             f"ERROR: refused to follow symlink at {label!r}. "
@@ -777,7 +850,7 @@ def _read_file_io(agent: Any, args: dict[str, Any]) -> str:
     base = _scratch_base(agent)
     p = _safe_path(str(base), args["path"])
     try:
-        return _read_text_safe(p, base)
+        return _read_text_safe(p, base, READ_MAX_BYTES)
     except FileNotFoundError:
         return f"ERROR: file does not exist: {args['path']}"
     except OSError as e:
@@ -794,7 +867,7 @@ async def _write_file(agent: Any, args: dict[str, Any]) -> str:
 def _write_file_io(agent: Any, args: dict[str, Any]) -> str:
     base = _scratch_base(agent)
     p = _safe_path(str(base), args["path"])
-    p.parent.mkdir(parents=True, exist_ok=True)
+    _make_parents(p, base)
     try:
         _write_text_safe(p, base, args["content"], "overwrite")
     except OSError as e:
@@ -840,7 +913,7 @@ def _read_workspace_io(agent: Any, args: dict[str, Any]) -> tuple[str, bool]:
         return base, False
     p = _safe_path(str(base), args["path"], "workspace")
     try:
-        text = _read_text_safe(p, base)
+        text = _read_text_safe(p, base, READ_MAX_BYTES)
     except FileNotFoundError:
         return f"ERROR: file does not exist in workspace: {args['path']}", False
     except OSError as e:
@@ -859,7 +932,8 @@ def _view_image_io(agent: Any, args: dict[str, Any]) -> str | ImageReply:
     """The picture at `path`, as a reply the model sees, or why not."""
     from taskgenie.llm import LLM
 
-    if LLM.pictures_refused:
+    model_of = getattr(agent, "_model_override", None)
+    if not LLM.takes_pictures(model_of() if callable(model_of) else None):
         return (
             "ERROR: the model server doesn't take pictures (it refused one), so you "
             "can't look at images here. Check visual work another way -- the "
@@ -963,7 +1037,7 @@ def _write_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     if isinstance(base, str):
         return base
     p = _safe_path(str(base), args["path"], "workspace")
-    p.parent.mkdir(parents=True, exist_ok=True)
+    _make_parents(p, base)
     content = args["content"]
     mode = args.get("mode", "create")
     norm_path = _normalize_workspace_path(args["path"])
@@ -1069,7 +1143,7 @@ def _edit_once(
     base: Path, args: dict[str, Any], *, area: str, shown: str, missing: str, stale: str
 ) -> str:
     """Replace the one occurrence of old_text in a file under `base` with
-    new_text, writing it back atomically."""
+    new_text."""
     p = _safe_path(str(base), args["path"], area)
     try:
         current = _read_text_safe(p, base)
@@ -1092,45 +1166,19 @@ def _edit_once(
             "it matches exactly once."
         )
     updated = current.replace(old, new, 1)
-
-    # mkstemp opens with O_CREAT|O_EXCL (and O_NOFOLLOW on POSIX), with a
-    # random suffix so concurrent edits don't collide on a deterministic
-    # `.foo.py.tg-edit-tmp` path. tempfile.mkstemp uses _bin_openflags which
-    # includes O_NOFOLLOW on platforms that support it.
-    tmp_fd, tmp_path = tempfile.mkstemp(
-        dir=str(p.parent),
-        prefix=f".{p.name}.",
-        suffix=".tg-edit-tmp",
-    )
-    consumed_by_rename = False
+    # Written back through a handle opened (and checked) like the read's:
+    # a temp file and a rename by path would follow a folder swapped for a
+    # link in between, and land outside. In place, like write_workspace's
+    # overwrite (the caller holds the file's lock); the mode stays.
+    fd = _safe_open(p, base, os.O_RDWR)
     try:
-        # mkstemp creates the file 0600: keep the edited file's own mode (an
-        # executable script must stay executable). POSIX only.
-        if hasattr(os, "fchmod"):
-            try:
-                os.fchmod(tmp_fd, stat.S_IMODE(os.lstat(p).st_mode))
-            except OSError:
-                pass
-        data = updated.encode("utf-8")
-        view = memoryview(data)
+        os.ftruncate(fd, 0)
+        view = memoryview(updated.encode("utf-8"))
         while view:
-            n = os.write(tmp_fd, view)
+            n = os.write(fd, view)
             view = view[n:]
-        os.close(tmp_fd)
-        tmp_fd = -1
-        os.replace(tmp_path, str(p))
-        consumed_by_rename = True
     finally:
-        if tmp_fd != -1:
-            try:
-                os.close(tmp_fd)
-            except OSError:
-                pass
-        if not consumed_by_rename:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+        os.close(fd)
     return f"edited {shown} ({len(old)} chars -> {len(new)} chars)"
 
 
@@ -1268,29 +1316,43 @@ def _workspace_listing(base: Path) -> str:
     return "\n".join(lines)
 
 
-def zip_workspace(base: Path, limit: int) -> bytes:
-    """The project dir as a zip (in memory), without following links out of
-    it. Raises FileNotFoundError if it doesn't exist, ValueError past
-    `limit` bytes of files."""
+def zip_workspace(base: Path, limit: int, out: IO[bytes]) -> None:
+    """The project dir as a zip, written to `out`, without following links
+    out of it. Each file is opened like an agent's read (`_safe_open`): a
+    link, hardlink or pipe -- or a file swapped for a link after the walk
+    saw it -- is left out, never followed or waited on. Raises
+    FileNotFoundError if it doesn't exist, ValueError past `limit` bytes of
+    files."""
     if not base.exists():
         raise FileNotFoundError("the project directory doesn't exist yet")
-    buf = io.BytesIO()
     total = 0
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
         for full in walk_files(base):
             # Links (symlinks, junctions) aren't followed out of the workspace.
             if is_link(full) or full.name.endswith(".tg-edit-tmp"):
                 continue
-            st = full.lstat()
-            if st.st_nlink > 1:
-                # A hardlink may be a file from outside the workspace (the
-                # download refuses these too).
-                continue
-            total += st.st_size
-            if total > limit:
-                raise ValueError(f"the project is over {limit // (1024 * 1024)} MB")
-            zf.write(full, (Path(base.name) / full.relative_to(base)).as_posix())
-    return buf.getvalue()
+            try:
+                fd = _safe_open(full, base, os.O_RDONLY)
+            except OSError:
+                continue  # a link, hardlink or pipe -- or gone meanwhile
+            try:
+                st = os.fstat(fd)
+                total += st.st_size
+                if total > limit:
+                    raise ValueError(f"the project is over {limit // (1024 * 1024)} MB")
+                info = zipfile.ZipInfo(
+                    (Path(base.name) / full.relative_to(base)).as_posix(),
+                    date_time=max(
+                        time.localtime(st.st_mtime)[:6], (1980, 1, 1, 0, 0, 0)
+                    ),
+                )
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = (st.st_mode & 0xFFFF) << 16
+                with zf.open(info, "w") as dst:
+                    while chunk := os.read(fd, 1 << 20):
+                        dst.write(chunk)
+            finally:
+                os.close(fd)
 
 
 def _stream_copy(src_fd: int, dst_fd: int) -> int:
@@ -1354,7 +1416,7 @@ def _copy_to_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     if isinstance(ws_base, str):
         return ws_base
     dst = _safe_path(str(ws_base), workspace_rel, "workspace")
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    _make_parents(dst, ws_base)
 
     # Lost-update warning if the worker previously read the destination
     # path from workspace. Mirrors the write_workspace(mode='overwrite')
@@ -1437,7 +1499,7 @@ def _copy_from_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     src = _safe_path(str(ws_base), workspace_rel, "workspace")
     scratch_base = Path(agent.scratch_dir)
     dst = _safe_path(str(scratch_base), scratch_rel)
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    _make_parents(dst, scratch_base)
 
     try:
         src_fd = _safe_open(src, ws_base, os.O_RDONLY)
@@ -1522,6 +1584,59 @@ def _git_identity(name: str) -> dict[str, str]:
     }
 
 
+@functools.cache
+def _global_node_bins() -> tuple[Path, ...]:
+    """The commands of the globally installed Node packages (tsc, playwright,
+    ...), looked up once: `npm prefix -g`'s bin folder, its links into the
+    prefix's lib/node_modules. Empty without npm, or on Windows (its global
+    folder is in APPDATA, which a session has its own of)."""
+    npm = shutil.which("npm")
+    if npm is None or os.name == "nt":
+        return ()
+    try:
+        out = subprocess.run(
+            [npm, "prefix", "-g"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    prefix = Path(out)
+    bin_dir, modules = prefix / "bin", (prefix / "lib" / "node_modules").resolve()
+    if not bin_dir.is_dir():
+        return ()
+    found = []
+    for entry in sorted(bin_dir.iterdir()):
+        try:
+            if entry.is_symlink() and modules in entry.resolve().parents:
+                found.append(entry)
+        except OSError:
+            continue
+    return tuple(found)
+
+
+def _link_global_node_bins(bin_dir: Path) -> None:
+    """Link the global Node commands into a session's own npm bin folder.
+    npx looks for a command in the project's node_modules/.bin folders and
+    the global prefix's bin -- never PATH -- and a snippet's global prefix
+    is its session's (so `npm -g` works): without these, `npx tsc` fetches
+    and runs whatever registry package is called "tsc". What a session
+    installs itself (`npm -g`) replaces a link, and isn't touched."""
+    bins = _global_node_bins()
+    if not bins:
+        return
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for entry in bins:
+        link = bin_dir / entry.name
+        if not os.path.lexists(link):
+            try:
+                link.symlink_to(entry)
+            except OSError:
+                pass
+
+
 def _session_bin_dirs(home: Path) -> list[Path]:
     """Where pip (--user) and npm (-g) put the programs they install, under
     a session's home (see `_session_home_env`)."""
@@ -1563,7 +1678,9 @@ def _session_home_env(home: Path) -> dict[str, str]:
     env = {k: str(v) for k, v in dirs.items()}
     if os.name != "nt":
         # npm -g into the home (on Windows it already goes to APPDATA's).
-        env["npm_config_prefix"] = str(home / ".npm-global")
+        prefix = home / ".npm-global"
+        env["npm_config_prefix"] = str(prefix)
+        _link_global_node_bins(prefix / "bin")
     # Downloads are kept for every session: a package fetched once installs
     # from here next time (the caches are made for concurrent use).
     shared = Path(CONFIG.data_dir).resolve() / "cache"
@@ -1702,6 +1819,48 @@ class _WindowsJob:
         if self.handle:
             self._k32.CloseHandle(self.handle)
             self.handle = None
+
+
+# The environment variable a local snippet's processes carry (see
+# _run_confined), and how long its output may stay open after it exits.
+_SNIPPET_MARK = "TASKGENIE_SNIPPET"
+_OUTPUT_GRACE_SECONDS = 2.0
+
+
+async def _exit_of(proc: asyncio.subprocess.Process) -> None:
+    """Returns once `proc` itself has exited (its returncode is set then;
+    proc.wait() returns only once its output pipes are closed too)."""
+    while proc.returncode is None:
+        await asyncio.sleep(0.2)
+
+
+def _kill_marked(marker: str) -> int:
+    """Kill the processes carrying `marker` in their environment: what a
+    snippet started that left its process group (`setsid`, a daemonized
+    server) and would outlive the call. Linux (/proc); elsewhere nothing.
+    How many were killed."""
+    if sys.platform == "win32":
+        return 0  # (a job object holds Windows snippets)
+    proc_dir = Path("/proc")
+    if not proc_dir.is_dir():
+        return 0
+    needle = f"{_SNIPPET_MARK}={marker}".encode()
+    me = os.getpid()
+    killed = 0
+    for entry in proc_dir.iterdir():
+        if not entry.name.isdigit() or int(entry.name) == me:
+            continue
+        try:
+            environ = (entry / "environ").read_bytes()
+        except OSError:
+            continue  # gone, or not ours to read
+        if needle in environ.split(b"\0"):
+            try:
+                os.kill(int(entry.name), signal.SIGKILL)  # pylint: disable=no-member -- POSIX-only
+                killed += 1
+            except OSError:
+                pass
+    return killed
 
 
 def _kill_proc_tree(
@@ -1935,8 +2094,14 @@ async def _run_confined(
     Docker container, removed if the run doesn't end by itself (stopping
     the docker client alone would leave it running)."""
     Path(cwd).mkdir(parents=True, exist_ok=True)
+    marker = None
     if env is None:
+        await asyncio.to_thread(_global_node_bins)  # once (it runs npm): off the loop
         env = _scrubbed_env(agent)
+        # What the snippet starts carries this: found and ended when the
+        # call ends, even if it left the process group (setsid, a daemon).
+        marker = uuid.uuid4().hex
+        env[_SNIPPET_MARK] = marker
 
     # start_new_session puts the child in its own process group on POSIX so
     # we can kill the whole group on timeout. Without this, a snippet like
@@ -1993,6 +2158,9 @@ async def _run_confined(
         asyncio.ensure_future(outs[1].drain(proc.stderr)),
     ]
     flood = asyncio.ensure_future(too_much.wait())
+    # Its exit, as soon as it happens: proc.wait() also waits for its output
+    # pipes to close, which a process it left in the background holds open.
+    exited = asyncio.ensure_future(_exit_of(proc))
     finished = asyncio.ensure_future(asyncio.gather(proc.wait(), *readers))
     # A cancelled gather holds its CancelledError as an exception: read it,
     # or asyncio logs "exception was never retrieved".
@@ -2001,12 +2169,38 @@ async def _run_confined(
     ended = False  # by itself (not killed, cancelled or cut off)
     try:
         try:
-            waiters: set[asyncio.Future[Any]] = {finished, flood}
+            waiters: set[asyncio.Future[Any]] = {finished, flood, exited}
             done, _ = await asyncio.wait(
                 waiters,
                 timeout=CONFIG.exec_timeout_seconds,
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            if exited in done and flood not in done and finished not in done:
+                # It exited, but something it started in the background (a
+                # dev server: `npm run dev & ...`) still holds its output:
+                # the call waited for that to the timeout. A moment for the
+                # output to finish, then those processes end with it.
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(finished), _OUTPUT_GRACE_SECONDS
+                    )
+                except TimeoutError:
+                    _kill_proc_tree(proc, on_posix, job)
+                    note = (
+                        f"[{label}: it exited, leaving processes running in the "
+                        "background; they were stopped (whatever a snippet starts "
+                        "ends with it -- a server for a test goes in the same "
+                        "snippet as the test)]\n"
+                    )
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(finished), _KILL_WAIT_SECONDS
+                        )
+                    except TimeoutError:
+                        logger.warning(
+                            "exec pid %s: output still open after the kill", proc.pid
+                        )
+                done = {finished}
             ended = finished in done
             if finished not in done:
                 _kill_proc_tree(proc, on_posix, job)
@@ -2034,6 +2228,7 @@ async def _run_confined(
             raise
     finally:
         flood.cancel()
+        exited.cancel()
         if not finished.done():
             finished.cancel()
             for r in readers:
@@ -2051,6 +2246,10 @@ async def _run_confined(
                 os.killpg(proc.pid, signal.SIGKILL)  # pylint: disable=no-member -- POSIX-only
             except (ProcessLookupError, PermissionError, OSError):
                 pass
+            if marker is not None:
+                # And what left the group. (Shielded: a cancellation goes on
+                # after it.)
+                await asyncio.shield(asyncio.to_thread(_kill_marked, marker))
         # Close the pipes now rather than at garbage collection (Windows
         # warns about, and leaks, transports left open).
         transport = getattr(proc, "_transport", None)

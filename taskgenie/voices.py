@@ -172,10 +172,13 @@ def resolve(choice: str | list[str]) -> list[str]:
     if not 1 <= len(parts) <= 2:
         raise ValueError("Pick one narrator, or two for a commentary duo.")
     voices = all_voices()
+    named = {p for p in parts if p != SURPRISE}
     out: list[str] = []
     for p in parts:
         if p == SURPRISE:
-            p = random.choice([v for v in voices if v not in out])
+            # Not a voice named beside it ("surprise+cynic" drew the Cynic
+            # about one time in ten, and was refused as a duo of one).
+            p = random.choice([v for v in voices if v not in out and v not in named])
         if p not in voices:
             raise ValueError(
                 f"There's no narrator voice {p!r}. Voices: {', '.join(sorted(voices))}."

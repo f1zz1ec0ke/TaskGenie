@@ -25,7 +25,15 @@ from openai import (
 
 from taskgenie.config import CONFIG
 from taskgenie.events import BUS, SESSION_ID, Event
-from taskgenie.images import has_pictures, without_pictures
+from taskgenie.images import (
+    PICTURE_NOT_READ,
+    PICTURE_NOT_SHOWN,
+    has_pictures,
+    picture_key,
+    picture_urls,
+    tiny_png,
+    without_pictures,
+)
 from taskgenie.scheduler import Lane, SlotScheduler
 
 logger = logging.getLogger(__name__)
@@ -52,6 +60,7 @@ _CTX_LIMIT_RE = re.compile(
     r"|context (?:window|length)[^.]{0,40}(?:exceed|too (?:long|large|many))"
     r"|exceeds? (?:the )?(?:maximum |max |available )?(?:context|input)"
     r"|exceed_context_size"  # llama.cpp server's error type
+    r"|longer than the maximum model length"  # vLLM's
     r"|greater than the context (?:length|size|window)"  # LM Studio
     r"|too many (?:input |prompt )?tokens"
     r"|(?:input|prompt) is too long"
@@ -60,18 +69,23 @@ _CTX_LIMIT_RE = re.compile(
 )
 
 
-# Words a server's error uses when it's the picture it can't take.
+# Words a server's error uses when it's pictures it can't take.
 _PICTURE_WORDS = ("image", "vision", "multimodal", "mmproj", "picture")
+_NOT_SUPPORTED = ("not support", "unsupported", "only supported", "mmproj", "no vision")
 
 
 def _refuses_pictures(exc: BaseException) -> bool:
     """Whether a refused request could be refused for its picture: any
-    400 / 422 but a context overflow, or a server error naming images."""
+    400 / 422 but a context overflow, or a server error saying it doesn't
+    support images (other server errors stay retryable: an image encoder
+    out of memory for a while, say)."""
     if isinstance(exc, (BadRequestError, UnprocessableEntityError)):
         return not is_context_length_error(exc)
     if isinstance(exc, APIStatusError):
         text = str(exc).lower()
-        return any(word in text for word in _PICTURE_WORDS)
+        return any(w in text for w in _PICTURE_WORDS) and any(
+            w in text for w in _NOT_SUPPORTED
+        )
     return False
 
 
@@ -453,10 +467,14 @@ class LMStudioClient:
         # (`stream_options.include_usage`). Flipped off the first time a
         # server rejects the option.
         self._stream_usage = True
-        # The server refused a request with a picture in it, and took it
-        # without: from then on every request goes without (the same way
-        # each time, so caches still match), and view_image says so.
-        self.pictures_refused = False
+        # Pictures (see chat()): models that don't take them, and pictures
+        # a server couldn't read though its model takes others (by
+        # images.picture_key) -- from then on left out of requests, the
+        # same way each time, so caches still match. And the pictures
+        # requests have carried fine.
+        self.no_pictures: set[str] = set()
+        self._bad_pictures: set[tuple[int, int]] = set()
+        self._good_pictures: set[tuple[int, int]] = set()
 
     async def _loop_client(self) -> AsyncOpenAI:
         """This loop's client. Built in a thread the first time (once, however
@@ -522,13 +540,18 @@ class LMStudioClient:
         on_delta: DeltaCallback | None = None,
         conversation: str | None = None,
     ) -> dict[str, Any]:
-        """`_chat`, for a server that may not take pictures: when one refuses
-        a request with a picture in it (view_image's), the request goes again
-        without; if that's taken, pictures were the trouble, and none are sent
-        again (`pictures_refused`). Otherwise an agent would carry the picture
-        in its history and every later request of its would be refused."""
-        if self.pictures_refused:
-            messages = without_pictures(messages)
+        """`_chat`, for a server that may not take pictures. A picture
+        (view_image's) stays in an agent's history: if the server refused it,
+        every later request of that agent would be refused. So a request
+        with pictures that's refused goes again without them; if that's
+        taken, one check with a tiny known-good picture tells whether the
+        model takes pictures at all (`no_pictures`: none are sent to it
+        again) or couldn't read these (only they're left out from then on).
+        Either way the agent's requests say a picture wasn't shown."""
+        model = model_override or await self.model_name()
+        if has_pictures(messages):
+            messages = without_pictures(messages, self._picture_note(model))
+        seq = self.scheduler.new_seq()
 
         async def send(msgs: list[dict[str, Any]]) -> dict[str, Any]:
             return await self._chat(
@@ -537,36 +560,103 @@ class LMStudioClient:
                 lane=lane,
                 agent_id=agent_id,
                 label=label,
-                model_override=model_override,
+                model_override=model,
                 on_delta=on_delta,
                 conversation=conversation,
+                seq=seq,  # a retry keeps its place in line
             )
 
         try:
-            return await send(messages)
+            result = await send(messages)
         except APIStatusError as e:
             if not has_pictures(messages) or not _refuses_pictures(e):
                 raise
             logger.warning("the model server refused a request with a picture: %s", e)
             try:
-                result = await send(without_pictures(messages))
-            except Exception:  # noqa: BLE001 -- any failure without the picture: the picture wasn't (only) it
+                result = await send(
+                    without_pictures(messages, lambda _url: PICTURE_NOT_READ)
+                )
+            except Exception:  # noqa: BLE001 -- any failure without the pictures: they weren't (only) it
                 raise e from None
-            if not self.pictures_refused:
-                self.pictures_refused = True
+            await self._check_pictures(model, messages, agent_id=agent_id, label=label)
+            return result
+        if has_pictures(messages):
+            self._good_pictures.update(picture_key(u) for u in picture_urls(messages))
+        return result
+
+    def takes_pictures(self, model: str | None = None) -> bool:
+        """Whether `model` (default: the configured or detected one) isn't
+        known to refuse pictures."""
+        return (model or self._model) not in self.no_pictures
+
+    def _picture_note(self, model: str) -> Callable[[str], str | None]:
+        def note(url: str) -> str | None:
+            if model in self.no_pictures:
+                return PICTURE_NOT_SHOWN
+            if picture_key(url) in self._bad_pictures:
+                return PICTURE_NOT_READ
+            return None
+
+        return note
+
+    async def _check_pictures(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        *,
+        agent_id: str | None,
+        label: str,
+    ) -> None:
+        """A request with pictures was refused and taken without them: does
+        `model` take pictures at all? One small request with a tiny picture
+        any vision model reads says. If it does (or that can't be told),
+        it's these pictures: the ones no request has carried fine yet (or
+        else the newest) are left out from then on."""
+        if model in self.no_pictures:
+            return
+        probe = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Reply with one word: what colour is this?",
+                    },
+                    {"type": "image_url", "image_url": {"url": tiny_png()}},
+                ],
+            }
+        ]
+        try:
+            await self._chat(
+                probe,
+                lane="system",
+                agent_id=agent_id,
+                label=f"{label or 'Model'}: picture check",
+                model_override=model,
+                conversation="picture-check",
+                max_tokens=16,
+            )
+        except APIStatusError as e:
+            if _refuses_pictures(e):
+                self.no_pictures.add(model)
                 BUS.publish(
                     Event(
                         "error",
                         agent_id or "llm",
                         label or "Model",
                         data={
-                            "message": "The model server doesn't take pictures: "
-                            "TaskGenie sends none from now on, and view_image tells "
-                            "agents so (set TASKGENIE_VISION=false for this model)."
+                            "message": f"The model {model} doesn't take pictures: TaskGenie "
+                            "sends it none from now on, and view_image tells its agents so "
+                            "(TASKGENIE_VISION=false turns them off for good)."
                         },
                     )
                 )
-            return result
+                return
+        except Exception as e:  # noqa: BLE001 -- can't tell: treat it as these pictures
+            logger.warning("the picture check failed: %s", e)
+        urls = picture_urls(messages)
+        suspects = {picture_key(u) for u in urls} - self._good_pictures
+        self._bad_pictures |= suspects or {picture_key(urls[-1])}
 
     async def _chat(
         self,
@@ -579,6 +669,8 @@ class LMStudioClient:
         model_override: str | None = None,
         on_delta: DeltaCallback | None = None,
         conversation: str | None = None,
+        seq: int | None = None,
+        max_tokens: int | None = None,
     ) -> dict[str, Any]:
         """Send a chat-completion request with retry-on-transient errors.
 
@@ -619,7 +711,8 @@ class LMStudioClient:
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
-        if CONFIG.max_output_tokens > 0:
+        limit = max_tokens if max_tokens is not None else CONFIG.max_output_tokens
+        if limit > 0:
             # (OpenAI's own API wants the newer name; its reasoning models
             # refuse max_tokens.)
             key = (
@@ -627,27 +720,32 @@ class LMStudioClient:
                 if "api.openai.com" in CONFIG.base_url
                 else "max_tokens"
             )
-            kwargs[key] = CONFIG.max_output_tokens
+            kwargs[key] = limit
         stream = on_delta is not None and CONFIG.stream
 
         logger.debug(f"LLM call: {len(messages)} messages, {len(tools or [])} tools")
 
         start = time.perf_counter()
         queued = 0.0
-        seq = self.scheduler.new_seq()
+        if seq is None:
+            seq = self.scheduler.new_seq()
         # Transient failures (the server restarting, reloading a model, out
         # of memory for a while) are retried for up to
         # TASKGENIE_LLM_RETRY_SECONDS: ending agents' runs on them would
-        # take whole teams down with every reload. While the endpoint is
+        # take whole teams down with every reload. Counted from the call's
+        # first trouble -- not from the call: at scale a call can queue for
+        # a slot, or generate, for longer than that. While the endpoint is
         # down, one call at a time probes it and the rest wait -- holding no
         # slot, keeping their place in line.
-        deadline = time.monotonic() + CONFIG.llm_retry_seconds
+        deadline: float | None = None
         probe = object()
         attempt = 0
         pictures = has_pictures(messages)
         while True:
             wait = self.endpoint.wait_for(probe)
             if wait:
+                if deadline is None:
+                    deadline = time.monotonic() + CONFIG.llm_retry_seconds
                 if time.monotonic() >= deadline:
                     raise self.endpoint.give_up()
                 await asyncio.sleep(wait)
@@ -685,6 +783,8 @@ class LMStudioClient:
                 logger.warning(
                     "LLM call failed (attempt %d): %s: %s", attempt, type(e).__name__, e
                 )
+                if deadline is None:
+                    deadline = time.monotonic() + CONFIG.llm_retry_seconds
                 if time.monotonic() >= deadline:
                     raise
             except BaseException:

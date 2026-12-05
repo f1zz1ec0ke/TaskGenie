@@ -11,8 +11,10 @@ pixels (16-pixel patches merged 2x2: Qwen's vision encoders), between 8 and
 from __future__ import annotations
 
 import base64
-import functools
 import struct
+import zlib
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,9 +30,10 @@ MAX_IMAGE_BYTES = 8 * 1024 * 1024
 # GB, before scaling it down to MAX_IMAGE_TOKENS anyway.
 MAX_IMAGE_PIXELS = 40_000_000
 MAX_IMAGE_SIDE = 16384
-# Where a server refused pictures (see LMStudioClient.chat), what's sent in
-# a picture's place.
+# What's sent in a picture's place (see LMStudioClient.chat): for a model
+# that doesn't take pictures, and for one picture a server couldn't read.
 PICTURE_NOT_SHOWN = "[picture not shown: the model server doesn't take pictures]"
+PICTURE_NOT_READ = "[picture not shown: the model server couldn't read this picture]"
 
 
 @dataclass(frozen=True)
@@ -157,12 +160,35 @@ def too_big(info: ImageInfo) -> str | None:
     return None
 
 
-@functools.lru_cache(maxsize=256)
+# url_tokens' answers, by picture_key: numbers only (keyed by the URL
+# itself, the cache kept whole pictures alive).
+_TOKENS: OrderedDict[tuple[int, int], int] = OrderedDict()
+_TOKENS_KEPT = 4096
+
+
 def url_tokens(url: str) -> int:
     """`image_tokens` for a data: URL, from its first bytes: PNG, GIF and
     WebP keep their size in the first few, a JPEG after its metadata (the
-    first 64 KB are read; past that it counts as the most). Cached: the
+    first 64 KB are read; past that it counts as the most). Remembered: the
     same picture is counted every turn."""
+    key = picture_key(url)
+    if (known := _TOKENS.get(key)) is not None:
+        _TOKENS.move_to_end(key)
+        return known
+    tokens = _url_tokens(url)
+    _TOKENS[key] = tokens
+    if len(_TOKENS) > _TOKENS_KEPT:
+        _TOKENS.popitem(last=False)
+    return tokens
+
+
+def picture_key(url: str) -> tuple[int, int]:
+    """A picture's key: cheap, as a str caches its hash (the same URL object
+    rides along in an agent's history turn after turn)."""
+    return hash(url), len(url)
+
+
+def _url_tokens(url: str) -> int:
     data = url.partition(",")[2]
     head = data[:64] if data.startswith(("iVBOR", "R0lG", "UklG")) else data[:87384]
     try:
@@ -183,20 +209,66 @@ def has_pictures(messages: list[dict[str, Any]]) -> bool:
     )
 
 
-def without_pictures(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The messages with every picture replaced by PICTURE_NOT_SHOWN (as
-    plain text content), for a server that refuses pictures. A new list;
-    the messages given are left as they are."""
+def picture_urls(messages: list[dict[str, Any]]) -> list[str]:
+    return [
+        str((p.get("image_url") or {}).get("url", ""))
+        for m in messages
+        if isinstance(m.get("content"), list)
+        for p in m["content"]
+        if _is_picture(p)
+    ]
+
+
+def without_pictures(
+    messages: list[dict[str, Any]],
+    note_for: Callable[[str], str | None] = lambda _url: PICTURE_NOT_SHOWN,
+) -> list[dict[str, Any]]:
+    """The messages with the pictures `note_for` gives a note for replaced
+    by it (None: the picture stays). A message left with no picture gets
+    plain text content (a server that takes no pictures may take no parts
+    in a tool reply either). A new list; the messages given, and any message
+    with nothing replaced, are left as they are."""
     out = []
     for m in messages:
         content = m.get("content")
-        if isinstance(content, list) and any(_is_picture(p) for p in content):
-            text = "\n".join(
-                PICTURE_NOT_SHOWN if _is_picture(p) else part_text(p) for p in content
-            )
-            m = {**m, "content": text}
-        out.append(m)
+        if not isinstance(content, list) or not any(_is_picture(p) for p in content):
+            out.append(m)
+            continue
+        parts, changed = [], False
+        for p in content:
+            if _is_picture(p):
+                note = note_for(str((p.get("image_url") or {}).get("url", "")))
+                if note is not None:
+                    parts.append({"type": "text", "text": note})
+                    changed = True
+                    continue
+            parts.append(p)
+        if not changed:
+            out.append(m)
+        elif any(_is_picture(p) for p in parts):
+            out.append({**m, "content": parts})
+        else:
+            out.append({**m, "content": "\n".join(part_text(p) for p in parts)})
     return out
+
+
+def tiny_png() -> str:
+    """A small, plain picture any server that takes pictures can read (as a
+    data: URL): the check of whether a model takes pictures at all."""
+    width = height = 16
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        crc = zlib.crc32(kind + body) & 0xFFFFFFFF
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", crc)
+
+    rows = b"".join(b"\x00" + b"\x80\x80\x80" * width for _ in range(height))
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(rows))
+        + chunk(b"IEND", b"")
+    )
+    return data_url("image/png", png)
 
 
 def part_text(part: Any) -> str:

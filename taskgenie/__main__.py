@@ -397,6 +397,14 @@ def _delete_session(session_id: str, force: bool = False) -> int:
         if answer not in ("y", "yes"):
             console.print("[yellow]Cancelled.[/]")
             return 1
+    if Session.run_lock_held(session_dir):
+        # Deleted under it, a running session's saves fail from then on (on
+        # Windows the delete stops halfway, at a file it holds open).
+        console.print(
+            f"[red]Session {session_id} is running[/] (here or in another TaskGenie "
+            "process): stop it first."
+        )
+        return 1
     shutil.rmtree(session_dir)
     console.print(f"[green]Deleted session:[/] {session_id}")
     return 0

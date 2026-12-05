@@ -204,10 +204,9 @@ class WebHub:
             vm = self.open_view(sid, _info(session))
             vm.phase = "running"
             self._loading.pop(sid, None)  # an older load of it is now stale
-            try:
-                size = session.events_path.stat().st_size
-            except FileNotFoundError:
-                size = 0
+            # Measured by the session before it started writing (here,
+            # later, rows it had written since were counted twice).
+            size = active.log_offset
             if size:
                 # A resumed session already has history: rebuild its view
                 # (counters, activity, the event log, file attribution) from
@@ -556,6 +555,19 @@ class WebHub:
                         conn.send(
                             {"t": "ack", "id": req_id, "ok": False, "error": str(e)}
                         )
+                except Exception as e:  # a malformed command ("project": 5) is that command's error, not the connection's end
+                    logger.warning(
+                        "browser command %r failed", msg.get("t"), exc_info=True
+                    )
+                    if req_id is not None:
+                        conn.send(
+                            {
+                                "t": "ack",
+                                "id": req_id,
+                                "ok": False,
+                                "error": f"{type(e).__name__}: {e}",
+                            }
+                        )
         finally:
             self.conns.discard(conn)
             if conn.writer is not None:
@@ -604,6 +616,10 @@ class WebHub:
                 if kind == "abandon"
                 else _text(msg.get("text"), "Your reply is empty.")
             )
+            if text is not None and len(text) > MAX_MESSAGE_CHARS:
+                raise CommandError(
+                    f"Replies are limited to {MAX_MESSAGE_CHARS:,} characters."
+                )
             if not self.broker.reply(msg.get("prompt_id"), text):
                 raise CommandError("That prompt is no longer open.")
             return None
@@ -793,7 +809,12 @@ class WebHub:
                     a.resume()
                 return {"count": len(targets)}
             try:
-                return {"result": agent.fire_by_user(str(msg.get("reason") or ""))}
+                reason = str(msg.get("reason") or "")
+                if len(reason) > MAX_MESSAGE_CHARS:
+                    raise CommandError(
+                        f"A reason is limited to {MAX_MESSAGE_CHARS:,} characters."
+                    )
+                return {"result": agent.fire_by_user(reason)}
             except ValueError as e:
                 raise CommandError(str(e)) from e
 

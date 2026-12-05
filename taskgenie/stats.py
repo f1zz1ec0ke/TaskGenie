@@ -200,6 +200,16 @@ class StatsAccumulator:
         # re-initialised (the first-spawn-wins guard below handles spawn
         # specifically but `blocked` had its own counter to mis-bump).
         if data.get("replay"):
+            # They rebuild who's there and where they stand (a worker
+            # resumed as interrupted; an agent whose only spawn row is a
+            # replay); only the counting is skipped.
+            if kind == "spawn" and aid and aid not in self.agents:
+                self.agents[aid] = AgentSummary(
+                    name=ev.get("agent_name") or aid,
+                    role_type=data.get("role_type", "?"),
+                )
+            elif kind == "state" and aid in self.agents and data.get("status"):
+                self.agents[aid].status = data["status"]
             return
 
         if kind == "spawn" and aid:

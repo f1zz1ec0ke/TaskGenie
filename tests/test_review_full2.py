@@ -414,7 +414,12 @@ def test_links_arent_followed_out_of_the_workspace() -> None:
         assert [f["path"] for f in files] == ["real.txt"], files
         import zipfile
 
-        zipped = zipfile.ZipFile(io.BytesIO(_zip_dir(base))).namelist()
+        archive = _zip_dir(base)  # a file (streamed, then deleted)
+        try:
+            with zipfile.ZipFile(archive) as zf:
+                zipped = zf.namelist()
+        finally:
+            archive.unlink()
         assert all("secret" not in n for n in zipped), zipped
     finally:
         if os.name == "nt":

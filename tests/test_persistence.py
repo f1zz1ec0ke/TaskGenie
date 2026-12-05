@@ -37,6 +37,7 @@ def _reset(mock_llm, data_dir):
 
 async def test_save_load_resume() -> None:
     tmp = tempfile.mkdtemp(prefix="tg-test-")
+    saved_projects = os.environ.get("TASKGENIE_PROJECTS_DIR")
     os.environ["TASKGENIE_PROJECTS_DIR"] = tmp + "/projects"
     # Point the shared CONFIG singleton at the temp dir by MUTATING the
     # existing object (every test module holds this same reference).
@@ -136,13 +137,19 @@ async def test_save_load_resume() -> None:
     finally:
         object.__setattr__(CONFIG, "data_dir", original_data_dir)
         shutil.rmtree(tmp, ignore_errors=True)
-        os.environ.pop("TASKGENIE_PROJECTS_DIR", None)
+        # Restored, not removed: without it every later test in the run made
+        # its project folder in the checkout's TaskGenie-projects/ (200 of them).
+        if saved_projects is None:
+            os.environ.pop("TASKGENIE_PROJECTS_DIR", None)
+        else:
+            os.environ["TASKGENIE_PROJECTS_DIR"] = saved_projects
 
 
 async def test_tool_diff_on_resume() -> None:
     """Capture a signature, mutate the registry, resume, and confirm the diff
     surfaces tools as added/removed/updated."""
     tmp = tempfile.mkdtemp(prefix="tg-tooldiff-")
+    saved_projects = os.environ.get("TASKGENIE_PROJECTS_DIR")
     os.environ["TASKGENIE_PROJECTS_DIR"] = tmp + "/projects"
     # Mutate the shared CONFIG singleton instead of reload()-ing config
     # (see test_save_load_resume for why a reload poisons sibling tests).
@@ -191,7 +198,12 @@ async def test_tool_diff_on_resume() -> None:
     finally:
         object.__setattr__(CONFIG, "data_dir", original_data_dir)
         shutil.rmtree(tmp, ignore_errors=True)
-        os.environ.pop("TASKGENIE_PROJECTS_DIR", None)
+        # Restored, not removed: without it every later test in the run made
+        # its project folder in the checkout's TaskGenie-projects/ (200 of them).
+        if saved_projects is None:
+            os.environ.pop("TASKGENIE_PROJECTS_DIR", None)
+        else:
+            os.environ["TASKGENIE_PROJECTS_DIR"] = saved_projects
 
 
 async def main() -> int:

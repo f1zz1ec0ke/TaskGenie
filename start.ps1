@@ -163,6 +163,15 @@ function Write-Utf8([string]$Name, [string]$Text) {
     [System.IO.File]::WriteAllText($path, ($Text -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding $false))
 }
 
+function ConvertTo-EnvValue([string]$Value) {
+    # A value as .env holds it. docker compose expands `$` in a plain value
+    # and stops at " #": anything but plain characters goes in single quotes,
+    # which it (and python-dotenv) read as written. (A value with a ' in it
+    # is asked for again: single quotes can't hold one.)
+    if ($Value -match '^[A-Za-z0-9._:/@%+=,-]*$') { return $Value }
+    return "'" + $Value + "'"
+}
+
 function Write-EnvFile([string]$Url, [string]$Key, [bool]$Vision, [int]$Context, [int]$Slots) {
     # .env from .env.example, with the answers filled in.
     if (-not (Test-Path -LiteralPath ".env.example")) {
@@ -170,8 +179,8 @@ function Write-EnvFile([string]$Url, [string]$Key, [bool]$Vision, [int]$Context,
     }
     $lines = @(Get-Content -LiteralPath ".env.example" -Encoding UTF8)
     $out = foreach ($line in $lines) {
-        if ($line -like "TASKGENIE_BASE_URL=*") { "TASKGENIE_BASE_URL=$Url" }
-        elseif ($line -like "TASKGENIE_API_KEY=*") { "TASKGENIE_API_KEY=$Key" }
+        if ($line -like "TASKGENIE_BASE_URL=*") { "TASKGENIE_BASE_URL=$(ConvertTo-EnvValue $Url)" }
+        elseif ($line -like "TASKGENIE_API_KEY=*") { "TASKGENIE_API_KEY=$(ConvertTo-EnvValue $Key)" }
         elseif ($line -like "TASKGENIE_VISION=*") { "TASKGENIE_VISION=$($Vision.ToString().ToLower())" }
         elseif ($line -like "TASKGENIE_CTX_WINDOW=*") { "TASKGENIE_CTX_WINDOW=$Context" }
         elseif ($line -like "TASKGENIE_MAX_CONCURRENT_LLM=*") { "TASKGENIE_MAX_CONCURRENT_LLM=$Slots" }
@@ -179,7 +188,7 @@ function Write-EnvFile([string]$Url, [string]$Key, [bool]$Vision, [int]$Context,
     }
     $out += ""
     $out += "# Where TaskGenie's container reaches the model server (the launcher wrote this)."
-    $out += "TASKGENIE_CONTAINER_BASE_URL=$(ConvertTo-ContainerUrl $Url)"
+    $out += "TASKGENIE_CONTAINER_BASE_URL=$(ConvertTo-EnvValue (ConvertTo-ContainerUrl $Url))"
     Write-Utf8 ".env" (($out -join "`n") + "`n")
 }
 
@@ -223,6 +232,9 @@ function Initialize-Settings {
     $probe = Get-Models $url ""
     if ($probe.Status -eq 401 -or $probe.Status -eq 403) {
         $key = (Read-Host "It asks for an API key").Trim()
+        while ($key.Contains("'")) {
+            $key = (Read-Host "A key with ' in it can't go in .env as is -- the key (or Enter, and add it to .env by hand)").Trim()
+        }
         $probe = Get-Models $url $key
     }
     if ($probe.Models.Count -gt 0) {

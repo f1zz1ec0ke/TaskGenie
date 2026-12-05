@@ -44,6 +44,10 @@ class Generation:
     reasoning: list[str] = field(default_factory=list)
     # index -> {"name": str, "arguments": [str, ...]}
     tool_calls: dict[int, dict[str, Any]] = field(default_factory=dict)
+    # How many deltas it has taken: each carries its number, a snapshot the
+    # latest, so a browser that got a snapshot skips the deltas already in it
+    # (after a resync they came again, and the text doubled).
+    seq: int = 0
 
     def apply(self, delta: dict[str, Any]) -> None:
         kind = delta.get("type")
@@ -69,6 +73,7 @@ class Generation:
             "agent_id": self.agent_id,
             "agent_name": self.agent_name,
             "started": self.started,
+            "seq": self.seq,
             "content": "".join(self.content),
             "reasoning": "".join(self.reasoning),
             "tool_calls": [
@@ -101,6 +106,8 @@ class LiveHub:
             if gen is None:
                 return  # begin() not called (or already ended); drop stragglers
             gen.apply(delta)
+            gen.seq += 1
+            delta = {**delta, "seq": gen.seq}
         self._notify(agent_id, delta)
 
     def end(self, agent_id: str) -> None:

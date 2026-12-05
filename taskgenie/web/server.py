@@ -23,8 +23,10 @@ import html
 import ipaddress
 import logging
 import os
+import re
 import socket
 import ssl
+import tempfile
 import webbrowser
 from pathlib import Path
 from typing import Any
@@ -35,6 +37,7 @@ from aiohttp import web
 from taskgenie import stats as stats_module
 from taskgenie.artifacts import render_markdown
 from taskgenie.config import CONFIG
+from taskgenie.images import picture_urls
 from taskgenie.replay import build_view, index_for
 from taskgenie.runner import ActiveSession
 from taskgenie.session import Session
@@ -112,6 +115,7 @@ class WebApp:
         r.add_get("/api/sessions", self._sessions)
         r.add_get("/api/sessions/{sid}/view", self._session_view)
         r.add_get("/api/agents/{aid}", self._agent)
+        r.add_get("/api/agents/{aid}/picture", self._agent_picture)
         r.add_get("/api/workspace", self._workspace)
         r.add_get("/api/workspace/file", self._workspace_file)
         r.add_get("/api/workspace/download", self._workspace_download)
@@ -327,7 +331,9 @@ class WebApp:
             detail.update(
                 live=True,
                 system_prompt=agent.system_prompt,
-                messages=list(agent.messages) if with_history else [],
+                messages=_picture_placeholders(list(agent.messages))
+                if with_history
+                else [],
                 compaction_stats=dict(agent.compaction_stats),
                 inbox=list(agent.inbox),
                 model=agent._model_override() or CONFIG.model or "(auto)",
@@ -351,7 +357,7 @@ class WebApp:
         if saved is not None:
             past.update(
                 system_prompt=saved.get("system_prompt", ""),
-                messages=saved.get("messages", []),
+                messages=_picture_placeholders(saved.get("messages", [])),
                 compaction_stats=saved.get("compaction_stats", {}),
                 inbox=saved.get("inbox", []),
             )
@@ -359,6 +365,36 @@ class WebApp:
                 past["status"] = saved.get("status", past.get("status"))
         past["live"] = False
         return web.json_response(past, dumps=_dumps)
+
+    async def _agent_picture(self, request: web.Request) -> web.Response:
+        """One picture of an agent's history (the `n`th: see
+        `_picture_placeholders`), for the History tab to show on demand."""
+        aid = request.match_info["aid"]
+        sid = request.query.get("session") or None
+        try:
+            n = int(request.query.get("n", ""))
+        except ValueError as e:
+            raise web.HTTPBadRequest(text="n must be an integer") from e
+        active = self._live(sid)
+        agent = (
+            active.org.agents.get(aid)
+            if active is not None and active.org is not None
+            else None
+        )
+        if agent is not None:
+            messages = list(agent.messages)
+        else:
+            session = await self._session(sid)
+            saved = await asyncio.to_thread(
+                lambda: session.load_agent(aid, history=True)
+            )
+            if saved is None:
+                raise web.HTTPNotFound(text="no such agent")
+            messages = saved.get("messages", [])
+        urls = picture_urls(messages)
+        if not 0 <= n < len(urls) or not _PICTURE_URL.match(urls[n]):
+            raise web.HTTPNotFound(text="that picture isn't in the history any more")
+        return web.json_response({"url": urls[n]})
 
     async def _project_dir(self, request: web.Request) -> Path:
         sid = request.query.get("session") or None
@@ -458,15 +494,26 @@ class WebApp:
 
     async def _export(self, request: web.Request) -> web.Response:
         base = await self._project_dir(request)
-        body = await asyncio.to_thread(_zip_dir, base)
-        return web.Response(
-            body=body,
-            content_type="application/zip",
-            headers={
-                "Content-Disposition": _attachment(f"{base.name}.zip"),
-                **DOWNLOAD_HEADERS,
-            },
-        )
+        # Written to a file and streamed: built in memory, an export held
+        # up to EXPORT_LIMIT per request in the process every session uses.
+        path = await asyncio.to_thread(_zip_dir, base)
+        try:
+            response = web.StreamResponse(
+                headers={
+                    "Content-Type": "application/zip",
+                    "Content-Disposition": _attachment(f"{base.name}.zip"),
+                    **DOWNLOAD_HEADERS,
+                }
+            )
+            response.content_length = path.stat().st_size
+            await response.prepare(request)
+            with path.open("rb") as f:
+                while chunk := await asyncio.to_thread(f.read, 1 << 20):
+                    await response.write(chunk)
+            await response.write_eof()
+            return response
+        finally:
+            path.unlink(missing_ok=True)
 
     async def _stats(self, request: web.Request) -> web.Response:
         """A session's stats, kept per session and fed only the log rows
@@ -550,15 +597,67 @@ def _list_files(base: Path) -> tuple[list[dict[str, Any]], bool]:
     return out, False
 
 
-def _zip_dir(base: Path) -> bytes:
+# The pictures the History tab shows: the bitmaps view_image makes.
+_PICTURE_URL = re.compile(r"data:image/(png|jpeg|gif|webp);base64,")
+
+
+def _picture_placeholders(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """An agent's history without its pictures' data. One picture is up to
+    ~11 MB of base64: a history of them, encoded in one json.dumps on the
+    web UI's loop, held up every session. Each becomes {"type": "picture",
+    "n", "kind", "bytes"}, and the History tab loads it on demand (`n`: its
+    place among the history's pictures, /api/agents/{aid}/picture?n=)."""
+    out: list[dict[str, Any]] = []
+    n = 0
+    for m in messages:
+        content = m.get("content")
+        if not isinstance(content, list) or not any(
+            isinstance(p, dict) and p.get("type") == "image_url" for p in content
+        ):
+            out.append(m)
+            continue
+        parts: list[Any] = []
+        for p in content:
+            if isinstance(p, dict) and p.get("type") == "image_url":
+                url = str((p.get("image_url") or {}).get("url", ""))
+                kind = _PICTURE_URL.match(url)
+                parts.append(
+                    {
+                        "type": "picture",
+                        "n": n,
+                        "kind": kind.group(1) if kind else "",
+                        "bytes": len(url.partition(",")[2]) * 3 // 4,
+                    }
+                )
+                n += 1
+            else:
+                parts.append(p)
+        out.append({**m, "content": parts})
+    return out
+
+
+def _zip_dir(base: Path) -> Path:
+    """The export, in a file under the data dir (its caller streams and
+    deletes it). Not the system temp: in the container that's memory."""
+    folder = Path(CONFIG.data_dir).resolve() / "exports"
+    folder.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=folder, suffix=".zip")
+    path = Path(name)
     try:
-        return zip_workspace(base, EXPORT_LIMIT)
+        with os.fdopen(fd, "wb") as out:
+            zip_workspace(base, EXPORT_LIMIT, out)
+        return path
     except FileNotFoundError as e:
+        path.unlink(missing_ok=True)
         raise web.HTTPNotFound(text=str(e)) from e
     except ValueError as e:
+        path.unlink(missing_ok=True)
         raise web.HTTPRequestEntityTooLarge(
             max_size=EXPORT_LIMIT, actual_size=EXPORT_LIMIT + 1, text=str(e)
         ) from e
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
 
 
 def lan_addresses() -> list[str]:

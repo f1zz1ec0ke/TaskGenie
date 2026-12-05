@@ -357,7 +357,9 @@ async def test_reset_team_cancels_grandchild_tasks() -> None:
         manager._set_status("blocked")
         await _wait_until(lambda: "wkr#0" in llm.calls)
 
-        session = SimpleNamespace(mark_reset=lambda n: None)
+        session = SimpleNamespace(
+            mark_reset=lambda n: None, data=SimpleNamespace(retired_tokens=0)
+        )
         fired = await reset_team(session, ceo)  # type: ignore[arg-type]
         assert fired == 2, fired
         assert wt.done(), "/reset left a grandchild running"

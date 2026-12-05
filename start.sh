@@ -131,6 +131,17 @@ container_url() {
   printf '%s' "$1" | sed -E 's#^(https?://)(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])([:/]|$)#\1host.docker.internal\3#'
 }
 
+# A value as .env holds it. docker compose expands `$` in a plain value and
+# stops at " #": anything but plain characters goes in single quotes, which
+# it (and python-dotenv) read as written. (A value with a ' in it is asked
+# for again: single quotes can't hold one.)
+env_value() {
+  case "$1" in
+    *[!A-Za-z0-9._:/@%+=,-]*) printf "'%s'" "$1" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
 # .env from .env.example, with the answers filled in: url, key, vision,
 # context window, parallel slots.
 write_env() {
@@ -140,8 +151,8 @@ write_env() {
     while IFS= read -r line || [ -n "$line" ]; do
       line=${line%$'\r'}
       case "$line" in
-        TASKGENIE_BASE_URL=*) printf 'TASKGENIE_BASE_URL=%s\n' "$url" ;;
-        TASKGENIE_API_KEY=*) printf 'TASKGENIE_API_KEY=%s\n' "$key" ;;
+        TASKGENIE_BASE_URL=*) printf 'TASKGENIE_BASE_URL=%s\n' "$(env_value "$url")" ;;
+        TASKGENIE_API_KEY=*) printf 'TASKGENIE_API_KEY=%s\n' "$(env_value "$key")" ;;
         TASKGENIE_VISION=*) printf 'TASKGENIE_VISION=%s\n' "$vision" ;;
         TASKGENIE_CTX_WINDOW=*) printf 'TASKGENIE_CTX_WINDOW=%s\n' "$context" ;;
         TASKGENIE_MAX_CONCURRENT_LLM=*) printf 'TASKGENIE_MAX_CONCURRENT_LLM=%s\n' "$slots" ;;
@@ -150,7 +161,7 @@ write_env() {
     done < .env.example
     echo
     echo "# Where TaskGenie's container reaches the model server (the launcher wrote this)."
-    printf 'TASKGENIE_CONTAINER_BASE_URL=%s\n' "$(container_url "$url")"
+    printf 'TASKGENIE_CONTAINER_BASE_URL=%s\n' "$(env_value "$(container_url "$url")")"
   } > .env
 }
 
@@ -201,6 +212,9 @@ setup() {
     status=$(printf '%s\n' "$result" | head -n 1)
     if [ "$status" = 401 ] || [ "$status" = 403 ]; then
       read -r -p "It asks for an API key: " key
+      while case "$key" in *"'"*) true ;; *) false ;; esac; do
+        read -r -p "A key with ' in it can't go in .env as is -- the key (or Enter, and add it to .env by hand): " key
+      done
       result=$(probe_models "$url" "$key")
       status=$(printf '%s\n' "$result" | head -n 1)
     fi

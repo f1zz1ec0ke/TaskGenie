@@ -36,7 +36,10 @@ services:
       - "127.0.0.1:8765:8765"
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    # Agents' code runs in here: keep it small and unprivileged.
+    # Agents' code runs in here: keep it small and unprivileged. An init
+    # process reaps what snippets leave behind (TaskGenie as PID 1 didn't:
+    # zombies, holding PIDs toward pids_limit).
+    init: true
     read_only: true
     tmpfs:
       # Programs run from here too (a build's output, a script an agent made

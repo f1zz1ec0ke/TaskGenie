@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import contextvars
 import hashlib
 import json
@@ -35,7 +36,8 @@ from rich.text import Text
 from taskgenie import stats as stats_module
 from taskgenie import terminal
 from taskgenie.agent import Agent, mail_mark
-from taskgenie.artifacts import render_markdown, write_final
+from taskgenie.archivist import ARCHIVED_SUMMARY_PREFIX, PINNED_INSTRUCTION_MARKER
+from taskgenie.artifacts import final_snapshot, render_markdown, write_final
 from taskgenie.config import CONFIG
 from taskgenie.event_logger import JSONLEventLogger
 from taskgenie.events import BUS, SESSION_ID, Event
@@ -46,9 +48,9 @@ from taskgenie.narrator import StoryNarrator
 from taskgenie.org import CURRENT_ORG, Org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
-from taskgenie.session import Session, _atomic_write_bytes, _atomic_write_text
+from taskgenie.session import Session, _atomic_write_text
 from taskgenie.tools.registry import REGISTRY
-from taskgenie.tools.work import is_link, walk_files, zip_workspace
+from taskgenie.tools.work import _safe_open, is_link, walk_files, zip_workspace
 from taskgenie.voices import usable as usable_voices
 
 logger = logging.getLogger(__name__)
@@ -145,8 +147,7 @@ def snapshot(session: Session, ceo: Agent) -> None:
 
 
 async def save_snapshot(session: Session, ceo: Agent) -> None:
-    _stage(session, ceo)
-    await session.save_async()
+    await session.save_async(stage=lambda: _stage(session, ceo))
 
 
 def workspace_file_list(session: Session) -> list[str]:
@@ -186,6 +187,19 @@ def emit_json_result(
 REPORT_FILE = "TASKGENIE_REPORT.md"
 
 
+def _read_plain_file(path: Path, base: Path) -> bytes:
+    """A regular file's bytes, opened like an agent's read (no link, hardlink
+    or pipe -- refused at once, never waited on)."""
+    fd = _safe_open(path, base, os.O_RDONLY)
+    try:
+        chunks = []
+        while chunk := os.read(fd, 1 << 16):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def write_project_readme(
     session: Session, report: str
 ) -> tuple[Path, str | None] | None:
@@ -214,9 +228,13 @@ def write_project_readme(
         target = base / REPORT_FILE
     else:
         try:
-            current = readme.read_bytes()
+            current = _read_plain_file(readme, base)
         except FileNotFoundError:
             current = None
+        except OSError:
+            # A pipe (read_bytes waited on it forever, holding the turn's
+            # end), a hardlink: not the README TaskGenie wrote.
+            current = b"not ours"
         if current is not None and (
             hashlib.sha256(current).hexdigest() != session.data.readme_digest
         ):
@@ -243,7 +261,15 @@ def export_project(session: Session) -> Path:
     if not project_dir.exists() or not any(project_dir.iterdir()):
         raise FileNotFoundError("the project directory is empty, nothing to export")
     archive = project_dir.with_name(f"{project_dir.name}.zip")
-    _atomic_write_bytes(archive, zip_workspace(project_dir, EXPORT_LIMIT))
+    tmp = archive.with_name(f".{archive.name}.{os.getpid()}.tmp")
+    try:
+        with tmp.open("wb") as out:
+            zip_workspace(project_dir, EXPORT_LIMIT, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, archive)
+    finally:
+        tmp.unlink(missing_ok=True)
     return archive
 
 
@@ -288,7 +314,10 @@ async def reset_team(session: Session, ceo: Agent) -> int:
     # the web view keeps showing them as fired.
     for agent in all_agents:
         if agent.id != ceo.id:
+            # (What they spent stays the session's: the token budget.)
+            ceo.org.retired_tokens += agent.spent_tokens()
             ceo.org.agents.pop(agent.id, None)
+    session.data.retired_tokens = ceo.org.retired_tokens
     ceo.children = []
     ceo.task_assignments = {}
     ceo.task_targets = {}
@@ -345,6 +374,7 @@ def activate(session: Session) -> Org:
         scratch_root=str(session.scratch_root),
         workspace_root=str(session.project_dir),
     )
+    org.retired_tokens = session.data.retired_tokens
     session.project_dir.mkdir(parents=True, exist_ok=True)
     CURRENT_ORG.set(org)
     SESSION_ID.set(session.session_id)
@@ -378,6 +408,23 @@ class ResumePlan:
     kind: str
     data: dict[str, Any] = field(default_factory=dict)
     tool_diff: str | None = None
+
+
+def _has_turn(message: dict[str, Any], pending: str) -> bool:
+    """Whether a saved message is the turn's: the message as sent, or a
+    compaction's summary pinning it verbatim. (Any message containing it
+    counted: a turn "yes" was found in the first message with a yes.)"""
+    if message.get("role") != "user":
+        return False
+    content = str(message.get("content", ""))
+    if content == pending:
+        return True
+    if (
+        content.startswith(ARCHIVED_SUMMARY_PREFIX)
+        and PINNED_INSTRUCTION_MARKER in content
+    ):
+        return content.split(PINNED_INSTRUCTION_MARKER, 1)[1].strip() == pending.strip()
+    return False
 
 
 def plan_resume(session: Session) -> ResumePlan:
@@ -456,12 +503,7 @@ def plan_resume(session: Session) -> ResumePlan:
         # doesn't have that turn's message yet (it stopped before the next
         # save), send it again rather than asking the user to "continue".
         ceo = session.data.agents.get(session.data.ceo_id or "") or {}
-        # Inside another message counts: a compaction keeps the latest
-        # instruction verbatim inside its summary message.
-        if not any(
-            m.get("role") == "user" and pending in str(m.get("content", ""))
-            for m in ceo.get("messages", [])
-        ):
+        if not any(_has_turn(m, pending) for m in ceo.get("messages", [])):
             return ResumePlan(
                 "replay", {"message": pending, "resumed": True}, tool_diff
             )
@@ -783,7 +825,6 @@ class SessionRunner:
         report = result.report or ""
         self.last_report = report
         self.session.mark_done(report)
-        await self._save()
         readme: Path | None = None
         try:
             written = await asyncio.to_thread(
@@ -797,6 +838,9 @@ class SessionRunner:
             # (Windows: something has README.md open -- a download, a
             # virus scan.) The turn still finished: say so, carry on.
             self.notice(f"Couldn't write the project's README.md ({e}).", "warn")
+        # With the README's digest: saved before it, a crash in between lost
+        # it, and the next turn took TaskGenie's own README for the team's.
+        await self._save()
         stats = await self._stats()  # once per turn, for the artifacts and the panel
         stats_dict = stats_module.to_dict(stats) if stats is not None else None
         paths: dict[str, Any] = {}
@@ -806,7 +850,7 @@ class SessionRunner:
             paths = await asyncio.to_thread(
                 write_final,
                 self.session,
-                self.ceo,
+                final_snapshot(self.ceo),  # read here, on the agents' loop
                 report,
                 stats_dict,
                 extra_output=self.options.extra_output,
@@ -1083,6 +1127,9 @@ class ActiveSession:
     finished: concurrent.futures.Future[int | None] = field(
         default_factory=concurrent.futures.Future
     )
+    # The size of its log before this run wrote to it (the web view
+    # rebuilds from up to here, and takes the rest live).
+    log_offset: int = 0
     _cancel_requested: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -1102,6 +1149,8 @@ class ActiveSession:
     def cancel(self) -> None:
         """Ask the session to stop (it saves itself), from any thread."""
         with self._lock:
+            if self._cancel_requested:
+                return  # once: a second Stop would cut the session's cleanup short
             self._cancel_requested = True
             task, loop = self.task, self.loop
         if task is not None and loop is not None:
@@ -1261,16 +1310,15 @@ class SessionManager:
     def resume(self, session_id: str | None) -> ActiveSession:
         """Resume `session_id` (latest when None). Raises FileNotFoundError /
         ValueError if it can't be loaded, RuntimeError if it's running."""
-        if session_id:
-            # Before loading: a running session's files are being written.
-            self._check_capacity(session_id)
-            session = Session.load(session_id)
-        else:
+        if not session_id:
             latest = Session.load_latest()
             if latest is None:
                 raise FileNotFoundError("no sessions to resume")
-            session = latest
-        return self._resume_loaded(session)
+            session_id = latest.session_id
+        # Before loading: a running session's files are being written.
+        self._check_capacity(session_id)
+        # Locked first, then loaded (see Session.lock_and_load).
+        return self._resume_loaded(Session.lock_and_load(session_id))
 
     async def resume_async(self, session_id: str) -> ActiveSession:
         """`resume` for code on the event loop (the web UI): the session's
@@ -1280,18 +1328,22 @@ class SessionManager:
         self._check_capacity(session_id)
         self._resuming.add(session_id)
         try:
-            session = await asyncio.to_thread(Session.load, session_id)
+            session = await asyncio.to_thread(Session.lock_and_load, session_id)
         finally:
             self._resuming.discard(session_id)
         return self._resume_loaded(session)
 
     def _resume_loaded(self, session: Session) -> ActiveSession:
-        self._check_capacity(session.session_id)
-        if (
-            session.data.ceo_id is None
-            or session.data.ceo_id not in session.data.agents
-        ):
-            raise ValueError("session has no CEO recorded; cannot resume")
+        try:
+            self._check_capacity(session.session_id)
+            if (
+                session.data.ceo_id is None
+                or session.data.ceo_id not in session.data.agents
+            ):
+                raise ValueError("session has no CEO recorded; cannot resume")
+        except BaseException:
+            session.release_run_lock()  # (taken before loading)
+            raise
 
         async def open_session(org: Org) -> tuple[Agent, str | None, ResumePlan | None]:
             Agent.bulk_load(session.data.agents, org)
@@ -1329,6 +1381,13 @@ class SessionManager:
             # creates) tagged with this session's id.
             org = active.org = activate(session)
             active.context = contextvars.copy_context()
+            # Measured here, before "starting" and before the logger: on the
+            # web UI's loop, later, it took in rows this run had written --
+            # applied again as they arrived live.
+            try:
+                active.log_offset = session.events_path.stat().st_size
+            except FileNotFoundError:
+                active.log_offset = 0
             self._notify("starting", active)
             event_logger = JSONLEventLogger(
                 session.events_path, session_id=session.session_id
@@ -1367,15 +1426,22 @@ class SessionManager:
                 return 1
             finally:
                 active.narrator = None
-                if narrator is not None:
-                    # A closing entry -- unless the session is being cancelled
-                    # (Ctrl+C, a stop): then nobody waits on the model.
-                    me = asyncio.current_task()
-                    await narrator.stop(final=not (me and me.cancelling()))
-                await event_logger.stop()
-                LIVE.clear(org.agents)
-                session.release_run_lock()
-                self._notify("ended", active)
+                # Each step runs even if one before it fails or is cancelled
+                # (a Stop during the closing narration): the run lock always
+                # goes, and the listeners always hear "ended". (Last in,
+                # first out.)
+                async with contextlib.AsyncExitStack() as cleanup:
+                    cleanup.callback(self._notify, "ended", active)
+                    cleanup.callback(session.release_run_lock)
+                    cleanup.callback(LIVE.clear, org.agents)
+                    cleanup.push_async_callback(event_logger.stop)
+                    if narrator is not None:
+                        # A closing entry -- unless the session is being
+                        # cancelled (Ctrl+C, a stop): nobody waits on the
+                        # model then.
+                        me = asyncio.current_task()
+                        final = not (me and me.cancelling())
+                        cleanup.push_async_callback(narrator.stop, final)
 
         # Forget finished sessions the moment a new one starts: their state
         # is on disk, and the web UI keeps its own view of them.

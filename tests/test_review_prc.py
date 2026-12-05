@@ -192,14 +192,11 @@ async def test_mcp_close_is_idempotent_after_error() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_edit_workspace_cleans_up_temp_on_rename_failure(
-    tmp_path: Path,
-) -> None:
-    """If tmp.replace(p) raises, we used to leave a stale .tg-edit-tmp
-    behind. Verify it's cleaned up now.
-
-    We patch the Path.replace method to raise so we don't need a real
-    cross-device move."""
+async def test_edit_workspace_writes_in_place(tmp_path: Path) -> None:
+    """An edit is written back through the handle its read was checked on:
+    in place, no temp file and no rename by path (a folder swapped for a
+    link in between sent a rename's file outside the workspace). So there's
+    nothing to clean up, and os.replace isn't used at all."""
     workspace = tmp_path / "ws"
     workspace.mkdir()
     target = workspace / "file.txt"
@@ -209,32 +206,23 @@ async def test_edit_workspace_cleans_up_temp_on_rename_failure(
         workspace_dir = str(workspace)
         messages: ClassVar[list] = []
 
-    # Patch os.replace to raise. The new _edit_workspace uses tempfile
-    # + os.replace (was Path.replace before; mkstemp gave us O_NOFOLLOW
-    # for free), so we intercept at the actual call site.
     original_replace = work_module.os.replace
 
     def boom(src, dst):
-        raise OSError(18, "cross-device link not permitted")
+        raise AssertionError("an edit renamed a file by path")
 
     work_module.os.replace = boom
     try:
-        try:
-            await work_module._edit_workspace(
-                _Agent(),
-                {"path": "file.txt", "old_text": "hello", "new_text": "HELLO"},
-            )
-        except OSError:
-            pass  # expected -- we re-raise after cleanup
+        result = await work_module._edit_workspace(
+            _Agent(),
+            {"path": "file.txt", "old_text": "hello", "new_text": "HELLO"},
+        )
     finally:
         work_module.os.replace = original_replace
-
-    # The crucial assertion: no stale .tg-edit-tmp left behind.
-    stale = list(workspace.glob("*.tg-edit-tmp"))
-    assert stale == [], f"stale temp files: {stale}"
-    # Original target should still be intact (the edit never landed).
-    assert target.read_text(encoding="utf-8") == "hello world"
-    print("[edit_workspace_cleans_up_temp_on_rename_failure] OK")
+    assert result.startswith("edited"), result
+    assert target.read_text(encoding="utf-8") == "HELLO world"
+    assert list(workspace.glob("*.tg-edit-tmp")) == []
+    print("[edit_workspace_writes_in_place] OK")
 
 
 async def test_edit_workspace_happy_path_still_works(tmp_path: Path) -> None:
@@ -273,7 +261,7 @@ async def _async_main() -> int:
     await test_mcp_close_logs_cleanup_errors_to_stderr()
     await test_mcp_close_is_idempotent_after_error()
     with tempfile.TemporaryDirectory() as d:
-        await test_edit_workspace_cleans_up_temp_on_rename_failure(Path(d))
+        await test_edit_workspace_writes_in_place(Path(d))
     with tempfile.TemporaryDirectory() as d:
         await test_edit_workspace_happy_path_still_works(Path(d))
     return 0

@@ -273,7 +273,11 @@ async def test_a_second_start_supersedes_a_loading_view(tmp_path: Path) -> None:
         saved = hub_module.build_view
         hub_module.build_view = slow_build
         try:
-            active = SimpleNamespace(session=session, session_id=session.session_id)
+            active = SimpleNamespace(
+                session=session,
+                session_id=session.session_id,
+                log_offset=session.events_path.stat().st_size,
+            )
             hub._on_session("starting", active)
             await asyncio.sleep(0.05)
             hub._on_session("starting", active)  # resumed again

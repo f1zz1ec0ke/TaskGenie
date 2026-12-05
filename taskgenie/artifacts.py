@@ -186,9 +186,16 @@ def _agent_tree(ceo: Agent) -> list[dict[str, Any]]:
     return nodes
 
 
+def final_snapshot(ceo: Agent) -> dict[str, Any]:
+    """What write_final needs of the live agents, read where they live (the
+    session's loop): write_final runs in a thread while agents may still
+    change."""
+    return {"agents": _agent_tree(ceo), "ceo_follow_ups": list(ceo.follow_ups)}
+
+
 def write_final(
     session: Session,
-    ceo: Agent,
+    ceo: Agent | dict[str, Any],
     report: str,
     stats: dict[str, Any] | None,
     extra_output: Path | None = None,
@@ -202,6 +209,8 @@ def write_final(
     Returns {format: path} for every artifact written, so the caller can
     print the paths.
     """
+    # The live CEO (from the loop), or what final_snapshot read of it.
+    snap = ceo if isinstance(ceo, dict) else final_snapshot(ceo)
     session_dir = session.root_dir
     session_dir.mkdir(parents=True, exist_ok=True)
 
@@ -231,8 +240,8 @@ def write_final(
         "completed_at": meta["completed"],
         "report": report,
         "stats": stats or {},
-        "ceo_follow_ups": list(ceo.follow_ups),
-        "agents": _agent_tree(ceo),
+        "ceo_follow_ups": snap["ceo_follow_ups"],
+        "agents": snap["agents"],
         "history": list(session.data.history),
     }
     _atomic_write_text(

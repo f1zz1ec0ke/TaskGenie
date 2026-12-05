@@ -86,27 +86,21 @@ RUN pip install --no-cache-dir "uv==${UV_VERSION}" \
 # Node: TypeScript, and Playwright's test runner on the browser above (its
 # `playwright` command replaces the Python package's; that one stays as
 # `python -m playwright`). The global packages load from any folder:
-# NODE_PATH for `require`, and /node_modules for `import` (which ignores
-# NODE_PATH but looks in every parent folder's node_modules; a project's
-# own come first). And npx finds their commands in /node_modules/.bin: it
-# looks in every parent's node_modules/.bin, then the global prefix --
-# which is a session's own folder in a snippet (so `npm -g` works), where
-# `npx tsc` would otherwise fetch a stranger's "tsc" package.
-ENV NODE_PATH=/usr/local/lib/node_modules
+# NODE_PATH for `require`, and a resolve hook for `import` (which ignores
+# NODE_PATH): node-globals.mjs, loaded into every node process. (Not a
+# node_modules at / -- npm would take / for every folder's project, and
+# `npm install` there fails.) npx finds their commands through a snippet's
+# own npm folder: TaskGenie links them in (tools/work.py).
+ENV NODE_PATH=/usr/local/lib/node_modules \
+    NODE_OPTIONS=--import=/usr/local/lib/taskgenie-node-globals.mjs
+COPY docker/node-globals.mjs /usr/local/lib/taskgenie-node-globals.mjs
 RUN if [ "$WITH_NODE" = "true" ]; then \
       if [ "$WITH_BROWSER" = "true" ]; then \
         rm -f /usr/local/bin/playwright; \
         runner="@playwright/test@${PLAYWRIGHT_NODE_VERSION}"; \
       fi \
       && npm install -g --no-fund --no-audit typescript $runner $EXTRA_NPM \
-      && npm cache clean --force \
-      && ln -s /usr/local/lib/node_modules /node_modules \
-      && mkdir /usr/local/lib/node_modules/.bin \
-      && for bin in /usr/local/bin/*; do \
-           case "$(readlink "$bin")" in \
-             ../lib/node_modules/*) ln -s "$bin" /usr/local/lib/node_modules/.bin/ ;; \
-           esac; \
-         done; \
+      && npm cache clean --force; \
     fi
 
 # Nothing runs as root. (/data and /projects belong to it: a volume takes

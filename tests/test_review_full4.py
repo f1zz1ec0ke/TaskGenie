@@ -499,7 +499,9 @@ def test_export_skips_hardlinks(tmp_path: Path) -> None:
     import io
     import zipfile
 
-    names = zipfile.ZipFile(io.BytesIO(work.zip_workspace(base, 10_000_000))).namelist()
+    out = io.BytesIO()
+    work.zip_workspace(base, 10_000_000, out)
+    names = zipfile.ZipFile(io.BytesIO(out.getvalue())).namelist()
     assert names == ["ws/app.py"], names
     print("[export_skips_hardlinks] OK")
 

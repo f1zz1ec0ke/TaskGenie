@@ -228,24 +228,70 @@ def _refusal(status: int, message: str) -> Exception:
 
 
 async def test_a_server_that_refuses_pictures() -> None:
-    """A text-only model refuses any request with a picture in it. The
-    picture would stay in the agent's history, and every later request of
-    the agent would be refused: instead the request goes again without
-    it, and from then on no picture is sent (the same way each time) and
-    view_image says so."""
+    """A picture stays in an agent's history: if the server refused it,
+    every later request of the agent would be. A refused request with
+    pictures goes again without them; then one check with a tiny known-good
+    picture tells a model that takes no pictures (none are sent to it again)
+    from one picture the server couldn't read (only that one is left out).
+    A server error that just mentions images stays retryable."""
     from types import SimpleNamespace
 
     from taskgenie import llm as llm_module
-    from taskgenie.images import PICTURE_NOT_SHOWN
+    from taskgenie.images import PICTURE_NOT_READ, PICTURE_NOT_SHOWN
     from taskgenie.llm import LMStudioClient
 
-    def has_picture(messages: list[dict]) -> bool:
-        return any(
-            isinstance(m.get("content"), list)
-            and any(p.get("type") == "image_url" for p in m["content"])
+    def urls_in(messages: list[dict]) -> list[str]:
+        return [
+            p["image_url"]["url"]
             for m in messages
+            if isinstance(m.get("content"), list)
+            for p in m["content"]
+            if p.get("type") == "image_url"
+        ]
+
+    def ok_reply() -> Any:
+        msg = SimpleNamespace(content="Looked.", tool_calls=None)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=msg, finish_reason="stop")],
+            usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
         )
 
+    def client_with(create: Any) -> LMStudioClient:
+        client = LMStudioClient()
+        client._make_client = lambda: SimpleNamespace(  # type: ignore[method-assign]
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        )
+        client._model = "m"
+        return client
+
+    def history(*urls: str) -> list[dict]:
+        out: list[dict] = [{"role": "user", "content": "check the title screen"}]
+        for i, url in enumerate(urls):
+            out += [
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": f"v{i}",
+                            "type": "function",
+                            "function": {"name": "view_image", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": f"v{i}",
+                    "content": ImageReply(f"shot{i}.png: PNG", url).content(),
+                },
+            ]
+        return out
+
+    good = images.data_url("image/png", _png(8, 8))
+    bad = images.data_url("image/png", _png(9, 9))
+
+    # 1. A model that takes no pictures (400, or llama.cpp's 500): the check
+    # is refused too, and no picture goes to it again.
     for status, message in (
         (400, "This model does not support image input"),
         (
@@ -255,59 +301,32 @@ async def test_a_server_that_refuses_pictures() -> None:
     ):
         sent: list[list[dict]] = []
 
-        async def create(
+        async def text_only(
             sent: list[list[dict]] = sent,
             status: int = status,
             message: str = message,
             **kwargs: Any,
         ) -> Any:
             sent.append(kwargs["messages"])
-            if has_picture(kwargs["messages"]):
+            if urls_in(kwargs["messages"]):
                 raise _refusal(status, message)
-            msg = SimpleNamespace(content="Looked.", tool_calls=None)
-            return SimpleNamespace(
-                choices=[SimpleNamespace(message=msg, finish_reason="stop")],
-                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
-            )
+            return ok_reply()
 
-        client = LMStudioClient()
-        client._make_client = lambda: SimpleNamespace(  # type: ignore[method-assign]
-            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
-        )
-        client._model = "m"
-        url = images.data_url("image/png", _png(8, 8))
-        history = [
-            {"role": "user", "content": "check the title screen"},
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": "v1",
-                        "type": "function",
-                        "function": {"name": "view_image", "arguments": "{}"},
-                    }
-                ],
-            },
-            {
-                "role": "tool",
-                "tool_call_id": "v1",
-                "content": ImageReply("shot.png: PNG", url).content(),
-            },
-        ]
+        client = client_with(text_only)
         events = BUS.subscribe()
         try:
-            result = await client.chat(list(history), agent_id="qa", label="QA")
-            assert result["content"] == "Looked."
-            assert client.pictures_refused, status
-            assert len(sent) == 2 and not has_picture(sent[1])
-            assert PICTURE_NOT_SHOWN in sent[1][-1]["content"]
-            assert history[-1]["content"][1]["type"] == "image_url", (
+            h = history(good)
+            result = await client.chat(list(h), agent_id="qa", label="QA")
+            assert result["content"] == "Looked." and not client.takes_pictures("m")
+            # The request, again without; the check; then nothing more.
+            assert (
+                len(sent) == 3 and not urls_in(sent[1]) and len(urls_in(sent[2])) == 1
+            )
+            assert h[-1]["content"][1]["type"] == "image_url", (
                 "the history is left as it is"
             )
-            # From now on: sent without, at once.
-            await client.chat(list(history), agent_id="qa", label="QA")
-            assert len(sent) == 3 and not has_picture(sent[2])
+            await client.chat(list(h), agent_id="qa", label="QA")
+            assert len(sent) == 4 and PICTURE_NOT_SHOWN in sent[3][-1]["content"]
             told = []
             while not events.empty():
                 e = events.get_nowait()
@@ -317,34 +336,220 @@ async def test_a_server_that_refuses_pictures() -> None:
         finally:
             BUS.unsubscribe(events)
 
-    # A refusal that isn't about the picture stays what it was.
+    # 2. A model that takes pictures but can't read this one (a truncated
+    # screenshot): only that one is left out; the others still go.
+    sent = []
+
+    async def one_unreadable(**kwargs: Any) -> Any:
+        sent.append(kwargs["messages"])
+        if bad in urls_in(kwargs["messages"]):
+            raise _refusal(400, "Failed to load image")
+        return ok_reply()
+
+    client = client_with(one_unreadable)
+    await client.chat(history(good), agent_id="qa")  # carried fine
+    await client.chat(
+        history(good, bad), agent_id="qa"
+    )  # refused, again without, check
+    assert client.takes_pictures("m")
+    await client.chat(history(good, bad), agent_id="qa")
+    last = sent[-1]
+    assert urls_in(last) == [good], "the readable picture still goes"
+    assert PICTURE_NOT_READ in str(last[-1]["content"])
+
+    # 3. A server error that only mentions images is a server error: retried.
+    attempts: list[int] = []
+
+    async def hiccup(**kwargs: Any) -> Any:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise _refusal(500, "vision encoder ran out of memory")
+        return ok_reply()
+
+    saved_retry = CONFIG.llm_retry_seconds
+    object.__setattr__(CONFIG, "llm_retry_seconds", 30)
+    try:
+        client = client_with(hiccup)
+        result = await client.chat(history(good), agent_id="qa")
+        assert result["content"] == "Looked." and len(attempts) == 2
+        assert client.takes_pictures("m") and not client._bad_pictures
+    finally:
+        object.__setattr__(CONFIG, "llm_retry_seconds", saved_retry)
+
+    # 4. A refusal that isn't about pictures stays what it was.
     async def refuse_all(**kwargs: Any) -> Any:
         raise _refusal(400, "Invalid tool schema")
 
-    client = LMStudioClient()
-    client._make_client = lambda: SimpleNamespace(  # type: ignore[method-assign]
-        chat=SimpleNamespace(completions=SimpleNamespace(create=refuse_all))
-    )
-    client._model = "m"
+    client = client_with(refuse_all)
     try:
-        await client.chat(list(history))
+        await client.chat(history(good))
     except Exception as e:  # noqa: BLE001
         assert "Invalid tool schema" in str(e)
     else:
         raise AssertionError("the refusal was swallowed")
-    assert not client.pictures_refused
+    assert client.takes_pictures("m")
 
-    # And view_image tells agents, instead of sending more.
+    # And view_image tells an agent whose model takes no pictures.
     a = _agent_with_folders()
     Path(a.workspace_dir, "shot.png").write_bytes(_png(8, 8))
-    saved = llm_module.LLM.pictures_refused
-    llm_module.LLM.pictures_refused = True
+    model = llm_module.LLM._model
+    llm_module.LLM.no_pictures.add(model)  # type: ignore[arg-type]
     try:
         reply = work._view_image_io(a, {"path": "shot.png"})
         assert isinstance(reply, str) and "doesn't take pictures" in reply
     finally:
-        llm_module.LLM.pictures_refused = saved
+        llm_module.LLM.no_pictures.discard(model)  # type: ignore[arg-type]
     print("[a_server_that_refuses_pictures] OK")
+
+
+async def test_retries_count_from_the_first_failure() -> None:
+    """At scale a call can wait for a slot longer than the retry window:
+    the window starts at its first failure, not when the call was made (it
+    gave up at once on the first dropped connection)."""
+    from types import SimpleNamespace
+
+    import httpx
+    from openai import APIConnectionError
+
+    from taskgenie.llm import LMStudioClient
+
+    calls: list[str] = []
+
+    async def create(**kwargs: Any) -> Any:
+        who = kwargs["messages"][0]["content"]
+        calls.append(who)
+        if who == "slow":
+            await asyncio.sleep(5)  # holds the only slot past the window
+        elif calls.count("queued") == 1:
+            raise APIConnectionError(request=httpx.Request("POST", "http://x/v1"))
+        msg = SimpleNamespace(content="ok", tool_calls=None)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=msg, finish_reason="stop")],
+            usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
+        )
+
+    saved = (CONFIG.llm_retry_seconds, CONFIG.max_concurrent_llm)
+    # A window longer than the first backoff (~2 s), shorter than the wait.
+    object.__setattr__(CONFIG, "llm_retry_seconds", 4)
+    object.__setattr__(CONFIG, "max_concurrent_llm", 1)
+    try:
+        client = LMStudioClient()
+        client._make_client = lambda: SimpleNamespace(  # type: ignore[method-assign]
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        )
+        client._model = "m"
+        slow = asyncio.ensure_future(client.chat([{"role": "user", "content": "slow"}]))
+        await asyncio.sleep(0.1)
+        result = await client.chat([{"role": "user", "content": "queued"}])
+        assert result["content"] == "ok" and calls.count("queued") == 2
+        await slow
+    finally:
+        object.__setattr__(CONFIG, "llm_retry_seconds", saved[0])
+        object.__setattr__(CONFIG, "max_concurrent_llm", saved[1])
+    print("[retries_count_from_the_first_failure] OK")
+
+
+def test_file_safety() -> None:
+    """Edits write through the checked handle; folders are made without
+    following a link; reads have a cap; Windows refuses ':'; a write to a
+    pipe nobody reads says so."""
+    import os
+
+    a = _agent_with_folders()
+    ws = Path(a.workspace_dir)
+    a.read_workspace_paths = set()
+    a.files_touched = {}
+
+    # An edit: in place (same file), mode kept.
+    (ws / "run.sh").write_text("echo old\n", encoding="utf-8")
+    if hasattr(os, "chmod") and os.name != "nt":
+        os.chmod(ws / "run.sh", 0o755)
+    before = os.stat(ws / "run.sh")
+    msg = work._edit_once(
+        ws,
+        {"path": "run.sh", "old_text": "old", "new_text": "new"},
+        area="workspace",
+        shown="workspace/run.sh",
+        missing="",
+        stale="",
+    )
+    assert msg.startswith("edited"), msg
+    assert (ws / "run.sh").read_text(encoding="utf-8") == "echo new\n"
+    after = os.stat(ws / "run.sh")
+    if os.name != "nt":
+        assert after.st_ino == before.st_ino and after.st_mode == before.st_mode
+
+    # A folder that's a link out of the workspace: nothing made through it.
+    outside = Path(tempfile.mkdtemp())
+    try:
+        (ws / "linked").symlink_to(outside, target_is_directory=True)
+        linked = True
+    except OSError:
+        linked = False  # (Windows without the right to make links)
+    if linked:
+        try:
+            r = work._write_workspace_io(
+                a, {"path": "linked/sub/x.txt", "content": "hi"}
+            )
+        except ValueError as e:  # _safe_path's own check
+            r = str(e)
+        assert not (outside / "sub").exists() and not (outside / "x.txt").exists(), r
+
+    # Reads have a cap.
+    (ws / "big.csv").write_bytes(b"x" * (work.READ_MAX_BYTES + 1))
+    r = work._read_workspace_io(a, {"path": "big.csv"})[0]
+    assert "too large to read whole" in r and "head, tail or grep" in r, r
+
+    if os.name == "nt":
+        try:
+            work._safe_path(str(ws), "Chapter 1: The Beginning.md", "workspace")
+        except ValueError as e:
+            assert "':' can't be in a file name" in str(e)
+        else:
+            raise AssertionError("':' was taken")
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(ws / "pipe.txt")
+        r = work._write_workspace_io(
+            a, {"path": "pipe.txt", "content": "x", "mode": "overwrite"}
+        )
+        assert "not a regular file" in r, r
+    print("[file_safety] OK")
+
+
+def test_npx_finds_the_global_commands() -> None:
+    """npx looks in node_modules/.bin folders and the global prefix's bin,
+    never PATH: a session's own npm folder gets links to the global Node
+    commands (or `npx tsc` fetches a stranger's "tsc"). What a session
+    installed itself isn't replaced."""
+    import os
+
+    if os.name == "nt":
+        print(
+            "[npx_finds_the_global_commands] skipped (Windows: npm's global folder is per session)"
+        )
+        return
+    root = Path(tempfile.mkdtemp())
+    (root / "lib" / "node_modules" / "typescript" / "bin").mkdir(parents=True)
+    (root / "lib" / "node_modules" / "typescript" / "bin" / "tsc").write_text(
+        "#!/bin/sh\n"
+    )
+    (root / "bin").mkdir()
+    (root / "bin" / "tsc").symlink_to("../lib/node_modules/typescript/bin/tsc")
+    (root / "bin" / "python3").write_text("not node's")
+    saved = work._global_node_bins
+    work._global_node_bins = lambda: (root / "bin" / "tsc",)  # type: ignore[assignment]
+    try:
+        home = Path(tempfile.mkdtemp())
+        (home / ".npm-global" / "bin").mkdir(parents=True)
+        (home / ".npm-global" / "bin" / "own").write_text("installed by the session")
+        env = work._session_home_env(home)
+        bins = Path(env["npm_config_prefix"]) / "bin"
+        assert (bins / "tsc").is_symlink() and (bins / "tsc").resolve().name == "tsc"
+        assert (bins / "own").read_text() == "installed by the session"
+        assert not (bins / "python3").exists()
+    finally:
+        work._global_node_bins = saved  # type: ignore[assignment]
+    print("[npx_finds_the_global_commands] OK")
 
 
 def test_a_jpeg_is_sized_and_named() -> None:
@@ -495,6 +700,7 @@ def test_workers_are_told_their_machine() -> None:
 async def _amain() -> None:
     await test_the_agent_sees_the_picture()
     await test_a_server_that_refuses_pictures()
+    await test_retries_count_from_the_first_failure()
 
 
 def main() -> None:
@@ -504,6 +710,8 @@ def main() -> None:
     test_a_huge_picture_is_refused()
     test_a_pipe_is_refused_not_waited_on()
     test_a_jpeg_is_sized_and_named()
+    test_file_safety()
+    test_npx_finds_the_global_commands()
     asyncio.run(_amain())
     test_vision_is_on_by_default()
     test_the_snippet_environment()

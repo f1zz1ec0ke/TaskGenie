@@ -55,7 +55,7 @@ from taskgenie.config import CONFIG
 from taskgenie.context import count_tokens
 from taskgenie.images import part_text
 from taskgenie.llm import LLM, is_context_length_error
-from taskgenie.prompts import MAIL_PREFIXES, NO_TOOL_CALL_NUDGE
+from taskgenie.prompts import HARNESS_NUDGES, MAIL_PREFIXES
 
 # Per-message cap used ONLY when the full transcript overflows the
 # archivist's context window (see compact_messages).
@@ -187,7 +187,7 @@ def _is_instruction(msg: dict[str, Any]) -> bool:
     # Mail ("how's it going?") is conversation, not the task to keep.
     if content.startswith(MAIL_PREFIXES):
         return False
-    return content != NO_TOOL_CALL_NUDGE
+    return content not in HARNESS_NUDGES
 
 
 def _latest_instruction(middle: list[dict[str, Any]]) -> str | None:

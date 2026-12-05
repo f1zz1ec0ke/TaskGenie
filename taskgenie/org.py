@@ -30,6 +30,8 @@ class Org:
     ) -> None:
         self.session_id = session_id
         self.agents: dict[str, Agent] = {}
+        # Tokens spent by agents no longer here (a /reset dropped them).
+        self.retired_tokens = 0
         # Per-agent scratch dirs live under here (None: under CONFIG's
         # data dir). Deliverables go to the shared workspace.
         self.scratch_root = scratch_root

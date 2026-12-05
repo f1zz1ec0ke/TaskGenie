@@ -903,16 +903,17 @@ class Agent:
         except this task's OWN cancellation, which is re-raised.
         """
         pending = [t for t in self.task_assignments.values() if not t.done()]
-        if self.parent is None:
-            # The top of the tree finishing ends its team's work too: tasks
-            # left running under a manager that paused (a blocked manager's
-            # workers -- pauses don't drain) and answers in progress.
-            pending += [
-                t
-                for member in _subtree(self)[1:]
-                for t in [*member.task_assignments.values(), *member.side_tasks]
-                if not t.done()
-            ]
+        # Finishing ends its team's work too: tasks left running under a
+        # manager of its that paused (a blocked sub-manager's workers --
+        # pauses don't drain) and answers in progress. (Only the CEO did:
+        # a manager finishing left them using slots and the workspace
+        # until the CEO's turn ended.)
+        pending += [
+            t
+            for member in _subtree(self)[1:]
+            for t in [*member.task_assignments.values(), *member.side_tasks]
+            if not t.done()
+        ]
         if not pending:
             return
         for t in pending:
@@ -1678,7 +1679,9 @@ class Agent:
                 # Every agent's tokens in this session. Prompt tokens the
                 # server read from its cache aren't spent again: with long
                 # histories most of a turn's prompt is.
-                total = sum(a.spent_tokens() for a in self.org.agents.values())
+                total = self.org.retired_tokens + sum(
+                    a.spent_tokens() for a in self.org.agents.values()
+                )
                 if total > CONFIG.max_session_tokens:
                     self._set_status("error", error="Session token budget exceeded")
                     return self._result(

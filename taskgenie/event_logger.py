@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
@@ -73,6 +74,18 @@ def _truncate_for_log(
     return {k: trunc(v) for k, v in data.items()}
 
 
+def _ends_mid_row(path: Path) -> bool:
+    """Whether the log ends partway through a row (no final newline)."""
+    try:
+        with path.open("rb") as f:
+            if f.seek(0, os.SEEK_END) == 0:
+                return False
+            f.seek(-1, os.SEEK_END)
+            return f.read(1) != b"\n"
+    except OSError:
+        return False
+
+
 class JSONLEventLogger:
     def __init__(self, path: Path, session_id: str | None = None) -> None:
         self.path = path
@@ -114,15 +127,24 @@ class JSONLEventLogger:
             await asyncio.wait_for(self._task, timeout=2.0)
         except TimeoutError:
             self._task.cancel()
-        if self._queue is not None:
-            BUS.unsubscribe(self._queue)
-        self._task = None
-        self._queue = None
+        except Exception:  # the log died (couldn't open it): the session's end goes on
+            logger.warning("the event log of %s failed", self.path, exc_info=True)
+        finally:
+            # Always: a subscription left behind fills up and drops events.
+            if self._queue is not None:
+                BUS.unsubscribe(self._queue)
+            self._task = None
+            self._queue = None
 
     async def _run(self) -> None:
         assert self._queue is not None
         # Open in append mode so resumes extend rather than replace.
+        ends_mid_row = _ends_mid_row(self.path)
         with self.path.open("a", encoding="utf-8", newline="\n") as f:
+            if ends_mid_row:
+                # A row a crash cut off: the next one starts on its own line
+                # (glued on, the first event of this run was lost with it).
+                f.write("\n")
             while not (self._stop.is_set() and self._queue.empty()):
                 try:
                     first = await asyncio.wait_for(self._queue.get(), timeout=0.25)
@@ -141,6 +163,10 @@ class JSONLEventLogger:
                     if text:
                         f.write(text)
                         f.flush()
+                except OSError:
+                    # A full disk, say: these rows are lost, the log goes on
+                    # (dying here, it took the session's cleanup with it).
+                    logger.warning("could not write to %s", self.path, exc_info=True)
                 finally:
                     # Always mark done so `drain()` via Queue.join() can
                     # progress even if a write failed. Otherwise one bad

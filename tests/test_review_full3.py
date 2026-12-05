@@ -23,6 +23,7 @@ from taskgenie import narrator as narrator_module
 from taskgenie import replay
 from taskgenie import session as session_module
 from taskgenie.agent import _fit_args
+from taskgenie.archivist import ARCHIVED_SUMMARY_PREFIX, PINNED_INSTRUCTION_MARKER
 from taskgenie.config import CONFIG
 from taskgenie.events import BUS, SESSION_ID, Event
 from taskgenie.interaction import PromptBroker
@@ -204,7 +205,10 @@ def test_a_compacted_turn_isnt_sent_again(tmp_path: Path) -> None:
                     {"role": "system", "content": "CEO of TaskGenie"},
                     {
                         "role": "user",
-                        "content": f"[Summary of your work so far]\n...\n\n{pending}",
+                        # A compaction's summary, as archivist.py writes it:
+                        # the latest instruction pinned verbatim, last.
+                        "content": f"{ARCHIVED_SUMMARY_PREFIX} of 9 earlier messages, "
+                        f"written by you]: ...{PINNED_INSTRUCTION_MARKER}{pending}",
                     },
                 ],
             }

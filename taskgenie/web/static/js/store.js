@@ -421,7 +421,7 @@ function followActivity(s, changed) {
 }
 
 function emptyGen(agentId) {
-  return { agent_id: agentId, content: "", reasoning: "", tool_calls: [], started: Date.now() / 1000, active: true };
+  return { agent_id: agentId, content: "", reasoning: "", tool_calls: [], started: Date.now() / 1000, active: true, seq: 0 };
 }
 
 function applyDelta(s, d) {
@@ -431,6 +431,12 @@ function applyDelta(s, d) {
   }
   if (!s.gen) s.gen = emptyGen(s.selected);
   const g = s.gen;
+  // Already in the snapshot this view started from (a resync sends one,
+  // then the deltas buffered meanwhile): applied again, the text doubled.
+  if (d.seq != null && g.seq != null) {
+    if (d.seq <= g.seq) return;
+    g.seq = d.seq;
+  }
   switch (d.type) {
     case "reset":
       g.content = "";
