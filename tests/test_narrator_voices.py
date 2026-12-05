@@ -261,6 +261,7 @@ async def test_the_server_count_triggers_condensing() -> None:
 
     saved = narrator_module.LLM
     narrator_module.LLM = _Model()  # type: ignore[assignment]
+    seen = BUS.subscribe()
     try:
         n = narrator_module.StoryNarrator(session_id=None, voices=["cynic"])
         for i in range(13):
@@ -276,7 +277,26 @@ async def test_the_server_count_triggers_condensing() -> None:
         assert len(after) == 1 + 1 + 20 + 1, (
             "the last 10 turns in full, then the new one"
         )
+        # Every call is logged like an agent's, for Stats and the server's
+        # deep-context numbers.
+        logged = []
+        while not seen.empty():
+            e = seen.get_nowait()
+            if e.kind == "llm_call":
+                logged.append(e)
+        assert len(logged) == 13 and all(e.agent_id == "narrator" for e in logged)
+        assert (
+            logged[0].agent_name == "Narrator: Cynic"
+            and logged[0].data["voice"] == "cynic"
+        )
+        assert logged[11].data["condensed"] and not logged[10].data["condensed"]
+        assert logged[11].data["prompt_tokens"] == int(narrator_module._budget() * 0.9)
+        assert (
+            logged[12].data["transcript_lines"] == 2
+            and logged[12].data["turns_kept"] == 11
+        )
     finally:
+        BUS.unsubscribe(seen)
         narrator_module.LLM = saved
     print("[the_server_count_triggers_condensing] OK")
 
@@ -317,6 +337,66 @@ def test_the_narrator_hears_the_user() -> None:
     assert lines[1].startswith("- A note from TaskGenie to GameLead")
     assert lines[2] == '- GameLead: messaged EngineWorker: "Status?"'
     print("[the_narrator_hears_the_user] OK")
+
+
+def test_stats_count_the_narrator() -> None:
+    from taskgenie.stats import StatsAccumulator, to_dict
+
+    acc = StatsAccumulator()
+    rows = [
+        {
+            "kind": "spawn",
+            "agent_id": "w1",
+            "agent_name": "Dev",
+            "data": {"role_type": "worker"},
+        },
+        {
+            "kind": "llm_call",
+            "agent_id": "w1",
+            "agent_name": "Dev",
+            "data": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 100,
+                "duration_ms": 2000,
+                "queued_ms": 0,
+            },
+        },
+        {
+            "kind": "llm_call",
+            "agent_id": "narrator",
+            "agent_name": "Narrator: Cynic",
+            "data": {
+                "voice": "cynic",
+                "prompt_tokens": 180_000,
+                "cached_tokens": 179_000,
+                "completion_tokens": 200,
+                "duration_ms": 4000,
+                "queued_ms": 1000,
+            },
+        },
+        {
+            "kind": "llm_call",
+            "agent_id": "narrator",
+            "agent_name": "Narrator: Cynic",
+            "data": {
+                "voice": "cynic",
+                "prompt_tokens": 5_000,
+                "completion_tokens": 100,
+                "duration_ms": 1000,
+                "queued_ms": 0,
+                "condensed": True,
+            },
+        },
+    ]
+    for row in rows:
+        acc.feed(row)
+    out = to_dict(acc.result())
+    assert out["llm_calls_total"] == 3 and out["prompt_tokens_total"] == 186_000
+    assert list(out["agents"]) == ["w1"], "the narrator isn't an agent row"
+    assert out["narrator_calls"] == 2 and out["narrator_deepest_prompt"] == 180_000
+    assert out["narrator_cached_tokens"] == 179_000 and out["narrator_condenses"] == 1
+    assert out["narrator_model_seconds"] == 4.0  # generating, not waiting for a slot
+    print("[stats_count_the_narrator] OK")
 
 
 def test_the_view_keeps_voices_and_lines() -> None:
@@ -451,6 +531,7 @@ def main() -> int:
     test_a_name_label_is_stripped()
     test_a_long_conversation_keeps_its_story()
     test_the_narrator_hears_the_user()
+    test_stats_count_the_narrator()
     test_the_view_keeps_voices_and_lines()
     asyncio.run(_async_tests(root))
     for name, fn in (

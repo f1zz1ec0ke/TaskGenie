@@ -61,6 +61,15 @@ class RunStats:
     model_seconds_total: float = 0.0
     queued_seconds_total: float = 0.0
     cached_tokens_total: int = 0
+    # Story Mode's calls (also in the totals above): how the server does
+    # with long, cached conversations growing a little each turn.
+    narrator_calls: int = 0
+    narrator_prompt_tokens: int = 0
+    narrator_cached_tokens: int = 0
+    narrator_completion_tokens: int = 0
+    narrator_model_seconds: float = 0.0
+    narrator_deepest_prompt: int = 0
+    narrator_condenses: int = 0
 
 
 def to_dict(stats: RunStats) -> dict[str, Any]:
@@ -128,6 +137,18 @@ class StatsAccumulator:
         self.last_ts: datetime | None = None
         self.model_seconds_total = 0.0
         self.queued_seconds_total = 0.0
+        self.narrator: dict[str, float] = dict.fromkeys(
+            (
+                "calls",
+                "prompt",
+                "cached",
+                "completion",
+                "seconds",
+                "deepest",
+                "condenses",
+            ),
+            0,
+        )
 
     def feed_from(self, events_path: Path) -> StatsAccumulator:
         """Feed the rows added to the log since the last call."""
@@ -135,6 +156,30 @@ class StatsAccumulator:
             self.feed(row)
             self.offset = end
         return self
+
+    def _narrator_call(self, data: dict[str, Any]) -> None:
+        """A Story Mode call: in the session's totals, and its own."""
+        pt = int(data.get("prompt_tokens", 0) or 0)
+        cached = min(pt, int(data.get("cached_tokens", 0) or 0))
+        ct = int(data.get("completion_tokens", 0) or 0)
+        queued = float(data.get("queued_ms", 0.0) or 0.0) / 1000.0
+        generating = max(
+            0.0, float(data.get("duration_ms", 0.0) or 0.0) / 1000.0 - queued
+        )
+        self.llm_calls_total += 1
+        self.prompt_tokens_total += pt
+        self.cached_tokens_total += cached
+        self.completion_tokens_total += ct
+        self.model_seconds_total += generating
+        self.queued_seconds_total += queued
+        n = self.narrator
+        n["calls"] += 1
+        n["prompt"] += pt
+        n["cached"] += cached
+        n["completion"] += ct
+        n["seconds"] += generating
+        n["deepest"] = max(n["deepest"], pt)
+        n["condenses"] += 1 if data.get("condensed") else 0
 
     def feed(self, ev: dict[str, Any]) -> None:
         kind = ev.get("kind")
@@ -166,6 +211,10 @@ class StatsAccumulator:
                     name=ev.get("agent_name") or aid,
                     role_type=data.get("role_type", "?"),
                 )
+            return
+
+        if kind == "llm_call" and aid == "narrator":
+            self._narrator_call(data)
             return
 
         agent = self.agents.get(aid) if aid else None
@@ -279,6 +328,13 @@ class StatsAccumulator:
             model_seconds_total=self.model_seconds_total,
             queued_seconds_total=self.queued_seconds_total,
             cached_tokens_total=self.cached_tokens_total,
+            narrator_calls=int(self.narrator["calls"]),
+            narrator_prompt_tokens=int(self.narrator["prompt"]),
+            narrator_cached_tokens=int(self.narrator["cached"]),
+            narrator_completion_tokens=int(self.narrator["completion"]),
+            narrator_model_seconds=float(self.narrator["seconds"]),
+            narrator_deepest_prompt=int(self.narrator["deepest"]),
+            narrator_condenses=int(self.narrator["condenses"]),
         )
 
 

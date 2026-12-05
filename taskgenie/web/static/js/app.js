@@ -1388,6 +1388,17 @@ function StatsView() {
     ["Follow-ups raised", stats.follow_ups_total],
   ];
   if (stats.estimated_cost) cards.push(["Est. cost", `$${stats.estimated_cost.toFixed(2)}`]);
+  if (stats.narrator_calls) {
+    // Story Mode's own calls (in the totals too): long cached conversations
+    // growing a turn at a time -- the server deep into context.
+    const cachedPct = Math.round((100 * stats.narrator_cached_tokens) / Math.max(1, stats.narrator_prompt_tokens));
+    cards.push(
+      ["Narrator calls", `${fmtCount(stats.narrator_calls)} · ${cachedPct}% cached`],
+      ["Narrator's deepest prompt", `${fmtCount(stats.narrator_deepest_prompt)} tok`],
+      ["Narrator speed", `${Math.round(stats.narrator_completion_tokens / Math.max(0.1, stats.narrator_model_seconds))} tok/s`],
+      ["Narrator condenses", stats.narrator_condenses],
+    );
+  }
   return html`<div class="stats">
     <div class="cards">${cards.map(([k, v]) => html`<div class="card"><div class="card-k">${k}</div><div class="card-v">${v}</div></div>`)}</div>
     <div class="stats-grid">

@@ -379,7 +379,9 @@ class StoryNarrator:
             conversation=f"narrator-{speaker}-{partner or 'solo'}",
         )
         reply = (response.get("content") or "").strip()
+        usage = response.get("usage") or {}
         if not reply:
+            _log_call(speaker, response, conversation, condensed=False)
             return ""
         line = voices_module.strip_label(reply, speaker)
         said: dict[str, Any] = {"role": "assistant", "content": reply}
@@ -397,12 +399,46 @@ class StoryNarrator:
             }
         )
         # How full it is: the server's count when it gives one.
-        usage = response.get("usage") or {}
         used = int(usage.get("prompt_tokens") or 0) + int(
             usage.get("completion_tokens") or 0
         )
         if not used:
             used = sum(len(str(v)) for m in [*messages, said] for v in m.values()) // 4
-        if used > CONDENSE_AT * _budget():
+        condensed = used > CONDENSE_AT * _budget()
+        if condensed:
             _condense(conversation, names[partner].name if partner else None)
+        _log_call(speaker, response, conversation, condensed=condensed)
         return line
+
+
+def _log_call(
+    speaker: str,
+    response: dict[str, Any],
+    conversation: _Conversation,
+    *,
+    condensed: bool,
+) -> None:
+    """A narrator call, logged like an agent's: Stats counts it, and its
+    prompt depth and speed show how the server does deep into a long,
+    cached conversation."""
+    usage = response.get("usage") or {}
+    name = voices_module.all_voices()[speaker].name
+    BUS.publish(
+        Event(
+            "llm_call",
+            "narrator",
+            f"Narrator: {name}",
+            data={
+                "voice": speaker,
+                "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                "completion_tokens": int(usage.get("completion_tokens") or 0),
+                "cached_tokens": int(usage.get("cached_tokens") or 0),
+                "duration_ms": response.get("duration_ms", 0.0),
+                "queued_ms": response.get("queued_ms", 0.0),
+                "finish_reason": response.get("finish_reason"),
+                "turns_kept": len(conversation.turns),
+                "transcript_lines": len(conversation.transcript),
+                "condensed": condensed,
+            },
+        )
+    )
