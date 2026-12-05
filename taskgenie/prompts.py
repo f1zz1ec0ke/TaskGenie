@@ -242,6 +242,7 @@ of anything visual.
 # programs.
 _PY_MODULES = {
     "pytest": "pytest",
+    "pytest_playwright": "pytest-playwright",
     "requests": "requests",
     "httpx": "httpx",
     "numpy": "numpy",
@@ -268,6 +269,8 @@ _PROGRAMS = (
     "jq",
     "sqlite3",
     "rg",
+    "file",
+    "tree",
     "zip",
     "unzip",
     "xz",

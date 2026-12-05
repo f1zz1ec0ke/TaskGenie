@@ -4,7 +4,7 @@
 # README.md (Safety) for what this does and doesn't protect.
 #
 #   docker build -t taskgenie .
-#   docker build -t taskgenie --build-arg WITH_NODE=true .     # agents get node/npm too
+#   docker build -t taskgenie --build-arg WITH_NODE=true .     # agents get Node.js too
 #   docker build -t taskgenie --build-arg WITH_BROWSER=true .  # and a real headless
 #                                      browser (Playwright + Chromium, ~1.1 GB more)
 #
@@ -24,31 +24,52 @@ ARG PLAYWRIGHT_VERSION=1.65.3
 # Node's test runner, on the same browser build as the Python package.
 ARG PLAYWRIGHT_NODE_VERSION=1.65.2
 ARG UV_VERSION=0.13.13
+# Node.js's current long-term release, from nodejs.org (Debian's has reached
+# its end of life), checked against these checksums (its SHASUMS256.txt).
+ARG NODE_VERSION=26.14.0
+ARG NODE_SHA256_X64=9d71dc178e15eb59247e7acfc863b1ad501d0c8feffbec81ff775d43cfb0e8f1
+ARG NODE_SHA256_ARM64=99064162db575e6a4cf77a6c34ea278b41d535808078766ec6ebd833915e872b
 ARG EXTRA_APT=""
 ARG EXTRA_PIP=""
 ARG EXTRA_NPM=""
 
 # What snippets use day to day: fetching (curl, wget), data (jq, sqlite3),
-# archives, search, processes; a C toolchain (a package without a prebuilt
-# wheel, or with native code, builds from source); and Tk with a virtual
-# display, so a desktop program (tkinter, pygame) runs under xvfb-run.
+# archives, search, processes, a look around (file, tree); a C toolchain (a
+# package without a prebuilt wheel, or with native code, builds from
+# source); and Tk with a virtual display, so a desktop program (tkinter,
+# pygame) runs under xvfb-run.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       git ca-certificates curl wget jq sqlite3 zip unzip xz-utils ripgrep procps \
-      build-essential cmake pkg-config libtk8.6 xvfb xauth \
- && if [ "$WITH_NODE" = "true" ]; then apt-get install -y --no-install-recommends nodejs npm; fi \
+      file tree build-essential cmake pkg-config libtk8.6 xvfb xauth \
  && if [ -n "$EXTRA_APT" ]; then apt-get install -y --no-install-recommends $EXTRA_APT; fi \
  && rm -rf /var/lib/apt/lists/* \
  && git config --system init.defaultBranch main
 
-# A real browser for testing web deliverables: Python Playwright and its
-# Chromium (with the system libraries it needs), where every user can run it.
-# Snippets get PLAYWRIGHT_BROWSERS_PATH, so they find it.
+RUN if [ "$WITH_NODE" = "true" ]; then \
+      case "$(dpkg --print-architecture)" in \
+        amd64) arch=x64; sum="$NODE_SHA256_X64" ;; \
+        arm64) arch=arm64; sum="$NODE_SHA256_ARM64" ;; \
+        *) echo "no Node.js build for $(dpkg --print-architecture)" >&2; exit 1 ;; \
+      esac \
+      && tarball="node-v${NODE_VERSION}-linux-${arch}.tar.xz" \
+      && curl -fsSLo "/tmp/$tarball" "https://nodejs.org/dist/v${NODE_VERSION}/$tarball" \
+      && echo "$sum  /tmp/$tarball" | sha256sum -c - \
+      && tar -xJf "/tmp/$tarball" -C /usr/local --strip-components=1 --no-same-owner \
+           --exclude CHANGELOG.md --exclude LICENSE --exclude README.md \
+      && rm "/tmp/$tarball" \
+      && node --version; \
+    fi
+
+# A real browser for testing web deliverables: Python Playwright (and its
+# pytest plugin) and Chromium (with the system libraries it needs), where
+# every user can run it. Snippets get PLAYWRIGHT_BROWSERS_PATH, so they find
+# it.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 RUN if [ "$WITH_BROWSER" = "true" ]; then \
       apt-get update \
       && apt-get install -y --no-install-recommends libatomic1 \
-      && pip install --no-cache-dir "playwright==${PLAYWRIGHT_VERSION}" \
+      && pip install --no-cache-dir "playwright==${PLAYWRIGHT_VERSION}" pytest-playwright \
       && playwright install --with-deps --only-shell chromium \
       && chmod -R a+rX /opt/playwright \
       && rm -rf /var/lib/apt/lists/*; \
@@ -64,7 +85,10 @@ RUN pip install --no-cache-dir "uv==${UV_VERSION}" \
 
 # Node: TypeScript, and Playwright's test runner on the browser above (its
 # `playwright` command replaces the Python package's; that one stays as
-# `python -m playwright`). NODE_PATH: `require` finds them from any folder.
+# `python -m playwright`). The global packages load from any folder:
+# NODE_PATH for `require`, and /node_modules for `import` (which ignores
+# NODE_PATH but looks in every parent folder's node_modules; a project's
+# own come first).
 ENV NODE_PATH=/usr/local/lib/node_modules
 RUN if [ "$WITH_NODE" = "true" ]; then \
       if [ "$WITH_BROWSER" = "true" ]; then \
@@ -72,7 +96,8 @@ RUN if [ "$WITH_NODE" = "true" ]; then \
         runner="@playwright/test@${PLAYWRIGHT_NODE_VERSION}"; \
       fi \
       && npm install -g --no-fund --no-audit typescript $runner $EXTRA_NPM \
-      && npm cache clean --force; \
+      && npm cache clean --force \
+      && ln -s /usr/local/lib/node_modules /node_modules; \
     fi
 
 # Nothing runs as root. (/data and /projects belong to it: a volume takes

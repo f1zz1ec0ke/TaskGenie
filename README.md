@@ -356,13 +356,14 @@ Pick one of these instead:
    phone over a VPN, publish it on your VPN address too, in a
    `compose.override.yaml` (merged in automatically; git ignores it).
    The image comes with what agents' snippets reach for: git, curl, wget,
-   jq, sqlite3, ripgrep, zip, a C toolchain (gcc, make, cmake), uv, Tk with
-   a virtual display (`xvfb-run`), and Python's pytest, requests, numpy,
-   pandas, Pillow, matplotlib, pyyaml, jinja2, beautifulsoup4, lxml and
-   pygame. `--build-arg WITH_NODE=true` gives agents node and npm (with
-   TypeScript), and `WITH_BROWSER=true` a real headless browser to test web
-   pages in (Playwright + headless Chromium for Python, and Node's
-   `@playwright/test`; about 1.1 GB more). `EXTRA_APT`, `EXTRA_PIP` and
+   jq, sqlite3, ripgrep, zip, file, tree, a C toolchain (gcc, make, cmake),
+   uv, Tk with a virtual display (`xvfb-run`), and Python's pytest,
+   requests, numpy, pandas, Pillow, matplotlib, pyyaml, jinja2,
+   beautifulsoup4, lxml and pygame. `--build-arg WITH_NODE=true` gives
+   agents Node.js (the current long-term release, with npm and TypeScript),
+   and `WITH_BROWSER=true` a real headless browser to test web pages in
+   (Playwright + headless Chromium for Python, with pytest-playwright, and
+   Node's `@playwright/test`; about 1.1 GB more). `EXTRA_APT`, `EXTRA_PIP` and
    `EXTRA_NPM` add your own (Debian, Python and Node packages: ffmpeg,
    pandoc, Go, Java, Rust...). Set build args in a `compose.override.yaml`.
    Workers are told what's installed; what they `pip install` or `npm
