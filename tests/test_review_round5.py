@@ -245,6 +245,37 @@ async def test_shutdown_stops_every_session_at_once() -> None:
     print("[shutdown_stops_every_session_at_once] OK")
 
 
+async def test_a_lead_calling_a_workers_tool_is_told_so() -> None:
+    """Live run: a manager called write_workspace (a worker's tool) with
+    the wrong arguments and was told "missing `content`, call it again"
+    -- which it never could -- then completed with a "placeholder" report
+    and was fired. It's told the tool isn't its own, and to delegate."""
+    from tests.test_review_full1 import _team
+    from tests.test_review_rt4 import ScriptLLM, _install, reply, tc
+
+    seen: list[str] = []
+
+    def eng(turn: int, messages: list) -> Any:
+        if turn == 0:
+            return reply(
+                tc("w", "write_workspace", path="design/DOC.md", report="placeholder")
+            )
+        seen.append(str(messages[-1].get("content")))
+        return reply(tc("c", "complete", report="delegated"))
+
+    restore = _install(ScriptLLM({"Eng": eng}))
+    try:
+        _ceo, mgr, _dev = _team()
+        await mgr.run("merge the drafts")
+    finally:
+        restore()
+    assert (
+        seen and "[unknown_tool] write_workspace is not one of your tools" in seen[0]
+    ), seen
+    assert "worker" in seen[0] and "tool_args_error" not in seen[0], seen
+    print("[a_lead_calling_a_workers_tool_is_told_so] OK")
+
+
 def test_the_view_after_a_reply_and_an_answer() -> None:
     from taskgenie.event_logger import TRUNCATED_MARK
     from taskgenie.viewmodel import ViewModel
@@ -487,6 +518,7 @@ async def _async_tests(root: Path) -> None:
     await test_shutdown_stops_every_session_at_once()
     await test_a_slow_command_doesnt_hold_the_tab(root / "tab")
     await test_files_snippets_and_lists()
+    await test_a_lead_calling_a_workers_tool_is_told_so()
 
 
 def main() -> int:

@@ -1861,7 +1861,13 @@ class Agent:
                 if name == "complete" and args.get("report") is None and content:
                     # (The report written as the reply's text: that's fine.)
                     args = {**args, "report": content}
-                args, problem = _fit_args(name, args)
+                # Not one of its tools: said so first. (Its arguments were
+                # checked against the tool's schema first: a manager calling
+                # a worker's write_workspace was told "missing `content`",
+                # tried again, and gave up with a "placeholder" report.)
+                args, problem = (
+                    _fit_args(name, args) if self._has_tool(name) else (args, None)
+                )
                 if problem is not None:
                     err = (
                         f"[tool_args_error] {name}: {problem}. Call it again with "
@@ -2196,13 +2202,24 @@ class Agent:
             ]
         return msg
 
+    def _has_tool(self, name: str) -> bool:
+        return any(t["function"]["name"] == name for t in self.tools)
+
     async def _execute_tool(self, name: str, args: dict[str, Any]) -> Any:
         # Only the tools this agent was given: a model can name any tool,
         # and every registered tool has a dispatcher.
         own = {t["function"]["name"] for t in self.tools}
         if name not in own:
+            hint = ""
+            if self.role_type != "worker" and REGISTRY.get(name) is not None:
+                # A worker's tool (writing files, running code): a lead
+                # gets it done by a worker.
+                hint = (
+                    f" It's a worker's tool: `assign` the work to a worker on your "
+                    f"team (or `hire` one) and have them use {name}."
+                )
             return (
-                f"[unknown_tool] {name} is not one of your tools. "
+                f"[unknown_tool] {name} is not one of your tools.{hint} "
                 f"Yours: {', '.join(sorted(own))}."
             )
         if name == "hire":
