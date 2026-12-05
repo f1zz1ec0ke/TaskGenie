@@ -961,7 +961,11 @@ function ChatView() {
   const sid = s.session?.session_id || null;
   const draftSid = useRef(sid);
   const [text, setTextState] = useState(() => chatDrafts.get(sid) || "");
-  const [busy, setBusy] = useState(false);
+  // Apart: an Enter right after clicking an option was dropped while the
+  // answer's acknowledgement was on its way (the text just stayed there).
+  // Sent after the answer on the same socket, it reaches the CEO after it.
+  const [sending, setSending] = useState(false);
+  const [answering, setAnswering] = useState(false);
   useEffect(() => {
     if (draftSid.current === sid) return;
     draftSid.current = sid;
@@ -978,8 +982,8 @@ function ChatView() {
   const lastQuestion = [...chat].reverse().find((e) => e.kind === "question");
   const send = async () => {
     const t = text.trim();
-    if (!t || busy) return;
-    setBusy(true);
+    if (!t || sending) return;
+    setSending(true);
     try {
       // With the session the text was typed for: if the tab has switched
       // since, the server refuses rather than send it to another CEO.
@@ -989,22 +993,22 @@ function ChatView() {
     } catch (e) {
       toast(e.message, "error");
     } finally {
-      setBusy(false);
+      setSending(false);
       input.current?.focus();
     }
   };
   // A question's option answers that question (by its id): never a newer
   // prompt that opened meanwhile.
   const answerOption = async (option) => {
-    if (!prompt || prompt.kind !== "question" || busy) return;
-    setBusy(true);
+    if (!prompt || prompt.kind !== "question" || answering || sending) return;
+    setAnswering(true);
     try {
       await socket.request({ t: "reply", prompt_id: prompt.id, text: option });
       setStick(true);
     } catch (e) {
       toast(e.message, "error");
     } finally {
-      setBusy(false);
+      setAnswering(false);
     }
   };
   const abandon = async () => {
@@ -1036,7 +1040,7 @@ function ChatView() {
       ${!sess && html`<${Empty} title="Tell the CEO what you need">${serve
         ? "Describe the task below. The CEO hires a team, and you can talk to it here the whole time: ask how it's going, change the plan, answer its questions."
         : "Starting…"}</${Empty}>`}
-      ${chat.map((e) => html`<${ChatEntry} key=${e.id} e=${e} busy=${busy} onOption=${answerOption}
+      ${chat.map((e) => html`<${ChatEntry} key=${e.id} e=${e} busy=${answering || sending} onOption=${answerOption}
         openQuestion=${prompt?.kind === "question" && e === lastQuestion} />`)}
       <${ChatStatus} ceo=${ceo} prompt=${prompt} />
     </div>
@@ -1055,7 +1059,7 @@ function ChatView() {
         <textarea ref=${input} rows="1" value=${text} disabled=${!canType} placeholder=${placeholder}
           onInput=${(e) => { setText(e.target.value); e.target.style.height = "auto"; e.target.style.height = `${Math.min(e.target.scrollHeight, 180)}px`; }}
           onKeyDown=${onKey}></textarea>
-        <button class="btn primary send" aria-label="Send" disabled=${!canType || busy || !text.trim()} onClick=${() => send()}><${Icon} name="send" /></button>
+        <button class="btn primary send" aria-label="Send" disabled=${!canType || sending || !text.trim()} onClick=${() => send()}><${Icon} name="send" /></button>
       </div>
     </div>
   </div>`;
