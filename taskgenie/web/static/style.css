@@ -395,7 +395,8 @@ pre.code { background: var(--code-bg); padding: 12px; border-radius: 8px; overfl
 /* story, stats, report, sessions */
 /* The whole pane scrolls (its scrollbar at the window's edge); the text is a
    centered column, like the report's. */
-.story { overflow: auto; padding: 18px var(--gutter) 90px; font-size: 15px; }
+.storyview { display: flex; flex-direction: column; flex: 1; min-height: 0; position: relative; }
+.story { flex: 1; overflow: auto; padding: 18px var(--gutter) 90px; font-size: 15px; }
 .story-p, .story-duo, .story-bar { max-width: 820px; margin: 0 auto 14px; }
 .story p { white-space: pre-line; } /* a haiku keeps its lines */
 .story-duo .story-line { margin: 4px 0 0; }

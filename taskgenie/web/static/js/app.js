@@ -1257,19 +1257,46 @@ function FilesView() {
 
 // -- story / stats / report -------------------------------------------------------------------
 
+// Where each session's story was scrolled to, so switching tabs and back
+// doesn't drop you at the top: {top, atBottom} by session id.
+const storyScroll = new Map();
+
 function StoryView() {
   const s = useStore();
   const v = view();
   const story = v.session?.story || [];
   const current = v.session?.narrator_voices || [];
+  const sid = v.session?.session_id || "";
+  const scroller = useRef();
+  // At the bottom (the first time, or where you left it): follow new entries.
+  const [stick, setStick] = useState(storyScroll.get(sid)?.atBottom ?? true);
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const saved = storyScroll.get(sid);
+    el.scrollTop = saved && !saved.atBottom ? saved.top : el.scrollHeight;
+    setStick(saved ? saved.atBottom : true);
+  }, [sid]);
+  useEffect(() => {
+    if (stick && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+  });
   if (!s.server?.narrator && !story.length) return html`<${Empty} title="Story Mode is off">Set TASKGENIE_NARRATOR=true to get running commentary.</${Empty}>`;
   const voices = s.server?.narrator_voices || [];
   const nameOf = (id) => voices.find((x) => x.id === id)?.name || id || "Narrator";
-  return html`<div class="story">
-    ${s.server?.narrator && html`<${VoicePicker} current=${current} live=${sessionRunning()} />`}
-    ${!story.length
-      ? html`<${Empty} title="The narrator is warming up…">Running commentary on the run appears here every minute or so.</${Empty}>`
-      : story.map((e) => html`<${StoryEntry} entry=${e} nameOf=${nameOf} />`)}
+  const onScroll = (e) => {
+    const el = e.target;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+    setStick(atBottom);
+    storyScroll.set(sid, { top: el.scrollTop, atBottom });
+  };
+  return html`<div class="storyview">
+    <div class="story" ref=${scroller} onScroll=${onScroll}>
+      ${s.server?.narrator && html`<${VoicePicker} current=${current} live=${sessionRunning()} />`}
+      ${!story.length
+        ? html`<${Empty} title="The narrator is warming up…">Running commentary on the run appears here every minute or so.</${Empty}>`
+        : story.map((e) => html`<${StoryEntry} entry=${e} nameOf=${nameOf} />`)}
+    </div>
+    ${!stick && story.length > 0 && html`<button class="jump" onClick=${() => { setStick(true); storyScroll.set(sid, { top: 0, atBottom: true }); }}>Latest ↓</button>`}
   </div>`;
 }
 
