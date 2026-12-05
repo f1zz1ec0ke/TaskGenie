@@ -287,6 +287,39 @@ def without_pictures(
     return out
 
 
+def keep_newest_pictures(
+    messages: list[dict[str, Any]], limit: int, note: str
+) -> list[dict[str, Any]]:
+    """The messages with only their newest `limit` pictures -- by position:
+    the same picture viewed twice is two -- the older ones replaced by
+    `note`."""
+    keep: set[tuple[int, int]] = set()
+    for i in range(len(messages) - 1, -1, -1):
+        content = messages[i].get("content")
+        if not isinstance(content, list):
+            continue
+        for j in range(len(content) - 1, -1, -1):
+            if len(keep) < limit and _is_picture(content[j]):
+                keep.add((i, j))
+    out = []
+    for i, m in enumerate(messages):
+        content = m.get("content")
+        if not isinstance(content, list) or not any(_is_picture(p) for p in content):
+            out.append(m)
+            continue
+        parts = [
+            p
+            if not _is_picture(p) or (i, j) in keep
+            else {"type": "text", "text": note}
+            for j, p in enumerate(content)
+        ]
+        if any(_is_picture(p) for p in parts):
+            out.append({**m, "content": parts})
+        else:
+            out.append({**m, "content": "\n".join(part_text(p) for p in parts)})
+    return out
+
+
 def tiny_png() -> str:
     """A small, plain picture any server that takes pictures can read (as a
     data: URL): the check of whether a model takes pictures at all. 64

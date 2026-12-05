@@ -147,7 +147,9 @@ def dump_large_tool_result(
     call_hash = hashlib.sha1(call_id.encode("utf-8")).hexdigest()[:8]
     base = f"tool-t{turn_idx}-{safe_tool}-{safe_call}-{call_hash}"
 
-    chunk_size = max(1, threshold_bytes - chunk_margin)
+    # (The margin scaled to a small threshold: 4,096 left 1-byte parts --
+    # 20,000 files for 20 KB.)
+    chunk_size = max(1024, threshold_bytes - min(chunk_margin, threshold_bytes // 4))
     chunks = [
         result_str[i : i + chunk_size] for i in range(0, len(result_str), chunk_size)
     ]

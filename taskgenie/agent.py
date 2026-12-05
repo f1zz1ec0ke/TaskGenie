@@ -410,7 +410,11 @@ class Agent:
             # In a reply run: the status it goes back to after it (killed
             # mid-reply, a finished manager came back "interrupted", and
             # its finished work was assigned again).
-            "status": self._status_before_reply or self.status,
+            "status": (
+                self.status
+                if self.status == "fired"
+                else self._status_before_reply or self.status
+            ),
             "messages": self.messages,
             "scratch_dir": self.scratch_dir,
             "blocker_reason": self.blocker_reason,
@@ -1807,7 +1811,7 @@ class Agent:
                     # It's answering in prose instead of calling `complete`:
                     # take that as its report.
                     self._set_status("done", report=content)
-                    self._emit("complete", report=content)
+                    self._emit("complete", report=content, reply=self._run_answering)
                     return self._result(
                         kind="done",
                         report=content,
@@ -1908,7 +1912,7 @@ class Agent:
                 if name == "complete":
                     report = _as_text(args.get("report", content or ""))
                     self._set_status("done", report=report)
-                    self._emit("complete", report=report)
+                    self._emit("complete", report=report, reply=self._run_answering)
                     self._seal_tool_batch(tool_calls, i, "Completed.")
                     return self._result(
                         kind="done", report=report, follow_ups=self._take_follow_ups()

@@ -491,6 +491,11 @@ class ViewModel:
         view.status = data.get("status", view.status)
         if view.status != "working" and view.waiting_on:
             view.waiting_on = []  # stopped (fired, interrupted...) mid-wait
+        if view.status == "working" and not data.get("restored"):
+            # Working again: its blocker or question was answered.
+            view.blocker_reason = view.blocker_needs = view.partial_progress = ""
+            view.question = view.question_context = ""
+            view.question_options = []
         if "task" in data:
             view.task = data["task"]
             if not data.get("restored"):  # (back to its task after a reply)
@@ -654,6 +659,14 @@ class ViewModel:
     def _on_complete(self, event: Event, data: dict[str, Any]) -> None:
         view = self._view(event)
         if view is None:
+            return
+        if data.get("reply"):
+            # An answer to a message (a reply run): not its report -- the
+            # deliverable's report stays, and so does its status.
+            self._activity(
+                view, "answered", trunc(data.get("report", ""), 200), event.ts
+            )
+            self._touch(view, event.ts)
             return
         view.report = data.get("report", "")
         view.status = "done"
@@ -898,12 +911,16 @@ class ViewModel:
             render_report,
             report_excerpt,
         )
+        from taskgenie.event_logger import TRUNCATED_MARK
 
         text = str(data.get("report") or "")
         # The runner renders it (in a thread: on this loop a long report
         # stalled every session's view). An older log's HTML -- written when
         # agents' code could reach the log -- is made again here instead.
-        if data.get("html_v") == REPORT_HTML_VERSION:
+        if data.get("html_v") == REPORT_HTML_VERSION and not any(
+            TRUNCATED_MARK in str(data.get(k) or "")
+            for k in ("report_html", "excerpt_html")
+        ):
             report_html = str(data.get("report_html") or "")
             excerpt_html = str(data.get("excerpt_html") or "")
         else:

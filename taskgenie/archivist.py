@@ -438,6 +438,10 @@ async def _summary_in_context(
                 f"the agent's compaction call raised: {type(e).__name__}: {e}"
             ) from e
         summary = (response.get("content") or "").strip()
+        # (Cut off by the reply limit: half a summary would replace the
+        # history -- the Archivist writes it instead.)
+        if response.get("finish_reason") == "length":
+            raise _NoSummary("the summary was cut off at the reply limit")
         if summary and not response.get("tool_calls"):
             return summary
     raise _NoSummary("the agent called a tool or replied empty, twice")
@@ -523,6 +527,9 @@ async def _summary_by_archivist(
     summary = (response.get("content") or "").strip()
     if not summary:
         raise CompactionTransientFailure("archivist LLM returned empty content")
+    if response.get("finish_reason") == "length":
+        # Half a summary replacing the history loses the rest for good.
+        raise CompactionTransientFailure("the Archivist's summary was cut off")
     return summary
 
 

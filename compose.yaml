@@ -1,13 +1,19 @@
-# TaskGenie in Docker (see Dockerfile and README.md: Safety): two
+# TaskGenie in Docker (see Dockerfile and README.md: Safety): three
 # containers from one image.
 #
 #   taskgenie  TaskGenie itself: the agents, the web UI, your sessions
 #              (/data). It never runs code its agents wrote.
-#   runner     Where agents' code and MCP servers run (taskgenie/execd.py).
-#              It shares only the projects folder and the work folder
-#              (scratch, the sessions' homes, download caches) with
-#              TaskGenie -- not its data, its settings (your model server's
-#              key), its processes or its network.
+#   runner     Where agents' code runs (taskgenie/execd.py). It shares only
+#              the projects folder and the work folder (scratch, the
+#              sessions' homes, download caches) with TaskGenie -- not its
+#              data, its settings (your model server's key), its processes
+#              or its network.
+#   mcp        Where MCP servers run, the same way: apart from agents' code
+#              too (their keys from mcp.json, their processes, their homes).
+#
+# The runner's and mcp's daemons run as root with only the capabilities to
+# switch users and to kill: they run everything else as the image's user,
+# and that can't touch them or their sockets.
 #
 #   docker compose up -d --build
 #   docker compose logs taskgenie     # the sign-in link (with its token)
@@ -30,6 +36,8 @@ services:
       TASKGENIE_DATA_DIR: /data/.taskgenie
       TASKGENIE_WORK_DIR: /work
       TASKGENIE_EXEC_SOCKET: /run/taskgenie/exec.sock
+      TASKGENIE_MCP_SOCKET: /run/taskgenie-mcp/exec.sock
+      TASKGENIE_MCP_HOME: /mcp
       TASKGENIE_PROJECTS_DIR: /projects
       TASKGENIE_MCP_CONFIG: /config/mcp.json
       TASKGENIE_WEB_HOST: 0.0.0.0
@@ -38,7 +46,9 @@ services:
     volumes:
       - taskgenie-data:/data
       - taskgenie-work:/work
-      - taskgenie-runner:/run/taskgenie
+      # The runner's and mcp's sockets (connecting only).
+      - taskgenie-exec:/run/taskgenie:ro
+      - taskgenie-mcp-exec:/run/taskgenie-mcp:ro
       # Deliverables land here, on your machine.
       - ${TASKGENIE_PROJECTS_HOST_DIR:-./TaskGenie-projects}:/projects
       # MCP servers (optional): mount your mcp.json.
@@ -51,7 +61,10 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
-      - runner
+      runner:
+        condition: service_healthy
+      mcp:
+        condition: service_healthy
     init: true
     read_only: true
     tmpfs:
@@ -73,17 +86,25 @@ services:
     # browser -- and whichever build finished last owned the image.)
     image: taskgenie
     pull_policy: never
-    # Only the image's settings: none of .env (your model server's key).
-    entrypoint: ["python", "-m", "taskgenie.execd", "serve", "--socket", "/run/taskgenie/exec.sock"]
+    # Only the daemon is root (to run each run as the image's user, and to
+    # kill what a run leaves): agents' code can't signal it, trace it or
+    # replace its socket. Only the image's settings: none of .env.
+    user: "0"
+    entrypoint: ["python", "-I", "-m", "taskgenie.execd", "serve", "--socket", "/run/taskgenie/exec.sock"]
     command: []
     volumes:
       - taskgenie-work:/work
-      - taskgenie-runner:/run/taskgenie
+      - taskgenie-exec:/run/taskgenie
       - ${TASKGENIE_PROJECTS_HOST_DIR:-./TaskGenie-projects}:/projects
+    healthcheck:
+      test: ["CMD", "python", "-I", "-m", "taskgenie.execd", "ping", "--socket", "/run/taskgenie/exec.sock"]
+      interval: 30s
+      start_period: 20s
+      start_interval: 1s
     # The internet (pip, npm, git), not TaskGenie's network.
     networks:
       - agents
-    # Reaps what snippets leave behind (zombies hold PIDs toward the limit).
+    # Reaps what's left behind (zombies hold PIDs toward the limit).
     init: true
     read_only: true
     tmpfs:
@@ -91,6 +112,7 @@ services:
       # made executable).
       - /tmp:exec,mode=1777
     cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, KILL]
     security_opt:
       - "no-new-privileges:true"
     # What all agents' code together may use: a runaway snippet (a fork
@@ -102,10 +124,46 @@ services:
     stop_grace_period: 5s
     restart: unless-stopped
 
+  mcp:
+    # MCP servers, from mcp.json: like the runner, but apart from agents'
+    # code -- it can't read their keys (mcp.json's env), their pipes or
+    # their homes (/mcp).
+    image: taskgenie
+    pull_policy: never
+    user: "0"
+    entrypoint: ["python", "-I", "-m", "taskgenie.execd", "serve", "--socket", "/run/taskgenie-mcp/exec.sock"]
+    command: []
+    volumes:
+      - taskgenie-mcp:/mcp
+      - taskgenie-mcp-exec:/run/taskgenie-mcp
+      - ${TASKGENIE_PROJECTS_HOST_DIR:-./TaskGenie-projects}:/projects
+    healthcheck:
+      test: ["CMD", "python", "-I", "-m", "taskgenie.execd", "ping", "--socket", "/run/taskgenie-mcp/exec.sock"]
+      interval: 30s
+      start_period: 20s
+      start_interval: 1s
+    networks:
+      - mcp
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:exec,mode=1777
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, KILL]
+    security_opt:
+      - "no-new-privileges:true"
+    mem_limit: 2g
+    pids_limit: 512
+    stop_grace_period: 5s
+    restart: unless-stopped
+
 networks:
   agents: {}
+  mcp: {}
 
 volumes:
   taskgenie-data:
   taskgenie-work:
-  taskgenie-runner:
+  taskgenie-exec:
+  taskgenie-mcp:
+  taskgenie-mcp-exec:

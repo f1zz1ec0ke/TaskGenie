@@ -53,8 +53,10 @@ class _HungSession:
 
 async def test_mcp_call_tool_timeout_returns_specific_error() -> None:
     """A hung MCP server must produce the timeout marker, not block."""
+    from types import SimpleNamespace
+
     client = MCPClient()
-    client._sessions["fake"] = _HungSession()  # type: ignore[assignment]
+    client._connections["fake"] = SimpleNamespace(session=_HungSession())  # type: ignore[assignment]
     original_timeout = CONFIG.mcp_call_timeout_seconds
     object.__setattr__(CONFIG, "mcp_call_timeout_seconds", 1)
     try:
@@ -139,13 +141,10 @@ def test_kill_proc_tree_handles_dead_pid() -> None:
 # ---------------------------------------------------------------------------
 
 
-class _ExplodingStack:
-    """AsyncExitStack stand-in whose aclose() raises."""
+class _ExplodingConnection:
+    """A server connection whose close() raises."""
 
-    async def __aenter__(self):
-        return self
-
-    async def aclose(self) -> None:
+    async def close(self) -> None:
         raise RuntimeError("simulated cleanup failure")
 
 
@@ -153,7 +152,7 @@ async def test_mcp_close_logs_cleanup_errors_to_stderr() -> None:
     """A cleanup failure during close() used to vanish silently. Now it
     surfaces on stderr so a hung shutdown is debuggable."""
     client = MCPClient()
-    client._stack = _ExplodingStack()  # type: ignore[assignment]
+    client._connections["x"] = _ExplodingConnection()  # type: ignore[assignment]
     buf = io.StringIO()
     with contextlib.redirect_stderr(buf):
         await client.close()
@@ -169,7 +168,7 @@ async def test_mcp_close_is_idempotent_after_error() -> None:
     """Second close() after a failed first close() must not double-log
     or re-raise -- _closed guards it."""
     client = MCPClient()
-    client._stack = _ExplodingStack()  # type: ignore[assignment]
+    client._connections["x"] = _ExplodingConnection()  # type: ignore[assignment]
     buf = io.StringIO()
     with contextlib.redirect_stderr(buf):
         await client.close()

@@ -39,8 +39,14 @@ _MAX_REPORT_FIELD_CHARS = 1024 * 1024
 # hundred characters; the full text is in the agent's history), so they're
 # cut short -- a long run's log is GBs otherwise.
 _BULK_FIELD_CHARS = 2000
+# What a cut field ends with (a replay can tell it was cut).
+TRUNCATED_MARK = "…[truncated for log;"
 _FIELD_LIMITS = {
     "report": _MAX_REPORT_FIELD_CHARS,
+    # What the CEO and the user say in the chat: a resumed session's chat
+    # is rebuilt from here (an 18,000-character answer came back cut).
+    "chat": _MAX_REPORT_FIELD_CHARS,
+    "user_message": _MAX_REPORT_FIELD_CHARS,
     "llm_call": _BULK_FIELD_CHARS,
     "tool_call": _BULK_FIELD_CHARS,
     "tool_result": _BULK_FIELD_CHARS,
@@ -56,7 +62,7 @@ def _truncate_for_log(
     def trunc(v: Any) -> Any:
         if isinstance(v, str):
             if len(v) > limit:
-                return v[:limit] + f"…[truncated for log; original {len(v)} chars]"
+                return v[:limit] + f"{TRUNCATED_MARK} original {len(v)} chars]"
             return v
         if isinstance(v, dict):
             return {k: trunc(x) for k, x in v.items()}

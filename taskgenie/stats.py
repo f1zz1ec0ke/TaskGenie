@@ -16,6 +16,10 @@ from typing import Any
 from taskgenie.event_logger import iter_events
 from taskgenie.utils import fmt_count, fmt_duration
 
+# The longest pause between events counted as running (the web UI's
+# viewmodel.IDLE_GAP_SECONDS).
+_IDLE_GAP_SECONDS = 300.0
+
 
 @dataclass
 class AgentSummary:
@@ -135,6 +139,10 @@ class StatsAccumulator:
         self.follow_ups_total = 0
         self.first_ts: datetime | None = None
         self.last_ts: datetime | None = None
+        # Time the session was running: the gaps between its events, but not
+        # one longer than an idle stretch (a resume the next day isn't a day
+        # of work) -- as the web UI counts it.
+        self.active_seconds = 0.0
         self.model_seconds_total = 0.0
         self.queued_seconds_total = 0.0
         self.narrator: dict[str, float] = dict.fromkeys(
@@ -189,6 +197,10 @@ class StatsAccumulator:
         if ts:
             if self.first_ts is None or ts < self.first_ts:
                 self.first_ts = ts
+            if self.last_ts is not None and ts > self.last_ts:
+                gap = (ts - self.last_ts).total_seconds()
+                if gap <= _IDLE_GAP_SECONDS:
+                    self.active_seconds += gap
             if self.last_ts is None or ts > self.last_ts:
                 self.last_ts = ts
 
@@ -291,7 +303,7 @@ class StatsAccumulator:
         from taskgenie.config import CONFIG
 
         first, last = self.first_ts, self.last_ts
-        duration = (last - first).total_seconds() if first and last else None
+        duration = self.active_seconds if first and last else None
         # Tokens the server read from its cache aren't spent again.
         billed = (
             self.prompt_tokens_total

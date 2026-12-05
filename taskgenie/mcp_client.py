@@ -1,8 +1,11 @@
-"""MCP client: spawns stdio MCP servers and registers their tools as work tools.
+"""MCP client: starts stdio MCP servers (in compose.yaml's mcp service, through
+its runner: taskgenie/execd.py) and registers their tools as work tools.
 
-Lives for the duration of a TaskGenie run. Owns an AsyncExitStack that holds
-each server's stdio + ClientSession contexts; closing the client cleanly
-shuts every subprocess down.
+Lives for the duration of a TaskGenie run. Each server's connection is held
+by a task of its own (its stdio and ClientSession contexts are entered and
+left there); a connection that closed -- the mcp container restarted, the
+server crashed -- is made again on the next call. Closing the client shuts
+every server down.
 """
 
 from __future__ import annotations
@@ -13,7 +16,6 @@ import json
 import logging
 import re
 import sys
-from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,16 @@ from taskgenie.config import CONFIG
 from taskgenie.tools.registry import REGISTRY
 
 logger = logging.getLogger(__name__)
+
+# How long TaskGenie waits at start for the MCP servers' runner.
+RUNNER_WAIT_SECONDS = 60.0
+# What a call raises when the server's connection is gone (anyio's and the
+# MCP library's own): then it's connected again and the call made once more.
+_CLOSED = ("ClosedResourceError", "BrokenResourceError", "EndOfStream")
+
+
+def _connection_gone(exc: BaseException) -> bool:
+    return type(exc).__name__ in _CLOSED or "connection closed" in str(exc).lower()
 
 
 def _tool_name(name: str) -> str:
@@ -38,10 +50,53 @@ def _tool_name(name: str) -> str:
     return safe
 
 
+class _Connection:
+    """One server's connection, held by a task of its own: its contexts are
+    entered and left in that task (anyio's cancel scopes must be)."""
+
+    def __init__(self, params: StdioServerParameters) -> None:
+        self.params = params
+        self.session: ClientSession | None = None
+        self._done = asyncio.Event()
+        self._task: asyncio.Task[None] | None = None
+
+    async def open(self) -> Any:
+        """Start the server and connect; its tools."""
+        ready: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self._task = asyncio.create_task(self._hold(ready), name="mcp-connection")
+        return await ready
+
+    async def _hold(self, ready: asyncio.Future[Any]) -> None:
+        try:
+            async with stdio_client(self.params) as (read, write):  # noqa: SIM117 -- left in this order
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    tools = await session.list_tools()
+                    self.session = session
+                    ready.set_result(tools)
+                    await self._done.wait()
+        except BaseException as e:  # reported to open(), or the connection is just over
+            if not ready.done():
+                ready.set_exception(
+                    e if isinstance(e, Exception) else RuntimeError(str(e))
+                )
+            if isinstance(e, asyncio.CancelledError):
+                raise
+
+    async def close(self) -> None:
+        self._done.set()
+        if self._task is not None:
+            try:
+                await asyncio.wait_for(self._task, 10)
+            except BaseException:  # noqa: BLE001 -- the server may be gone already
+                self._task.cancel()
+
+
 class MCPClient:
     def __init__(self) -> None:
-        self._stack = AsyncExitStack()
-        self._sessions: dict[str, ClientSession] = {}
+        self._connections: dict[str, _Connection] = {}
+        self._specs: dict[str, dict[str, Any]] = {}
+        self._reconnecting: dict[str, asyncio.Lock] = {}
         self._registered_tools: list[str] = []
         self._connect_errors: dict[str, str] = {}
         self._closed = False
@@ -74,10 +129,14 @@ class MCPClient:
 
     async def _connect_all(self, servers: dict[str, Any]) -> None:
         self._loop = asyncio.get_running_loop()
-        await self._stack.__aenter__()
-        for name, spec in servers.items():
-            if name.startswith("_") or not isinstance(spec, dict):
-                continue
+        wanted = {
+            name: spec
+            for name, spec in servers.items()
+            if not name.startswith("_") and isinstance(spec, dict)
+        }
+        if wanted:
+            await self._wait_for_runner()
+        for name, spec in wanted.items():
             try:
                 await self._connect_server(name, spec)
                 logger.info(f"Connected to MCP server: {name}")
@@ -85,33 +144,69 @@ class MCPClient:
                 logger.error(f"MCP server {name} failed: {e}")
                 self._connect_errors[name] = f"{type(e).__name__}: {e}"
 
-    async def _connect_server(self, name: str, spec: dict[str, Any]) -> None:
-        # In the runner (taskgenie/execd.py), like agents' code: an MCP
-        # server is someone else's program, and its tools run what agents
-        # ask. It gets a home of its own in the work folder, and its `env`.
+    async def _wait_for_runner(self) -> None:
+        """The mcp container may still be starting (its socket from its last
+        run refuses until then): a server connected meanwhile was lost for
+        the whole run."""
+        from taskgenie import execd
+
+        if not CONFIG.mcp_socket:
+            return
+        deadline = asyncio.get_running_loop().time() + RUNNER_WAIT_SECONDS
+        while await asyncio.to_thread(execd.ping, CONFIG.mcp_socket, 2.0):
+            if asyncio.get_running_loop().time() > deadline:
+                return  # each server then says what's wrong
+            await asyncio.sleep(1.0)
+
+    def _params(self, name: str, spec: dict[str, Any]) -> StdioServerParameters:
+        """How to start the server: through its runner, with a home and a
+        download cache of its own there, and its `env`."""
         from taskgenie.tools.work import NO_RUNNER, _session_home_env, runner_argv
 
-        if not CONFIG.exec_socket:
+        if not CONFIG.mcp_socket:
             raise RuntimeError(NO_RUNNER)
         safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)[:60]
-        home = CONFIG.work_dir / "mcp" / (safe or "server")
+        home = CONFIG.mcp_home / (safe or "server")
         argv = runner_argv(
             str(spec.get("cwd") or home),
             [str(spec["command"]), *(str(a) for a in spec.get("args", []))],
             home,
+            socket=CONFIG.mcp_socket,
         )
-        params = StdioServerParameters(
+        return StdioServerParameters(
             command=argv[0],
             args=argv[1:],
-            env={**_session_home_env(home), **(spec.get("env") or {})},
+            env={
+                **_session_home_env(home, cache=CONFIG.mcp_home / "cache"),
+                **(spec.get("env") or {}),
+            },
         )
-        read, write = await self._stack.enter_async_context(stdio_client(params))
-        session = await self._stack.enter_async_context(ClientSession(read, write))
-        await session.initialize()
-        tools_result = await session.list_tools()
-        self._sessions[name] = session
-        for tool in tools_result.tools:
-            self._register_mcp_tool(name, tool)
+
+    async def _connect_server(
+        self, name: str, spec: dict[str, Any], *, register: bool = True
+    ) -> None:
+        connection = _Connection(self._params(name, spec))
+        tools_result = await connection.open()
+        self._connections[name] = connection
+        self._specs[name] = spec
+        if register:
+            for tool in tools_result.tools:
+                self._register_mcp_tool(name, tool)
+
+    async def _reconnect(self, name: str, broken: _Connection) -> bool:
+        """Connect `name` again (once, however many calls found it gone)."""
+        lock = self._reconnecting.setdefault(name, asyncio.Lock())
+        async with lock:
+            if self._connections.get(name) is not broken:
+                return True  # another call did it
+            await broken.close()
+            try:
+                await self._connect_server(name, self._specs[name], register=False)
+            except Exception as e:  # noqa: BLE001 -- reported with the call's error
+                logger.warning(f"MCP server {name}: reconnecting failed: {e}")
+                return False
+            logger.info(f"Reconnected to MCP server: {name}")
+            return True
 
     def _register_mcp_tool(self, server_name: str, tool: Any) -> None:
         original_name = tool.name
@@ -175,22 +270,33 @@ class MCPClient:
     async def _call_tool(
         self, server_name: str, original_name: str, args: dict[str, Any]
     ) -> str:
-        session = self._sessions.get(server_name)
-        if session is None:
-            return f"[MCP_ERROR] no session for server {server_name}"
-        try:
-            result = await asyncio.wait_for(
-                session.call_tool(name=original_name, arguments=args),
-                timeout=CONFIG.mcp_call_timeout_seconds,
-            )
-        except TimeoutError:
-            # A hung MCP server would otherwise block this worker forever.
-            return (
-                f"[MCP_ERROR] {server_name}.{original_name} timed out "
-                f"after {CONFIG.mcp_call_timeout_seconds}s"
-            )
-        except Exception as e:  # noqa: BLE001 -- reported to the agent as [MCP_ERROR]
-            return f"[MCP_ERROR] {server_name}.{original_name}: {type(e).__name__}: {e}"
+        for attempt in range(2):
+            connection = self._connections.get(server_name)
+            if connection is None or connection.session is None:
+                return f"[MCP_ERROR] no session for server {server_name}"
+            try:
+                result = await asyncio.wait_for(
+                    connection.session.call_tool(name=original_name, arguments=args),
+                    timeout=CONFIG.mcp_call_timeout_seconds,
+                )
+                break
+            except TimeoutError:
+                # A hung MCP server would otherwise block this worker forever.
+                return (
+                    f"[MCP_ERROR] {server_name}.{original_name} timed out "
+                    f"after {CONFIG.mcp_call_timeout_seconds}s"
+                )
+            except Exception as e:  # noqa: BLE001 -- reported to the agent as [MCP_ERROR]
+                # Its connection gone (the mcp container restarted, the
+                # server crashed): connected again, and the call made again.
+                if (
+                    attempt == 0
+                    and not self._closed
+                    and _connection_gone(e)
+                    and await self._reconnect(server_name, connection)
+                ):
+                    continue
+                return f"[MCP_ERROR] {server_name}.{original_name}: {type(e).__name__}: {e}"
         parts: list[str] = []
         for item in result.content:
             text = getattr(item, "text", None)
@@ -210,15 +316,13 @@ class MCPClient:
         for name in list(self._registered_tools):
             REGISTRY.unregister(name)
         self._registered_tools.clear()
-        self._sessions.clear()
-        try:
-            await self._stack.aclose()
-        except Exception as e:  # noqa: BLE001 -- best-effort shutdown; reported on stderr
-            # Best-effort shutdown -- child processes may already be dying.
-            # But log so a genuinely hung shutdown is visible. Stderr instead
-            # of the Rich console so it doesn't get swallowed by an alt-screen
-            # UI that's already torn down.
-            print(
-                f"[mcp_client] cleanup error in close(): {type(e).__name__}: {e}",
-                file=sys.stderr,
-            )
+        connections, self._connections = list(self._connections.values()), {}
+        for connection in connections:
+            try:
+                await connection.close()
+            except Exception as e:  # noqa: BLE001 -- best-effort shutdown; reported on stderr
+                # Stderr instead of the console: the UI may be torn down.
+                print(
+                    f"[mcp_client] cleanup error in close(): {type(e).__name__}: {e}",
+                    file=sys.stderr,
+                )

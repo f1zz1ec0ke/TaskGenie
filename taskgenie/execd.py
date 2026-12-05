@@ -1,57 +1,70 @@
-"""The runner: where agents' code runs.
+"""The runner: where agents' code (and, in a container of their own, MCP
+servers) runs.
 
 TaskGenie never runs code its agents wrote, or commands they chose, itself:
 the runner does, in a container of its own (compose.yaml's `runner`
 service). It shares only the projects folder (deliverables) and the work
 folder (agents' scratch, sessions' homes, download caches) with TaskGenie's
 container -- not TaskGenie's data (sessions, the web token), its environment
-(the model server's key) or its processes. A snippet can't read, change or
-signal any of those, whatever it does.
+(the model server's key) or its processes. MCP servers run in another
+container (the `mcp` service) by the same means: agents' code can't reach
+their processes, environment or files either.
 
-Two halves, both in this module (standard library only):
+Three parts, all in this file (standard library only: TaskGenie's side runs
+it with `python -I` on the file itself):
 
-- `serve` -- the daemon, in the runner's container. It listens on a Unix
-  socket in a volume both containers mount. A connection is one process: a
-  JSON line (`argv`, `cwd`, `env`, optionally a `home` to prepare) sent with
-  three file descriptors -- the process's stdin, stdout and stderr -- passed
-  over the socket (SCM_RIGHTS). The daemon starts the process in a process
-  group of its own, answers `{"pid": n}`, and when it exits,
-  `{"exit": code, "stopped": k}`. Whatever the process started is gone by
-  then (`stopped` of them were still running): its group, and anything that
-  left the group, found by a marker in its environment. If the connection
-  closes first -- the client was killed: a timeout, a cancelled call -- the
-  daemon kills all of it at once.
+- `serve` -- the daemon. It listens on a Unix socket in a volume TaskGenie's
+  container mounts too. A connection is one run: a JSON line (`argv`, `cwd`,
+  `env`, optionally a `home` to prepare) sent with three file descriptors --
+  the run's stdin, stdout and stderr -- passed over the socket (SCM_RIGHTS).
+  It answers `{"pid": n}` and, when the run has ended, `{"exit": code,
+  "stopped": k}`; if the connection closes first (the client was killed: a
+  timeout, a cancelled call), it ends the run at once.
+
+  In the container the daemon is root, with only the capabilities to switch
+  users and to kill (compose.yaml), and runs every run as the unprivileged
+  user (uid 1000, TaskGenie's own: files keep one owner). Agents' code then
+  can't touch the daemon -- not signal it, not trace it -- and can't replace
+  its socket, whose folder is root's. Run as anyone else (tests, a checkout),
+  it runs runs as itself.
+
+- `supervise` -- one per run, started by the daemon as the run's user: it
+  starts the run's process and is its "subreaper" (PR_SET_CHILD_SUBREAPER),
+  so everything the process starts stays its descendant -- even what
+  daemonizes, starts a new session or clears its environment. When the
+  process exits (after a moment for what it left running to finish), or when
+  told to stop, it kills every descendant until there are none, and reports
+  the exit code and how many it stopped. The daemon is a subreaper too:
+  whatever a killed supervisor leaves behind comes to it, and is killed.
 
 - `run` -- the client, a stand-in for the process in TaskGenie's container:
-  `python -I .../taskgenie/execd.py run --socket S --cwd DIR -- argv...` passes
-  on its own stdin, stdout, stderr and environment, waits, and exits as the
-  process did (killed by a signal: by the same signal). So TaskGenie starts
-  it like any program, reads its output from its own pipes, and killing it
-  stops the process in the runner. (`-I`, on this file: the client must
-  never import from a folder agents can write to -- their `pip install
-  --user` lands in the sessions' homes -- so it's this file alone, standard
-  library only.)
+  `python -I .../taskgenie/execd.py run --socket S --cwd DIR -- argv...`
+  passes on its own stdin, stdout, stderr and environment, waits, and exits
+  as the process did (killed by a signal: by the same signal). So TaskGenie
+  starts it like any program, reads its output from its own pipes, and
+  killing it stops the run. (`-I`, on this file: the client must never
+  import from a folder agents can write to -- their `pip install --user`
+  lands in the sessions' homes.)
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import functools
 import json
 import os
 import selectors
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
 import time
-import uuid
 from pathlib import Path
 from typing import Any
 
-# The variable everything a process started carries (see `_kill`).
-SNIPPET_MARK = "TASKGENIE_SNIPPET"
 # How long what a process left running may keep going after it exits (a
 # moment to finish its output), before it's stopped.
 GRACE_SECONDS = 2.0
@@ -62,58 +75,71 @@ HOME_DIRS = ("tmp", ".config", ".cache", ".local/share", ".npm-global/bin")
 # Global Node packages not linked into a session's npm folder: npm itself,
 # which a session upgrading would break, and corepack.
 _NOT_LINKED = frozenset({"npm", "corepack"})
-# The process starts with the kernel's out-of-memory killer preferring it
-# (and what it starts) to the daemon: a snippet using all the memory is
-# stopped, not the runner.
-_OOM_FIRST = 'echo 1000 > /proc/self/oom_score_adj 2>/dev/null; exec "$@"'
+# The user runs run as when the daemon is root (the image's `taskgenie`).
+RUN_AS_UID = int(os.environ.get("TASKGENIE_RUNNER_UID", "1000"))
+RUN_AS_GID = int(os.environ.get("TASKGENIE_RUNNER_GID", "1000"))
+_PR_SET_CHILD_SUBREAPER = 36
 
 
 class RequestError(ValueError):
     """A request the daemon won't run: malformed, or not runnable."""
 
 
-# -- the daemon --------------------------------------------------------------
+def _become_subreaper() -> None:
+    """Orphaned descendants are reparented to this process, not to init."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"prctl(PR_SET_CHILD_SUBREAPER): {os.strerror(err)}")
 
 
-def _read_request(conn: socket.socket) -> tuple[dict[str, Any], list[int]]:
-    data, fds, _flags, _addr = socket.recv_fds(conn, 1 << 16, 3)
-    buf = bytearray(data)
-    try:
-        while b"\n" not in buf:
-            if len(buf) > MAX_REQUEST_BYTES:
-                raise RequestError("the request is too large")
-            more = conn.recv(1 << 16)
-            if not more:
-                raise RequestError("the connection closed mid-request")
-            buf += more
-        request = json.loads(bytes(buf).split(b"\n", 1)[0])
-    except (RequestError, ValueError):
-        for fd in fds:
-            os.close(fd)
-        raise
-    if not isinstance(request, dict):
-        for fd in fds:
-            os.close(fd)
-        raise RequestError("the request isn't a JSON object")
-    return request, fds
+def _processes() -> dict[int, tuple[int, str]]:
+    """Every process: pid -> (parent pid, state)."""
+    out = {}
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry.name}/stat", "rb") as f:
+                fields = f.read().rsplit(b")", 1)[1].split()
+            out[int(entry.name)] = (int(fields[1]), fields[0].decode())
+        except (OSError, IndexError, ValueError):
+            continue  # gone meanwhile
+    return out
 
 
-def _check(request: dict[str, Any], fds: list[int]) -> None:
-    argv, cwd, env = request.get("argv"), request.get("cwd"), request.get("env")
-    home = request.get("home")
-    if not (isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv)):
-        raise RequestError("argv must be a non-empty list of strings")
-    if not (isinstance(cwd, str) and cwd.startswith("/")):
-        raise RequestError("cwd must be an absolute path")
-    if not (
-        isinstance(env, dict)
-        and all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())
-    ):
-        raise RequestError("env must map strings to strings")
-    if home is not None and not (isinstance(home, str) and home.startswith("/")):
-        raise RequestError("home must be an absolute path")
-    if len(fds) != 3:
-        raise RequestError(f"expected 3 file descriptors (got {len(fds)})")
+def _descendants(root: int) -> set[int]:
+    """The live (not yet exited) processes descended from `root`."""
+    table = _processes()
+    children: dict[int, list[int]] = {}
+    for pid, (ppid, _state) in table.items():
+        children.setdefault(ppid, []).append(pid)
+    found: set[int] = set()
+    todo = list(children.get(root, []))
+    while todo:
+        pid = todo.pop()
+        if pid in found:
+            continue
+        found.add(pid)
+        todo.extend(children.get(pid, []))
+    return {p for p in found if table.get(p, (0, "Z"))[1] != "Z"}
+
+
+def _reap() -> list[tuple[int, int]]:
+    """Collect every exited child (an adopted orphan, or the run's own
+    process): (pid, exit code; negative for a signal)."""
+    done: list[tuple[int, int]] = []
+    while True:
+        try:
+            pid, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return done
+        if pid == 0:
+            return done
+        done.append((pid, os.waitstatus_to_exitcode(status)))
+
+
+# -- a session's home --------------------------------------------------------------
 
 
 def _package_of(target: str) -> str | None:
@@ -130,6 +156,11 @@ def _global_node_packages() -> tuple[Path, tuple[tuple[str, str, str], ...]]:
     """The global Node packages' folder (`npm root -g`), and their commands:
     (name, link target relative to the bin folder, package) -- looked up
     once."""
+    # The image's global folder -- not the session's: the run's environment
+    # (this runs in its supervisor) points npm's prefix at the session.
+    env = {
+        k: v for k, v in os.environ.items() if not k.lower().startswith("npm_config_")
+    }
     try:
         root = Path(
             subprocess.run(
@@ -138,6 +169,7 @@ def _global_node_packages() -> tuple[Path, tuple[tuple[str, str, str], ...]]:
                 text=True,
                 timeout=60,
                 check=True,
+                env=env,
             ).stdout.strip()
         )
     except (OSError, subprocess.SubprocessError):
@@ -189,59 +221,149 @@ def _prepare_home(home: str) -> None:
     _link_node_globals(Path(home, ".npm-global"))
 
 
-def _scan(pgid: int, marker: str) -> list[int]:
-    """The live processes in process group `pgid`, or carrying `marker` in
-    their environment (what left the group: `setsid`, a daemonized server)."""
-    needle = f"{SNIPPET_MARK}={marker}".encode()
-    me = os.getpid()
-    found = []
-    for entry in os.scandir("/proc"):
-        if not entry.name.isdigit() or int(entry.name) == me:
-            continue
-        try:
-            with open(f"/proc/{entry.name}/stat", "rb") as f:
-                fields = f.read().rsplit(b")", 1)[1].split()
-            if fields[0] == b"Z":
-                continue  # exited, not yet reaped
-            if int(fields[2]) == pgid:
-                found.append(int(entry.name))
-                continue
-            with open(f"/proc/{entry.name}/environ", "rb") as f:
-                if needle in f.read().split(b"\0"):
-                    found.append(int(entry.name))
-        except (OSError, IndexError, ValueError):
-            continue  # gone meanwhile, or not ours to read
-    return found
+# -- the supervisor (one per run, as the run's user) --------------------------------
 
 
-def _kill(pgid: int, marker: str) -> int:
-    """Kill everything `_scan` finds; how many there were. (Found first:
-    killed, the group's processes no longer count.)"""
-    pids = _scan(pgid, marker)
+def supervise(status_fd: int, cwd: str, home: str | None, argv: list[str]) -> int:
+    """Run `argv` and end everything it starts; report on `status_fd`."""
+    _become_subreaper()
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_a: stop.set())
     try:
-        os.killpg(pgid, signal.SIGKILL)
+        # The kernel's out-of-memory killer takes the run (and this) first:
+        # a snippet using all the memory is stopped, not the runner.
+        with open("/proc/self/oom_score_adj", "w") as f:
+            f.write("1000")
     except OSError:
         pass
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-    return len(pids)
+    code: int | None = None
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        if home:
+            _prepare_home(home)
+        os.makedirs(cwd, exist_ok=True)
+        proc = subprocess.Popen(  # running agents' code is this module's job
+            argv, cwd=cwd, start_new_session=True, close_fds=True
+        )
+    except OSError as e:
+        print(f"[taskgenie runner: couldn't start {argv[0]}: {e}]", file=sys.stderr)
+        code = 127 if isinstance(e, FileNotFoundError) else 126
+    me = os.getpid()
+    # Until the process exits (or the daemon says stop): collect what exits.
+    while proc is not None and code is None and not stop.is_set():
+        for pid, status in _reap():
+            if pid == proc.pid:
+                code = status
+        if code is None:
+            time.sleep(0.05)
+    # What it left running: a moment to finish, then stopped -- all of it,
+    # however it left the process's group or session (it's still ours).
+    deadline = time.monotonic() + GRACE_SECONDS
+    while not stop.is_set() and time.monotonic() < deadline and _descendants(me):
+        _reap()
+        time.sleep(0.05)
+    stopped: set[int] = set()
+    for _ in range(200):  # until a pass finds nothing (a fork loop races us)
+        live = _descendants(me)
+        if not live:
+            break
+        for pid in live:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                stopped.add(pid)
+            except OSError:
+                pass
+        time.sleep(0.01)
+        _reap()
+    if proc is not None and code is None:
+        for pid, status in _reap():
+            if pid == proc.pid:
+                code = status
+    if proc is not None:
+        stopped.discard(proc.pid)
+    report = {
+        "exit": code if code is not None else -signal.SIGKILL,
+        "stopped": len(stopped),
+    }
+    try:
+        os.write(status_fd, (json.dumps(report) + "\n").encode())
+    except OSError:
+        pass
+    return 0
+
+
+# -- the daemon --------------------------------------------------------------------
+
+
+def _read_request(conn: socket.socket) -> tuple[dict[str, Any], list[int]]:
+    data, fds, _flags, _addr = socket.recv_fds(conn, 1 << 16, 3)
+    try:
+        buf = bytearray(data)
+        while b"\n" not in buf:
+            if len(buf) > MAX_REQUEST_BYTES:
+                raise RequestError("the request is too large")
+            more = conn.recv(1 << 16)
+            if not more:
+                raise RequestError("the connection closed mid-request")
+            buf += more
+        request = json.loads(bytes(buf).split(b"\n", 1)[0])
+        if not isinstance(request, dict):
+            raise RequestError("the request isn't a JSON object")
+    except Exception as e:  # malformed: JSON, UTF-8, nesting -- never leak the fds
+        for fd in fds:
+            os.close(fd)
+        if isinstance(e, RequestError):
+            raise
+        raise RequestError(f"a malformed request ({type(e).__name__})") from None
+    return request, fds
+
+
+def _check(request: dict[str, Any], fds: list[int]) -> None:
+    argv, cwd, env = request.get("argv"), request.get("cwd"), request.get("env")
+    home = request.get("home")
+    if not (isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv)):
+        raise RequestError("argv must be a non-empty list of strings")
+    if not (isinstance(cwd, str) and cwd.startswith("/")):
+        raise RequestError("cwd must be an absolute path")
+    if not (
+        isinstance(env, dict)
+        and all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())
+    ):
+        raise RequestError("env must map strings to strings")
+    if home is not None and not (isinstance(home, str) and home.startswith("/")):
+        raise RequestError("home must be an absolute path")
+    if len(fds) != 3:
+        raise RequestError(f"expected 3 file descriptors (got {len(fds)})")
 
 
 class _Daemon:
     def __init__(self, path: str) -> None:
         self.path = path
+        self.root = os.geteuid() == 0
         self._lock = threading.Lock()
-        self._running: dict[int, str] = {}  # pgid -> marker
+        self._supervisors: dict[int, subprocess.Popen[bytes]] = {}
 
     def serve(self) -> None:
+        _become_subreaper()
+        folder = Path(self.path).parent
+        folder.mkdir(parents=True, exist_ok=True)
+        if self.root:
+            st = os.stat(folder)
+            if st.st_uid != 0 or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                # Agents' code could replace the socket there (and take every
+                # run): the image makes it root's (a volume takes its owner
+                # from the image's folder).
+                sys.exit(
+                    f"taskgenie runner: {folder} must be root's and not writable by "
+                    f"others (it's uid {st.st_uid}, mode {oct(st.st_mode & 0o777)})"
+                )
         if os.path.lexists(self.path):
             os.unlink(self.path)  # a previous run's
-        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        old = os.umask(0o177)  # the socket: for this user only, from the start
+        # Root's socket: anyone may connect (TaskGenie runs as another user;
+        # a run connecting can only start runs as itself). Otherwise: this
+        # user only, from the start.
+        old = os.umask(0o111 if self.root else 0o177)
         try:
             server.bind(self.path)
         finally:
@@ -249,6 +371,7 @@ class _Daemon:
         server.listen(64)
         signal.signal(signal.SIGTERM, self._stop)
         signal.signal(signal.SIGINT, self._stop)
+        threading.Thread(target=self._reap_orphans, daemon=True).start()
         print(f"taskgenie runner: listening on {self.path}", flush=True)
         while True:
             conn, _ = server.accept()
@@ -256,10 +379,37 @@ class _Daemon:
 
     def _stop(self, signum: int, _frame: Any) -> None:
         with self._lock:
-            running = list(self._running.items())
-        for pgid, marker in running:
-            _kill(pgid, marker)
+            running = list(self._supervisors.values())
+        for proc in running:
+            proc.terminate()  # the supervisor ends its run
+        deadline = time.monotonic() + 3
+        for proc in running:
+            try:
+                proc.wait(max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                proc.kill()
         sys.exit(128 + signum)
+
+    def _reap_orphans(self) -> None:
+        """Whatever comes to the daemon that isn't a run's supervisor -- left
+        by a supervisor that was killed -- is killed and collected."""
+        me = os.getpid()
+        while True:
+            time.sleep(0.5)
+            with self._lock:
+                mine = set(self._supervisors)
+                for pid, (ppid, state) in _processes().items():
+                    if ppid != me or pid in mine:
+                        continue
+                    if state != "Z":
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                    try:
+                        os.waitpid(pid, os.WNOHANG)
+                    except ChildProcessError:
+                        pass
 
     def _handle(self, conn: socket.socket) -> None:
         with conn:
@@ -268,87 +418,117 @@ class _Daemon:
             except (RequestError, OSError) as e:
                 _reply(conn, {"error": str(e)})
                 return
-            if request.get("ping"):
-                for fd in fds:
-                    os.close(fd)
-                _reply(conn, {"pong": 1})
-                return
             try:
+                if request.get("ping"):
+                    _reply(conn, {"pong": 1})
+                    return
                 _check(request, fds)
-                proc, marker = self._start(request, fds)
-            except (RequestError, OSError, ValueError, subprocess.SubprocessError) as e:
+                proc, status = self._start(request, fds)
+            except Exception as e:  # noqa: BLE001 -- reported to the client
                 _reply(conn, {"error": f"{type(e).__name__}: {e}"})
                 return
             finally:
                 for fd in fds:
                     os.close(fd)
             try:
-                self._watch(conn, proc, marker)
+                self._watch(conn, proc, status)
             finally:
+                os.close(status)
                 with self._lock:
-                    self._running.pop(proc.pid, None)
+                    self._supervisors.pop(proc.pid, None)
 
     def _start(
         self, request: dict[str, Any], fds: list[int]
-    ) -> tuple[subprocess.Popen[bytes], str]:
+    ) -> tuple[subprocess.Popen[bytes], int]:
+        status_r, status_w = os.pipe()
+        argv = [
+            sys.executable,
+            "-I",
+            os.path.abspath(__file__),
+            "supervise",
+            "--status-fd",
+            str(status_w),
+            "--cwd",
+            request["cwd"],
+        ]
         if request.get("home"):
-            _prepare_home(request["home"])
-        os.makedirs(request["cwd"], exist_ok=True)
-        marker = uuid.uuid4().hex
-        env = {**request["env"], SNIPPET_MARK: marker}
-        proc = subprocess.Popen(  # running agents' code is this module's job
-            ["/bin/sh", "-c", _OOM_FIRST, "taskgenie-runner", *request["argv"]],
-            cwd=request["cwd"],
-            env=env,
-            stdin=fds[0],
-            stdout=fds[1],
-            stderr=fds[2],
-            start_new_session=True,
-            close_fds=True,
+            argv += ["--home", request["home"]]
+        argv += ["--", *request["argv"]]
+        user: dict[str, Any] = (
+            {"user": RUN_AS_UID, "group": RUN_AS_GID, "extra_groups": []}
+            if self.root
+            else {}
         )
-        with self._lock:
-            self._running[proc.pid] = marker
-        return proc, marker
+        try:
+            with self._lock:  # (registered before the orphan reaper looks)
+                proc = subprocess.Popen(
+                    argv,
+                    env=request["env"],
+                    stdin=fds[0],
+                    stdout=fds[1],
+                    stderr=fds[2],
+                    pass_fds=(status_w,),
+                    start_new_session=True,
+                    close_fds=True,
+                    **user,
+                )
+                self._supervisors[proc.pid] = proc
+        except BaseException:
+            os.close(status_r)
+            raise
+        finally:
+            os.close(status_w)
+        return proc, status_r
 
     def _watch(
-        self, conn: socket.socket, proc: subprocess.Popen[bytes], marker: str
+        self, conn: socket.socket, proc: subprocess.Popen[bytes], status: int
     ) -> None:
         _reply(conn, {"pid": proc.pid})
-        pidfd = os.pidfd_open(proc.pid)
-        try:
-            with selectors.DefaultSelector() as sel:
-                sel.register(conn, selectors.EVENT_READ, "client")
-                sel.register(pidfd, selectors.EVENT_READ, "exit")
-                while True:
-                    events = {key.data for key, _ in sel.select()}
-                    if "client" in events and _gone(conn):
-                        _kill(proc.pid, marker)
+        report = b""
+        with selectors.DefaultSelector() as sel:
+            sel.register(conn, selectors.EVENT_READ, "client")
+            sel.register(status, selectors.EVENT_READ, "status")
+            while True:
+                events = {key.data for key, _ in sel.select()}
+                if "client" in events:
+                    # The client went (killed: a timeout, a cancelled call):
+                    # the supervisor ends the run -- or, if it doesn't, is
+                    # killed, and the orphan reaper ends what it leaves.
+                    _gone(conn)
+                    proc.terminate()
+                    try:
+                        proc.wait(5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
                         proc.wait()
-                        return
-                    if "exit" in events:
+                    return
+                if "status" in events:
+                    chunk = os.read(status, 4096)
+                    report += chunk
+                    if not chunk or b"\n" in report:
                         break
-                code = proc.wait()
-                # What it left running: a moment to finish, then stopped.
-                deadline = time.monotonic() + GRACE_SECONDS
-                sel.unregister(pidfd)
-                while _scan(proc.pid, marker) and time.monotonic() < deadline:
-                    if sel.select(timeout=0.1) and _gone(conn):
-                        _kill(proc.pid, marker)
-                        return
-                stopped = _kill(proc.pid, marker)
-                _reply(conn, {"exit": code, "stopped": stopped})
-        finally:
-            os.close(pidfd)
+        proc.wait()
+        try:
+            result = json.loads(report.split(b"\n", 1)[0])
+        except ValueError:
+            # The supervisor was killed (by the run itself, say).
+            result = {"exit": -signal.SIGKILL, "stopped": 0}
+        _reply(
+            conn,
+            {
+                "exit": int(result.get("exit", -signal.SIGKILL)),
+                "stopped": int(result.get("stopped", 0)),
+            },
+        )
 
 
-def _gone(conn: socket.socket) -> bool:
+def _gone(conn: socket.socket) -> None:
     """Called when the client's end is readable: it hung up (a client sends
     nothing after its request -- anything else counts as gone too)."""
     try:
         conn.recv(1)
     except OSError:
         pass
-    return True
 
 
 def _reply(conn: socket.socket, message: dict[str, Any]) -> None:
@@ -399,7 +579,7 @@ def ping(path: str, timeout: float = 5.0) -> str | None:
             for reply in _replies(sock):
                 return None if reply.get("pong") else str(reply.get("error"))
             return "it closed the connection"
-    except OSError as e:
+    except (OSError, ValueError) as e:
         return f"{type(e).__name__}: {e}"
 
 
@@ -407,6 +587,11 @@ _STOPPED_NOTE = (
     "[taskgenie: it exited, leaving {n} process(es) running in the background; "
     "they were stopped -- whatever a snippet starts ends with it (a server for a "
     "test goes in the same snippet as the test)]\n"
+)
+_KILLED_NOTE = (
+    "[taskgenie: killed (SIGKILL) -- most likely out of memory: all agents' code "
+    "together has the runner's memory limit. Use less at once (smaller batches, "
+    "fewer browsers), or say so in your report]\n"
 )
 
 
@@ -436,20 +621,35 @@ def run(path: str, cwd: str, argv: list[str], home: str | None = None) -> int:
                 if reply.get("stopped"):
                     print(_STOPPED_NOTE.format(n=reply["stopped"]), file=sys.stderr)
                 code = int(reply["exit"])
+                if code == -signal.SIGKILL:
+                    print(_KILLED_NOTE, file=sys.stderr)
                 if code < 0:  # killed by a signal: so is this
                     sys.stderr.flush()
-                    signal.signal(-code, signal.SIG_DFL)
-                    os.kill(os.getpid(), -code)
+                    sig = -code
+                    if sig not in (signal.SIGKILL, signal.SIGSTOP):
+                        try:
+                            signal.signal(sig, signal.SIG_DFL)
+                        except (OSError, ValueError):
+                            return 128 + sig
+                    os.kill(os.getpid(), sig)
+                    return 128 + sig
                 return code
     print("[taskgenie: the runner stopped mid-run]", file=sys.stderr)
     return 125
 
 
 def main(args: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m taskgenie.execd")
+    parser = argparse.ArgumentParser(prog="taskgenie/execd.py")
     sub = parser.add_subparsers(dest="mode", required=True)
-    serve = sub.add_parser("serve", help="run the daemon (the runner's container)")
+    serve = sub.add_parser("serve", help="run the daemon (in the runner's container)")
     serve.add_argument("--socket", required=True)
+    check = sub.add_parser("ping", help="exit 0 if the daemon answers (a healthcheck)")
+    check.add_argument("--socket", required=True)
+    sup = sub.add_parser("supervise", help="(the daemon's: one run)")
+    sup.add_argument("--status-fd", type=int, required=True)
+    sup.add_argument("--cwd", required=True)
+    sup.add_argument("--home")
+    sup.add_argument("argv", nargs=argparse.REMAINDER)
     client = sub.add_parser("run", help="run a command in the runner")
     client.add_argument("--socket", required=True)
     client.add_argument("--cwd", required=True)
@@ -459,9 +659,16 @@ def main(args: list[str] | None = None) -> int:
     if ns.mode == "serve":
         _Daemon(ns.socket).serve()
         return 0
+    if ns.mode == "ping":
+        problem = ping(ns.socket)
+        if problem:
+            print(problem, file=sys.stderr)
+        return 1 if problem else 0
     argv = ns.argv[1:] if ns.argv[:1] == ["--"] else ns.argv
     if not argv:
-        parser.error("run: nothing to run (python -m taskgenie.execd run ... -- argv)")
+        parser.error(f"{ns.mode}: nothing to run (... -- argv)")
+    if ns.mode == "supervise":
+        return supervise(ns.status_fd, ns.cwd, ns.home, argv)
     return run(ns.socket, ns.cwd, argv, ns.home)
 
 

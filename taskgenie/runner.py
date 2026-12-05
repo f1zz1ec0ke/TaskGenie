@@ -166,9 +166,11 @@ def workspace_file_list(session: Session) -> list[str]:
     base = session.project_dir
     if not base.exists():
         return []
+    from taskgenie.tools.work import _UNLISTED_DIRS
+
     return [
         str(p.relative_to(base))
-        for p in walk_files(base)
+        for p in walk_files(base, skip_dirs=_UNLISTED_DIRS)
         if not is_link(p) and p.is_file()
     ]
 
@@ -199,13 +201,22 @@ def emit_json_result(
 REPORT_FILE = "TASKGENIE_REPORT.md"
 
 
-def _read_plain_file(path: Path, base: Path) -> bytes:
+# The largest README.md that can be TaskGenie's (a report): a bigger one
+# is the team's -- not read whole (a snippet's `truncate -s 8G README.md`
+# would have had TaskGenie's memory).
+README_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _read_plain_file(path: Path, base: Path, limit: int = README_MAX_BYTES) -> bytes:
     """A regular file's bytes, opened like an agent's read (no link, hardlink
-    or pipe -- refused at once, never waited on)."""
+    or pipe -- refused at once, never waited on). OSError past `limit`."""
     fd = _safe_open(path, base, os.O_RDONLY)
     try:
-        chunks = []
+        chunks, total = [], 0
         while chunk := os.read(fd, 1 << 16):
+            total += len(chunk)
+            if total > limit:
+                raise OSError(f"{path.name} is over {limit} bytes")
             chunks.append(chunk)
         return b"".join(chunks)
     finally:
@@ -278,15 +289,22 @@ def export_project(session: Session) -> Path:
         dir=archive.parent, prefix=f".{archive.name}.", suffix=".tmp"
     )
     tmp = Path(name)
+    # Through handles, not paths: agents' code can swap the temp file for a
+    # link while the zip is written (a chmod by path followed it).
+    folder = os.open(archive.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         with os.fdopen(fd, "wb") as out:
             zip_workspace(project_dir, EXPORT_LIMIT, out)
             out.flush()
+            os.fchmod(out.fileno(), 0o644)
             os.fsync(out.fileno())
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, archive)
+        os.replace(tmp.name, archive.name, src_dir_fd=folder, dst_dir_fd=folder)
     finally:
-        tmp.unlink(missing_ok=True)
+        try:
+            os.unlink(tmp.name, dir_fd=folder)
+        except OSError:
+            pass
+        os.close(folder)
     return archive
 
 
@@ -522,9 +540,16 @@ def plan_resume(session: Session) -> ResumePlan:
         ceo = session.data.agents.get(session.data.ceo_id or "") or {}
         messages = ceo.get("messages", [])
         at = session.data.pending_turn_at
-        # From where it was to go (a compaction since: anywhere -- its
-        # summary pins the turn).
-        since = messages[at:] if at is not None and at <= len(messages) else messages
+        compactions = int((ceo.get("compaction_stats") or {}).get("count", 0) or 0)
+        compacted = compactions != session.data.pending_turn_compactions
+        # From where it was to go -- or, compacted during the turn,
+        # anywhere: the summary (at index 2) pins it, or it's among the
+        # recent messages kept, wherever they are now.
+        since = (
+            messages[at:]
+            if at is not None and at <= len(messages) and not compacted
+            else messages
+        )
         if not any(_has_turn(m, pending) for m in since):
             return ResumePlan(
                 "replay", {"message": pending, "resumed": True}, tool_diff
@@ -818,6 +843,9 @@ class SessionRunner:
         # Where in the CEO's history its message will be: a resume looks
         # there, not anywhere (a second "yes" was found in the first).
         self.session.data.pending_turn_at = len(self.ceo.messages)
+        self.session.data.pending_turn_compactions = int(
+            self.ceo.compaction_stats["count"]
+        )
         await self._save()
         ceo_task = asyncio.create_task(self.ceo.run(message), name="ceo")
         try:
@@ -1341,10 +1369,12 @@ class SessionManager:
         """Resume `session_id` (latest when None). Raises FileNotFoundError /
         ValueError if it can't be loaded, RuntimeError if it's running."""
         if not session_id:
-            latest = Session.load_latest()
-            if latest is None:
+            # Its id only (loading it whole, to be loaded again below, read
+            # every history twice).
+            rows = Session.list_all()
+            if not rows:
                 raise FileNotFoundError("no sessions to resume")
-            session_id = latest.session_id
+            session_id = rows[0]["session_id"]
         # Before loading: a running session's files are being written.
         self._check_capacity(session_id)
         # Locked first, then loaded (see Session.lock_and_load).
@@ -1538,5 +1568,14 @@ class SessionManager:
 
     async def shutdown(self) -> int | None:
         """Stop every session. Returns the exit code of the latest one."""
-        codes = {sid: await self.stop(sid) for sid in list(self.sessions)}
+        # Every session told first, then waited for together: one at a
+        # time, the last ones began saving only after the others had (and
+        # docker stop's grace ran out on them).
+        ids = list(self.sessions)
+        for sid in ids:
+            active = self.get(sid)
+            if active is not None and active.running:
+                active.cancel()
+        results = await asyncio.gather(*(self.stop(sid) for sid in ids))
+        codes = dict(zip(ids, results, strict=True))
         return codes.get(self.latest.session_id) if self.latest is not None else None

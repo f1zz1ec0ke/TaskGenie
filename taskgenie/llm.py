@@ -31,6 +31,7 @@ from taskgenie.images import (
     PICTURE_NOT_READ,
     PICTURE_NOT_SHOWN,
     has_pictures,
+    keep_newest_pictures,
     picture_key,
     picture_urls,
     tiny_png,
@@ -94,14 +95,41 @@ _PICTURE_LIMIT_RE = re.compile(
 )
 
 
-def _picture_limit(exc: BaseException, count: int) -> int | None:
-    """How many pictures a request may carry, if a refusal of one with
-    `count` could be about that: the number it names, or one when it
-    names none and there was more than one."""
+def _picture_limit(exc: BaseException) -> int | None:
+    """How many pictures a request may carry, if the refusal says (one that
+    doesn't may be about one unreadable picture: learned as a limit, it
+    left every agent one picture for good)."""
     m = _PICTURE_LIMIT_RE.search(str(exc))
-    if m:
-        return int(m.group(1) or m.group(2))
-    return 1 if count > 1 else None
+    return int(m.group(1) or m.group(2)) if m else None
+
+
+# A call that keeps failing while others go through stops after this many.
+_ALONE_FAILURES = 3
+
+
+def _out_of_quota(exc: BaseException) -> bool:
+    """A 429 that waiting doesn't cure: the account is out of quota."""
+    text = str(exc).lower()
+    return isinstance(exc, RateLimitError) and (
+        "insufficient_quota" in text or "exceeded your current quota" in text
+    )
+
+
+# vLLM / SGLang: "This model's maximum context length is 32768 tokens.
+# However, you requested 33000 tokens (21000 in the messages, 12000 in the
+# completion)" -- the prompt's real size.
+_REQUESTED_RE = re.compile(
+    r"maximum context length is (\d+) tokens.*?\((\d+) in the messages", re.DOTALL
+)
+
+
+def _room_for_reply(exc: BaseException) -> int | None:
+    """From a refusal for prompt + max_tokens over the window: the tokens
+    the reply can have (None if it doesn't say)."""
+    m = _REQUESTED_RE.search(str(exc))
+    if m is None:
+        return None
+    return int(m.group(1)) - int(m.group(2)) - 16
 
 
 def _refuses_temperature(exc: BaseException) -> bool:
@@ -397,6 +425,10 @@ def _conversation_id(name: str | None) -> str | None:
     return f"{session}/{name}" if session else name
 
 
+class ModelServerDown(RuntimeError):
+    """The model server stayed down past TASKGENIE_LLM_RETRY_SECONDS."""
+
+
 class _EndpointDown(Exception):  # (a signal, not an error)
     """The endpoint went down while a call waited for its slot."""
 
@@ -416,7 +448,12 @@ class _Endpoint:
         self._failures = 0
         self._next_probe = 0.0
         self._prober: object | None = None
-        self._last_error: BaseException | None = None
+        # What the last failure said (text: the exception itself, raised
+        # again by every caller that gave up, collected each one's frames --
+        # and their histories -- and kept them alive).
+        self._last_error = ""
+        # When a call last went through (monotonic).
+        self.last_success = 0.0
 
     def wait_for(self, caller: object) -> float:
         """0: go ahead (healthy, or `caller` is the probe). Otherwise how
@@ -432,6 +469,8 @@ class _Endpoint:
 
     def succeeded(self, caller: object) -> None:
         with self._lock:
+            self.last_success = time.monotonic()
+            self._last_error = ""
             was_down = self.down_since is not None
             self.down_since = None
             self._failures = 0
@@ -442,7 +481,7 @@ class _Endpoint:
 
     def failed(self, caller: object, error: BaseException) -> None:
         with self._lock:
-            self._last_error = error
+            self._last_error = f"{type(error).__name__}: {error}"[:500]
             started = self.down_since is None
             # The backoff grows with failed probes only: calls that were
             # already in flight when it went down fail together, and count
@@ -472,9 +511,13 @@ class _Endpoint:
                 self._prober = None
 
     def give_up(self) -> BaseException:
+        """A new error for each caller that gives up."""
         with self._lock:
-            error = self._last_error
-        return error if error is not None else TimeoutError("the model server is down")
+            last = self._last_error
+        return ModelServerDown(
+            f"the model server didn't answer for {CONFIG.llm_retry_seconds}s"
+            + (f" ({last})" if last else "")
+        )
 
 
 class LMStudioClient:
@@ -607,7 +650,9 @@ class LMStudioClient:
         Either way the agent's requests say a picture wasn't shown."""
         model = model_override or await self.model_name()
         if has_pictures(messages):
-            messages = without_pictures(messages, self._picture_note(model, messages))
+            messages = without_pictures(messages, self._picture_note(model))
+            if (limit := self._picture_limits.get(model)) is not None:
+                messages = keep_newest_pictures(messages, limit, PICTURE_EARLIER)
         seq = self.scheduler.new_seq()
 
         async def send(msgs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -630,15 +675,12 @@ class LMStudioClient:
                 raise
             logger.warning("the model server refused a request with a picture: %s", e)
             urls = picture_urls(messages)
-            limit = _picture_limit(e, len(urls))
+            limit = _picture_limit(e)
             if limit is not None and len(urls) > limit:
-                # Too many in one request? Only the newest, then.
-                newest = set(urls[-limit:])
+                # Too many in one request: only the newest, then.
                 try:
                     result = await send(
-                        without_pictures(
-                            messages, lambda u: None if u in newest else PICTURE_EARLIER
-                        )
+                        keep_newest_pictures(messages, limit, PICTURE_EARLIER)
                     )
                 except APIStatusError:
                     pass  # not (only) the number: on to the pictures themselves
@@ -662,19 +704,12 @@ class LMStudioClient:
         known to refuse pictures."""
         return (model or self._model) not in self.no_pictures
 
-    def _picture_note(
-        self, model: str, messages: list[dict[str, Any]]
-    ) -> Callable[[str], str | None]:
-        limit = self._picture_limits.get(model)
-        newest = set(picture_urls(messages)[-limit:]) if limit else None
-
+    def _picture_note(self, model: str) -> Callable[[str], str | None]:
         def note(url: str) -> str | None:
             if model in self.no_pictures:
                 return PICTURE_NOT_SHOWN
             if picture_key(url) in self._bad_pictures:
                 return PICTURE_NOT_READ
-            if newest is not None and url not in newest:
-                return PICTURE_EARLIER
             return None
 
         return note
@@ -738,8 +773,9 @@ class LMStudioClient:
         except Exception as e:  # noqa: BLE001 -- can't tell: treat it as these pictures
             logger.warning("the picture check failed: %s", e)
         urls = picture_urls(messages)
-        suspects = {picture_key(u) for u in urls} - self._good_pictures
-        self._bad_pictures |= suspects or {picture_key(urls[-1])}
+        # The pictures no request has carried fine. (If every one has, none
+        # is blamed: one went through before, so it's readable.)
+        self._bad_pictures |= {picture_key(u) for u in urls} - self._good_pictures
 
     async def _chat(
         self,
@@ -800,8 +836,10 @@ class LMStudioClient:
             # Prompt and reply together must fit the window: vLLM and SGLang
             # refuse a request whose max_tokens doesn't (as "maximum
             # context length": force-compacted, and with a 32K window, no
-            # request went at all). The prompt's estimate is an upper bound.
-            prompt = count_tokens(messages) + count_tool_tokens(tools)
+            # request went at all). Estimated fairly (count_tokens' upper
+            # bound left a big Archivist request 1,024 tokens to reply in);
+            # a refusal that says the real size gets an exact limit (below).
+            prompt = (count_tokens(messages) + count_tool_tokens(tools)) * 3 // 4
             limit = min(limit, max(1024, CONFIG.ctx_window_tokens - prompt))
             # (OpenAI's own API wants the newer name; its reasoning models
             # refuse max_tokens.)
@@ -830,6 +868,10 @@ class LMStudioClient:
         deadline: float | None = None
         probe = object()
         attempt = 0
+        failed_at = 0.0
+        alone = 0
+        fitted = False
+        call_started = time.monotonic()
         pictures = has_pictures(messages)
         while True:
             wait = self.endpoint.wait_for(probe)
@@ -864,6 +906,18 @@ class LMStudioClient:
                 continue
             except BadRequestError as e:
                 self.endpoint.release(probe)
+                room = _room_for_reply(e)
+                key = (
+                    "max_completion_tokens"
+                    if "max_completion_tokens" in kwargs
+                    else "max_tokens"
+                )
+                if room is not None and 256 <= room < kwargs.get(key, 0) and not fitted:
+                    # The prompt fits; prompt + reply didn't: once more, with
+                    # the room the server says there is.
+                    kwargs[key] = room
+                    fitted = True
+                    continue
                 if "temperature" not in kwargs or not _refuses_temperature(e):
                     raise
                 # (OpenAI's reasoning models.) Without it, from now on.
@@ -875,6 +929,26 @@ class LMStudioClient:
                     # being down (chat() goes again without it).
                     self.endpoint.release(probe)
                     raise
+                if _out_of_quota(e):
+                    self.endpoint.release(probe)
+                    raise  # no waiting makes a quota come back
+                # The server answered with an error while others' calls went
+                # through (since this one began, or last failed): it's this
+                # request ("failed to parse input"), not the server. It
+                # doesn't mark the server down for everyone, and it stops
+                # after a few tries instead of the whole outage window.
+                if isinstance(e, APIStatusError) and (
+                    self.endpoint.last_success > (failed_at or call_started)
+                ):
+                    alone += 1
+                    self.endpoint.release(probe)
+                    if alone >= _ALONE_FAILURES:
+                        raise
+                    failed_at = time.monotonic()
+                    logger.warning("LLM call failed (this request only): %s", e)
+                    await asyncio.sleep(min(2.0**alone, 8.0))
+                    continue
+                failed_at = time.monotonic()
                 attempt += 1
                 self.endpoint.failed(probe, e)
                 logger.warning(

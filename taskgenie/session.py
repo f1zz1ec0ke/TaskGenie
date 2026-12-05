@@ -42,6 +42,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -223,6 +224,9 @@ class SessionData:
     # The CEO's message count when the pending turn began (its message
     # is appended there).
     pending_turn_at: int | None = None
+    # The CEO's compaction count when it began: a compaction during the
+    # turn moves its message.
+    pending_turn_compactions: int = 0
     # sha256 of the README.md TaskGenie last wrote into the project: the
     # next report replaces it only while it's unchanged (a README a worker
     # wrote is a deliverable).
@@ -307,14 +311,9 @@ class Session:
         files, where the runner can't reach them: move them to the work
         folder. Blocking (in a thread when a session is running)."""
         for name in ("scratch", "home"):
-            old, new = self.root_dir / name, self.work_dir / name
-            if not old.is_dir() or old.is_symlink():
-                continue
-            if new.is_dir() and not new.is_symlink() and not any(new.iterdir()):
-                new.rmdir()  # (made empty meanwhile: nothing to lose)
-            if not os.path.lexists(new):
-                new.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(old), str(new))
+            old = self.root_dir / name
+            if old.is_dir() and not old.is_symlink():
+                _move_tree(old, self.work_dir / name)
 
     @property
     def project_dir(self) -> Path:
@@ -1120,3 +1119,52 @@ def _fsync_dir(directory: Path) -> None:
             os.close(dir_fd)
     except OSError:
         pass
+
+
+def _move_tree(old: Path, new: Path) -> None:
+    """Copy `old` (TaskGenie's own data) into `new` (the work folder, which
+    agents' code can change meanwhile: written only through the work tools'
+    link-proof helpers) file by file, then remove it. Not a rename: they're
+    two volumes. What isn't a regular file (a pipe, a socket, a link) is
+    left out, said in the log; a file already there is kept (a move that
+    stopped half-way is finished next time); what can't be copied keeps
+    `old` for another try, and never stops the resume."""
+    from taskgenie.tools.work import _make_dirs, _route, _safe_open
+
+    failed = 0
+    for root, dirs, files, _fd in os.fwalk(old, follow_symlinks=False):
+        rel = Path(root).relative_to(old)
+        try:
+            _make_dirs(new / rel)
+        except OSError as e:
+            logger.warning(f"moving {old}: can't make {new / rel}: {e}")
+            failed += 1
+            dirs[:] = []
+            continue
+        for name in files:
+            src = Path(root) / name
+            dst = new / rel / name
+            try:
+                st = os.lstat(src)
+                if not stat.S_ISREG(st.st_mode):
+                    logger.info(f"moving {old}: left out {src} (not a regular file)")
+                    continue
+                _route(dst, new)  # (inside it)
+                try:
+                    out = _safe_open(dst, new, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                except FileExistsError:
+                    continue
+                try:
+                    with open(src, "rb") as f:
+                        while chunk := f.read(1 << 20):
+                            view = memoryview(chunk)
+                            while view:
+                                view = view[os.write(out, view) :]
+                    os.fchmod(out, stat.S_IMODE(st.st_mode))
+                finally:
+                    os.close(out)
+            except OSError as e:
+                logger.warning(f"moving {old}: can't copy {src}: {e}")
+                failed += 1
+    if not failed:
+        shutil.rmtree(old, ignore_errors=True)

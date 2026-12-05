@@ -40,7 +40,11 @@ start_docker() {
     fail "This needs Docker Compose v2 (the 'docker compose' command): update Docker."
 }
 
-running() { [ -n "$(docker compose ps --status running -q taskgenie 2>/dev/null)" ]; }
+# Running: all three of its containers (one down -- the runner, say --
+# and `start` starts it again).
+running() { [ "$(docker compose ps --status running -q taskgenie runner mcp 2>/dev/null | wc -l)" -eq 3 ]; }
+# Any of them running (stop stops what there is).
+any_running() { [ -n "$(docker compose ps --status running -q 2>/dev/null)" ]; }
 
 # The server's HTTP status for its model list (000: no answer), then its
 # models, one per line.
@@ -182,6 +186,11 @@ services:
         # EXTRA_APT: "ffmpeg imagemagick pandoc golang default-jdk-headless"
         # EXTRA_PIP: "scipy scikit-learn"
         # EXTRA_NPM: "vite eslint"
+  # What all agents' code together may use (the runner: snippets, builds,
+  # browsers). Defaults: 8g and 2048 processes.
+  # runner:
+  #   mem_limit: 16g
+  #   pids_limit: 4096
 EOF
 }
 
@@ -310,6 +319,9 @@ start_taskgenie() {
   else
     echo
     echo "Building and starting TaskGenie (the first build takes a few minutes)..."
+    # Made here, as you: one Docker made for the mount would be root's, and
+    # TaskGenie (uid 1000) couldn't start a session in it.
+    mkdir -p "$(projects_dir)"
     docker compose up -d --build || fail "docker compose couldn't start TaskGenie (see above)."
   fi
   open_ui
@@ -334,7 +346,7 @@ main() {
       open_ui 5 ;;
     logs) docker compose logs -f --tail 200 taskgenie ;;
     stop)
-      if docker_up && running; then
+      if docker_up && any_running; then
         docker compose stop
         echo "Stopped. Sessions are kept: ./start.sh starts it again (and resumes them from the UI)."
       else

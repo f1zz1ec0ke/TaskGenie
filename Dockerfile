@@ -104,11 +104,13 @@ RUN if [ "$WITH_NODE" = "true" ]; then \
       && npm cache clean --force; \
     fi
 
-# Nothing runs as root. (The volumes' folders belong to it: a volume takes
-# its owner from the image's folder.)
+# Nothing runs as root but the runner's and mcp's daemons (compose.yaml).
+# The volumes' folders: a volume takes its owner from the image's folder --
+# the sockets' are root's (agents' code can't replace a socket there).
 RUN useradd --create-home --uid 1000 taskgenie \
- && mkdir -p /data /work /run/taskgenie /projects /config \
- && chown taskgenie:taskgenie /data /work /run/taskgenie /projects
+ && mkdir -p /data /work /mcp /run/taskgenie /run/taskgenie-mcp /projects /config \
+ && chown taskgenie:taskgenie /data /work /mcp /projects \
+ && chmod 0755 /run/taskgenie /run/taskgenie-mcp
 
 COPY pyproject.toml README.md /tmp/taskgenie/
 COPY taskgenie /tmp/taskgenie/taskgenie
@@ -125,6 +127,8 @@ ENV TASKGENIE_BASE_URL=http://host.docker.internal:1234/v1 \
     TASKGENIE_DATA_DIR=/data/.taskgenie \
     TASKGENIE_WORK_DIR=/work \
     TASKGENIE_EXEC_SOCKET=/run/taskgenie/exec.sock \
+    TASKGENIE_MCP_SOCKET=/run/taskgenie-mcp/exec.sock \
+    TASKGENIE_MCP_HOME=/mcp \
     TASKGENIE_PROJECTS_DIR=/projects \
     TASKGENIE_MCP_CONFIG=/config/mcp.json \
     TASKGENIE_WEB_HOST=0.0.0.0 \

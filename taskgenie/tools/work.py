@@ -662,7 +662,10 @@ def replace_safe(
     the new file's (default 0644 after the umask)."""
     anchor, parts = _route(p, base)
     dir_fd = _open_dir(anchor, parts[:-1])
-    tmp = f".{parts[-1][:100]}.{uuid.uuid4().hex[:12]}.tg-tmp"
+    # (Cut by bytes: 100 characters of a CJK name are 300 bytes, past a
+    # file name's 255.)
+    stem = parts[-1].encode("utf-8")[:100].decode("utf-8", "ignore")
+    tmp = f".{stem}.{uuid.uuid4().hex[:12]}.tg-tmp"
     try:
         fd = os.open(
             tmp,
@@ -730,10 +733,16 @@ def _read_text_safe(p: Path, base: Path, limit: int | None = None) -> str:
         if limit is not None and (size := os.fstat(fd).st_size) > limit:
             raise _TooLargeError(errno.EFBIG, f"{size} bytes")
         chunks: list[bytes] = []
+        total = 0
         while True:
             chunk = os.read(fd, 1 << 16)
             if not chunk:
                 break
+            total += len(chunk)
+            # (A file that keeps growing -- a snippet still writing it --
+            # is cut off here too, not only by its size when opened.)
+            if limit is not None and total > limit:
+                raise _TooLargeError(errno.EFBIG, f"over {limit} bytes")
             chunks.append(chunk)
     finally:
         os.close(fd)
@@ -808,7 +817,7 @@ def _workspace_or_error(agent: Any) -> Path | str:
     if not getattr(agent, "workspace_dir", None):
         return "ERROR: workspace is not configured for this session"
     base = Path(agent.workspace_dir)
-    base.mkdir(parents=True, exist_ok=True)
+    _make_dirs(base)  # (never through a link: see _open_dir)
     return base
 
 
@@ -1574,7 +1583,7 @@ def _session_bin_dirs(home: Path) -> list[Path]:
     return [Path(scripts), home / ".npm-global" / "bin"]
 
 
-def _session_home_env(home: Path) -> dict[str, str]:
+def _session_home_env(home: Path, cache: Path | None = None) -> dict[str, str]:
     """A home of the session's own for its snippets: config, caches, temp,
     Python's user base, npm's global folder. A `pip install` (falling back
     to --user: the system site-packages isn't writable), an `npm -g` or a
@@ -1593,9 +1602,9 @@ def _session_home_env(home: Path) -> dict[str, str]:
         # Downloads are kept for every session: a package fetched once
         # installs from here next time (the caches are made for concurrent
         # use).
-        "PIP_CACHE_DIR": CONFIG.cache_dir / "pip",
-        "npm_config_cache": CONFIG.cache_dir / "npm",
-        "UV_CACHE_DIR": CONFIG.cache_dir / "uv",
+        "PIP_CACHE_DIR": (cache or CONFIG.cache_dir) / "pip",
+        "npm_config_cache": (cache or CONFIG.cache_dir) / "npm",
+        "UV_CACHE_DIR": (cache or CONFIG.cache_dir) / "uv",
     }
     return {k: str(v) for k, v in env.items()}
 
@@ -1642,7 +1651,9 @@ async def _run_subprocess(
     argv = _resolve_argv(language, code)
     if argv is None:
         return f"[{label} error] no interpreter found for language={language!r}"
-    if len(code) > _ARGV_CODE_LIMIT:
+    # (In bytes: Linux's limit is on one argument's bytes, and 50,000
+    # characters of Chinese are 150,000.)
+    if len(code.encode("utf-8")) > _ARGV_CODE_LIMIT:
         # In the agent's scratch (never the workspace: not a deliverable).
         ext = ".py" if language == "python" else ".sh"
         base = Path(agent.scratch_dir)
@@ -1672,7 +1683,9 @@ def _remove_safe(p: Path, base: Path) -> None:
         os.close(dir_fd)
 
 
-def runner_argv(cwd: str, argv: list[str], home: Path | None = None) -> list[str]:
+def runner_argv(
+    cwd: str, argv: list[str], home: Path | None = None, *, socket: str | None = None
+) -> list[str]:
     """The command that runs `argv` in the runner (taskgenie/execd.py) from
     here, in `cwd` there: started like any program, it passes its stdin,
     stdout, stderr and environment on, and exits as the process did.
@@ -1687,7 +1700,7 @@ def runner_argv(cwd: str, argv: list[str], home: Path | None = None) -> list[str
         execd.__file__,
         "run",
         "--socket",
-        CONFIG.exec_socket,
+        socket or CONFIG.exec_socket,
         "--cwd",
         cwd,
         *(["--home", str(home)] if home is not None else []),

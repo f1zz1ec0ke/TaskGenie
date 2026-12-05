@@ -183,8 +183,13 @@ class SlotScheduler:
             if any(t.priority for t in self._waiting):
                 return False  # leads first
             if worker_slots_full:
-                # An idle reserved slot, one narration at a time.
-                return not any(t.borrowed for t in self._running)
+                # An idle reserved slot, one narration at a time -- and only
+                # while another stays free for a lead (with one reserved
+                # slot, 4-7 slots, the narration took it).
+                reserved_free = self.reserved - (
+                    len(self._running) - self._worker_side()
+                )
+                return reserved_free >= 2 and not any(t.borrowed for t in self._running)
             return ticket.patience_over() or not any(
                 t.lane != "background" for t in self._waiting
             )

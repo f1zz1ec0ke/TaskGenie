@@ -74,8 +74,15 @@ function Start-DockerIfNeeded {
 }
 
 function Test-Running {
-    $id = docker compose ps --status running -q taskgenie 2>$null
-    return [bool]$id
+    # All three of its containers (one down -- the runner, say -- and start
+    # starts it again).
+    $ids = @(docker compose ps --status running -q taskgenie runner mcp 2>$null)
+    return ($ids.Count -eq 3)
+}
+
+function Test-AnyRunning {
+    $ids = @(docker compose ps --status running -q 2>$null)
+    return ($ids.Count -gt 0)
 }
 
 function Get-Models([string]$Url, [string]$Key) {
@@ -208,6 +215,11 @@ services:
         # EXTRA_APT: "ffmpeg imagemagick pandoc golang default-jdk-headless"
         # EXTRA_PIP: "scipy scikit-learn"
         # EXTRA_NPM: "vite eslint"
+  # What all agents' code together may use (the runner: snippets, builds,
+  # browsers). Defaults: 8g and 2048 processes.
+  # runner:
+  #   mem_limit: 16g
+  #   pids_limit: 4096
 
 "@
 }
@@ -323,6 +335,7 @@ function Start-TaskGenie([bool]$Rebuild) {
     } else {
         Write-Host ""
         Write-Host "Building and starting TaskGenie (the first build takes a few minutes)..."
+        New-Item -ItemType Directory -Force -Path (Get-ProjectsDir) | Out-Null
         docker compose up -d --build
         if ($LASTEXITCODE -ne 0) { Fail "docker compose couldn't start TaskGenie (see above)." }
     }
@@ -345,7 +358,7 @@ switch ($Action) {
     }
     "logs" { docker compose logs -f --tail 200 taskgenie }
     "stop" {
-        if (-not (Test-DockerUp) -or -not (Test-Running)) {
+        if (-not (Test-DockerUp) -or -not (Test-AnyRunning)) {
             Write-Host "TaskGenie isn't running."
         } else {
             docker compose stop

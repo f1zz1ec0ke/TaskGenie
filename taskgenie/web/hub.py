@@ -53,6 +53,9 @@ CHECKPOINT_EVERY_BYTES = 4 * 1024 * 1024
 CHECKPOINT_INTERVAL = 60.0
 # Most often the model queue is pushed to browsers (seconds).
 SCHED_INTERVAL = 1.0
+# Commands handled one after another, in the order sent (what the tab shows
+# depends on their order); the rest each run on their own.
+_IN_ORDER = frozenset({"watch", "watch_session", "hello"})
 
 
 def coalesce_deltas(deltas: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -562,6 +565,7 @@ class WebHub:
         self.conns.add(conn)
         conn.writer = asyncio.create_task(conn.write_loop(), name="web-writer")
         conn.send(self._snapshot_for(conn, self.snapshot_message(conn.session_id)))
+        commands: set[asyncio.Task[None]] = set()
         try:
             async for raw in ws:
                 if raw.type != web.WSMsgType.TEXT:
@@ -572,38 +576,48 @@ class WebHub:
                     continue
                 if not isinstance(msg, dict):
                     continue
-                req_id = msg.get("id")
-                try:
-                    result = await self.handle(conn, msg)
-                    if req_id is not None:
-                        conn.send(
-                            {"t": "ack", "id": req_id, "ok": True, **(result or {})}
-                        )
-                except CommandError as e:
-                    if req_id is not None:
-                        conn.send(
-                            {"t": "ack", "id": req_id, "ok": False, "error": str(e)}
-                        )
-                except Exception as e:  # a malformed command ("project": 5) is that command's error, not the connection's end
-                    logger.warning(
-                        "browser command %r failed", msg.get("t"), exc_info=True
-                    )
-                    if req_id is not None:
-                        conn.send(
-                            {
-                                "t": "ack",
-                                "id": req_id,
-                                "ok": False,
-                                "error": f"{type(e).__name__}: {e}",
-                            }
-                        )
+                if msg.get("t") in _IN_ORDER:
+                    await self._command(conn, msg)
+                else:
+                    # In a task of its own: a Stop of a big session (its
+                    # saves) held up everything else this tab sent meanwhile
+                    # -- an answer to another session's question, say.
+                    task = asyncio.create_task(self._command(conn, msg))
+                    commands.add(task)
+                    task.add_done_callback(commands.discard)
         finally:
+            for task in list(commands):
+                task.cancel()
             self.conns.discard(conn)
             if conn.writer is not None:
                 conn.writer.cancel()
                 await asyncio.gather(conn.writer, return_exceptions=True)
 
     # -- commands ------------------------------------------------------------------
+
+    async def _command(self, conn: Connection, msg: dict[str, Any]) -> None:
+        """Handle one command and acknowledge it (by its id)."""
+        req_id = msg.get("id")
+        try:
+            result = await self.handle(conn, msg)
+            if req_id is not None:
+                conn.send({"t": "ack", "id": req_id, "ok": True, **(result or {})})
+        except CommandError as e:
+            if req_id is not None:
+                conn.send({"t": "ack", "id": req_id, "ok": False, "error": str(e)})
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # a malformed command ("project": 5) is that command's error, not the connection's end
+            logger.warning("browser command %r failed", msg.get("t"), exc_info=True)
+            if req_id is not None:
+                conn.send(
+                    {
+                        "t": "ack",
+                        "id": req_id,
+                        "ok": False,
+                        "error": f"{type(e).__name__}: {e}",
+                    }
+                )
 
     async def handle(
         self, conn: Connection, msg: dict[str, Any]
@@ -676,6 +690,12 @@ class WebHub:
         if kind == "start_session":
             self._require_serve()
             task = _text(msg.get("task"), "Describe the task first.")
+            if len(task) > MAX_MESSAGE_CHARS:
+                # (As a message: it's sent again to every browser with each
+                # change to the sessions.)
+                raise CommandError(
+                    f"A task is limited to {MAX_MESSAGE_CHARS:,} characters."
+                )
             project = (msg.get("project") or "").strip() or None
             try:
                 active = self.manager.start_new(task, project=project)

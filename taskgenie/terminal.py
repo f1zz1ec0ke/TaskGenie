@@ -283,13 +283,22 @@ def print_report(console: Console, report: str) -> None:
     )
 
 
+_TERMINAL_FILES = 200
+
+
 def print_workspace(console: Console, project_dir: Path) -> None:
     if not project_dir.exists():
         return
-    from taskgenie.tools.work import is_link, walk_files
+    from taskgenie.tools.work import _UNLISTED_DIRS, is_link, walk_files
 
+    # Not node_modules & co. (in Docker this is the container's log: tens of
+    # thousands of lines after every turn), and at most a screenful or two.
     files: list[tuple[Path, int]] = []
-    for p in walk_files(project_dir):
+    more = 0
+    for p in walk_files(project_dir, skip_dirs=_UNLISTED_DIRS):
+        if len(files) >= _TERMINAL_FILES:
+            more += 1
+            continue
         try:
             st = p.lstat()  # (gone meanwhile -- a snippet's temp file: skipped)
         except OSError:
@@ -304,6 +313,8 @@ def print_workspace(console: Console, project_dir: Path) -> None:
     for p, size in files:
         body.append(f"\n  {clean(p.relative_to(project_dir))}", style="cyan")
         body.append(f"  ({size} bytes)", style="dim")
+    if more:
+        body.append(f"\n  ... and {more:,} more", style="dim")
     console.print(
         Panel(body, title=f"Deliverables ({len(files)} files)", border_style="green")
     )

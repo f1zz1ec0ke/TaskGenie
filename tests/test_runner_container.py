@@ -110,7 +110,7 @@ def test_the_runner_runs_and_ends_everything() -> None:
     r = _client("cat", "/proc/self/oom_score_adj")
     assert r.stdout.strip() == "1000", r  # out of memory: snippets go first
     r = _client("no-such-program-xyz")
-    assert r.returncode == 127 and "not found" in r.stderr, r
+    assert r.returncode == 127 and "No such file" in r.stderr, r
     print("[the_runner_runs_and_ends_everything] OK")
 
 
@@ -173,11 +173,16 @@ class _Agent:
 
 
 def _agent() -> _Agent:
+    """An agent laid out as in production: its scratch in the work folder,
+    its workspace in the projects folder -- the trusted roots every open
+    starts from."""
+    from taskgenie.session import _projects_root
+
     org = current_org()
     root = Path(tempfile.mkdtemp())
     org.scratch_root = str(CONFIG.work_dir / root.name / "scratch")
-    org.workspace_root = str(root / "ws")
-    Path(org.workspace_root).mkdir()
+    org.workspace_root = str(_projects_root() / root.name)
+    Path(org.workspace_root).mkdir(parents=True)
     return _Agent(work.scratch_for("Dev-1", org.scratch_root), org.workspace_root)
 
 
@@ -188,12 +193,12 @@ def test_a_snippet_runs_in_the_runner() -> None:
             a,
             {
                 "language": "shell",
-                "code": 'echo "mark=${TASKGENIE_SNIPPET:+set} home=$HOME"; pwd',
+                "code": 'echo "home=$HOME"; pwd',
             },
         )
     )
     home = work.session_home(a)
-    assert "exit_code=0" in out and "mark=set" in out and f"home={home}" in out, out
+    assert "exit_code=0" in out and f"home={home}" in out, out
     assert a.scratch_dir in out, out
     assert (home / "tmp").is_dir() and (home / ".npm-global" / "bin").is_dir()
     # A long snippet goes by file, which is removed after.
@@ -233,6 +238,11 @@ def test_the_client_imports_nothing_agents_wrote() -> None:
 
 
 def test_mcp_servers_run_in_the_runner() -> None:
+    """An MCP server starts through its runner (under a run's supervisor),
+    with a home and `env` of its own; when its connection goes (the mcp
+    container restarted, the server died), the next call connects again."""
+    import signal as _signal
+
     from taskgenie.mcp_client import MCPClient
 
     folder = Path(tempfile.mkdtemp())
@@ -243,7 +253,8 @@ def test_mcp_servers_run_in_the_runner() -> None:
         "app = FastMCP('where')\n"
         "@app.tool()\n"
         "def where_am_i() -> str:\n"
-        "    return f\"mark={bool(os.environ.get('TASKGENIE_SNIPPET'))} home={os.environ['HOME']} x={os.environ.get('X')}\"\n"
+        "    parent = open(f'/proc/{os.getppid()}/cmdline').read().replace(chr(0), ' ')\n"
+        "    return f\"pid={os.getpid()} parent={parent} home={os.environ['HOME']} x={os.environ.get('X')}\"\n"
         "app.run()\n"
     )
     config = folder / "mcp.json"
@@ -261,20 +272,24 @@ def test_mcp_servers_run_in_the_runner() -> None:
         )
     )
 
-    async def go() -> str:
+    async def go() -> tuple[str, str]:
         client = await MCPClient.from_config(config)
         try:
             assert client.connect_errors == {}, client.connect_errors
             assert "where_am_i" in client.registered_tools
-            return await client._call_on_own_loop("where", "where_am_i", {})
+            first = await client._call_on_own_loop("where", "where_am_i", {})
+            pid = int(first.split("pid=", 1)[1].split()[0])
+            os.kill(pid, _signal.SIGKILL)  # the server dies
+            await asyncio.sleep(0.5)
+            second = await client._call_on_own_loop("where", "where_am_i", {})
+            return first, second
         finally:
             await client.close()
 
-    out = asyncio.run(go())
-    assert "mark=True" in out and f"home={CONFIG.work_dir / 'mcp' / 'where'}" in out, (
-        out
-    )
-    assert "x=1" in out, out
+    first, second = asyncio.run(go())
+    assert "supervise" in first, first  # under a run's supervisor
+    assert f"home={CONFIG.mcp_home / 'where'}" in first and "x=1" in first, first
+    assert second.startswith("pid=") and second != first, ("reconnected", second)
     print("[mcp_servers_run_in_the_runner] OK")
 
 
@@ -436,8 +451,94 @@ def test_docker_stop_saves_the_session(tmp_path: Path) -> None:
     print("[docker_stop_saves_the_session] OK")
 
 
+def test_nothing_escapes_the_run() -> None:
+    """Everything a run starts stays its supervisor's descendant (a
+    subreaper): what starts a new session with an empty environment (found
+    neither by its process group nor by a marker before), and a fork loop
+    racing the kill, end with the run."""
+    r = _client(
+        "sh", "-c", "setsid env -i /bin/sleep 331 >/dev/null 2>&1 </dev/null & echo up"
+    )
+    assert r.returncode == 0 and "stopped" in r.stderr, r
+    assert not _running("sleep 331"), "an empty-environment escapee outlived the run"
+    loop = (
+        "setsid sh -c 'while :; do setsid sleep 332 >/dev/null 2>&1 </dev/null & "
+        "done' >/dev/null 2>&1 </dev/null & sleep 1; echo up"
+    )
+    r = _client("sh", "-c", loop)
+    assert r.returncode == 0, r
+    time.sleep(0.5)
+    assert not _running("sleep 332"), "a fork loop left processes behind"
+    print("[nothing_escapes_the_run] OK")
+
+
+def test_killed_by_sigkill_says_so() -> None:
+    """The out-of-memory killer's SIGKILL came back as exit 1 and a
+    traceback (the client couldn't re-raise SIGKILL on itself)."""
+    r = _client("sh", "-c", "kill -KILL $$")
+    assert r.returncode == -signal.SIGKILL, r
+    assert "Traceback" not in r.stderr and "out of memory" in r.stderr, r.stderr
+    print("[killed_by_sigkill_says_so] OK")
+
+
+def test_malformed_requests_dont_leak() -> None:
+    for raw in (b"{not json\n", b"\xff\xfe\n", b"[" * 100_000 + b"\n"):
+        with execd._connect(RUNNER_SOCKET) as sock:
+            r, w = os.pipe()
+            try:
+                import socket as _socket
+
+                _socket.send_fds(sock, [raw], [r, w, w])
+            finally:
+                os.close(r)
+                os.close(w)
+            reply = next(execd._replies(sock))
+        assert "error" in reply, reply
+    assert execd.ping(RUNNER_SOCKET) is None, "the runner still answers"
+    print("[malformed_requests_dont_leak] OK")
+
+
+def test_runs_cant_touch_the_daemon() -> None:
+    """In the container the daemon is root and runs runs as uid 1000: a run
+    can't replace its socket (the folder is root's) or signal it."""
+    from tests import RUNNER_AS_ROOT
+
+    if not RUNNER_AS_ROOT:
+        print("[runs_cant_touch_the_daemon] skipped (the runner isn't root here)")
+        return
+    folder = os.path.dirname(RUNNER_SOCKET)
+    code = (
+        "import os, signal, sys\n"
+        f"print('uid', os.getuid())\n"
+        "try:\n"
+        f"    os.unlink({RUNNER_SOCKET!r}); print('UNLINKED')\n"
+        "except OSError as e:\n"
+        "    print('unlink refused', e.errno)\n"
+        "import subprocess\n"
+        # (Root's processes only: the pattern is in this one's command line.)
+        "pids = [int(p) for p in subprocess.run(['pgrep', '-u', '0', '-f', 'execd.py serve'], capture_output=True, text=True).stdout.split()]\n"
+        "print('daemons', len(pids))\n"
+        "for pid in pids:\n"
+        "    try:\n"
+        "        os.kill(pid, signal.SIGKILL); print('KILLED', pid)\n"
+        "    except OSError as e:\n"
+        "        print('kill refused', e.errno)\n"
+    )
+    r = _client(sys.executable, "-c", code)
+    assert "uid 1000" in r.stdout and "unlink refused" in r.stdout, r
+    assert "daemons 0" not in r.stdout and "kill refused" in r.stdout, r
+    assert "UNLINKED" not in r.stdout and "KILLED" not in r.stdout, r
+    assert os.path.exists(RUNNER_SOCKET) and execd.ping(RUNNER_SOCKET) is None
+    assert os.stat(folder).st_uid == 0
+    print("[runs_cant_touch_the_daemon] OK")
+
+
 def main() -> int:
     test_the_runner_runs_and_ends_everything()
+    test_nothing_escapes_the_run()
+    test_killed_by_sigkill_says_so()
+    test_malformed_requests_dont_leak()
+    test_runs_cant_touch_the_daemon()
     test_without_a_runner_nothing_runs()
     test_the_runner_refuses_bad_requests()
     test_a_snippet_runs_in_the_runner()

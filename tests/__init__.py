@@ -17,7 +17,9 @@ in CI. Set up before taskgenie.config is imported:
   `.taskgenie/` may be someone's live sessions). Temp dirs the tests make
   go under it too, and it's removed when the run exits.
 - A runner (taskgenie/execd.py) of the tests' own, which agents' code in the
-  tests runs in: started from this checkout's execd.py, stopped at exit.
+  tests runs in: started from this checkout's execd.py, stopped at exit. Run
+  as root (with the runner's capabilities), it's started as root, as in
+  compose.yaml, and the tests go on as the image's user (uid 1000).
 """
 
 import atexit
@@ -27,6 +29,39 @@ import subprocess
 import sys
 import tempfile
 import time
+
+_EXECD = os.path.join(
+    os.path.dirname(os.path.dirname(__file__)), "taskgenie", "execd.py"
+)
+
+
+def _start_runner(socket_path: str) -> subprocess.Popen[bytes]:
+    runner = subprocess.Popen(  # this checkout's own runner
+        [sys.executable, _EXECD, "serve", "--socket", socket_path],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    for _ in range(200):
+        if os.path.exists(socket_path):
+            break
+        time.sleep(0.02)
+    return runner
+
+
+# Run as root (in the image, with the runner's capabilities: README,
+# Development): the runner starts as root, as compose.yaml has it -- its
+# socket in a folder of root's -- and the tests go on as the image's user.
+RUNNER_AS_ROOT = sys.platform == "linux" and os.geteuid() == 0
+if RUNNER_AS_ROOT:
+    _socket_dir = tempfile.mkdtemp(prefix="taskgenie-tests-runner-")
+    os.chmod(_socket_dir, 0o755)
+    RUNNER_SOCKET = os.path.join(_socket_dir, "exec.sock")
+    _start_runner(RUNNER_SOCKET)  # (it ends with the container)
+    os.setgroups([])
+    os.setgid(1000)
+    os.setuid(1000)
+    os.environ["HOME"] = "/home/taskgenie"
 
 for _key in [k for k in os.environ if k.startswith("TASKGENIE_")]:
     del os.environ[_key]
@@ -42,20 +77,8 @@ os.makedirs(os.path.join(_scratch, "tmp"), exist_ok=True)
 tempfile.tempdir = os.path.join(_scratch, "tmp")
 atexit.register(shutil.rmtree, _scratch, ignore_errors=True)
 
-RUNNER_SOCKET = os.path.join(_scratch, "runner", "exec.sock")
-_EXECD = os.path.join(
-    os.path.dirname(os.path.dirname(__file__)), "taskgenie", "execd.py"
-)
 if sys.platform == "linux":
-    _runner = subprocess.Popen(  # this checkout's own runner
-        [sys.executable, _EXECD, "serve", "--socket", RUNNER_SOCKET],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    atexit.register(_runner.kill)
-    for _ in range(200):
-        if os.path.exists(RUNNER_SOCKET):
-            break
-        time.sleep(0.02)
+    if not RUNNER_AS_ROOT:
+        RUNNER_SOCKET = os.path.join(_scratch, "runner", "exec.sock")
+        atexit.register(_start_runner(RUNNER_SOCKET).kill)
     os.environ["TASKGENIE_EXEC_SOCKET"] = RUNNER_SOCKET

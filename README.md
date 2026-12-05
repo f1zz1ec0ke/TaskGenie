@@ -296,6 +296,7 @@ full list with comments. Key vars:
 | `TASKGENIE_MEMORY` | `4g` | TaskGenie's own container's memory limit |
 | `TASKGENIE_EXEC_ENV_PASSTHROUGH` | (none) | Names of variables (comma-separated) passed on to agents' code, e.g. an API key their deliverable needs. Nothing else of TaskGenie's environment is |
 | `TASKGENIE_EXEC_SOCKET`, `TASKGENIE_WORK_DIR` | set by compose.yaml | The runner's socket, and the folder TaskGenie shares with it |
+| `TASKGENIE_MCP_SOCKET`, `TASKGENIE_MCP_HOME` | set by compose.yaml | The mcp container's socket, and where MCP servers' homes are in it |
 | `TASKGENIE_VISION` | `true` | The model takes pictures: agents get `view_image`, and a screenshot, chart or piece of art comes back as the tool's result for them to look at (the History tab shows it too). Set `false` for a text-only model. (If the server refuses a request with a picture anyway, TaskGenie sends it again without, sends no picture after that, and `view_image` tells agents so.) |
 | `TASKGENIE_EXEC_BROWSER` | the image's | Snippets can run a headless browser (Python Playwright + Chromium): workers are told to test web pages in it. The image built with `WITH_BROWSER=true` sets it |
 | `TASKGENIE_EXEC_CONCURRENCY` | CPUs, 2..8 | Snippets running at once, across all sessions (more wait their turn) |
@@ -330,27 +331,36 @@ a model that's simply wrong, gets to run code. Managers and the CEO can't
 run code themselves, but they can hire a worker and tell it what to run.
 
 So that code never runs on your machine, and never beside TaskGenie
-itself. TaskGenie runs in two containers (compose.yaml), from one image:
+itself. TaskGenie runs in three containers (compose.yaml), from one image:
 
 - **taskgenie** -- the agents, the web UI and your sessions (the
   `taskgenie-data` volume). It never runs code its agents wrote.
-- **runner** -- where agents' code and MCP servers run
-  (`taskgenie/execd.py`). It shares only two folders with TaskGenie: the
-  projects folder (deliverables: `./TaskGenie-projects`, or
-  `TASKGENIE_PROJECTS_HOST_DIR`) and the work folder (agents' scratch, the
-  sessions' homes, download caches). Not TaskGenie's data (sessions, the
-  web token), its settings (your model server's key: of `.env` it gets
-  nothing, only names in `TASKGENIE_EXEC_ENV_PASSTHROUGH`), its processes
-  or its network.
+- **runner** -- where agents' code runs (`taskgenie/execd.py`). It shares
+  only two folders with TaskGenie: the projects folder (deliverables:
+  `./TaskGenie-projects`, or `TASKGENIE_PROJECTS_HOST_DIR`) and the work
+  folder (agents' scratch, the sessions' homes, download caches). Not
+  TaskGenie's data (sessions, the web token), its settings (your model
+  server's key: of `.env` it gets nothing, only names in
+  `TASKGENIE_EXEC_ENV_PASSTHROUGH`), its processes or its network.
+- **mcp** -- where MCP servers run, the same way but apart from agents'
+  code: their keys (`mcp.json`'s `env`), processes, pipes and homes are out
+  of its reach.
 
-Both run unprivileged, with a read-only system, no capabilities and
-`no-new-privileges`. What all agents' code together may use is the
-runner's limit (`TASKGENIE_RUNNER_MEMORY`, `TASKGENIE_RUNNER_PIDS`): a
-runaway snippet -- a fork bomb, a swarm of browsers -- hits that, not
-TaskGenie, and the kernel's out-of-memory killer takes snippets first.
-Nothing a snippet starts outlives the call: when it ends (or times out, or
-its agent is stopped) the runner kills its process group and anything that
-left it, and says so if something was still running.
+Everything there runs unprivileged (TaskGenie's uid 1000), with a
+read-only system, no capabilities and `no-new-privileges` -- except the
+runner's and mcp's own daemons: root, with only the capabilities to switch
+users and to kill, so agents' code can't signal or trace them, or replace
+the socket TaskGenie reaches them through (its folder is root's).
+
+What all agents' code together may use is the runner's limit
+(`TASKGENIE_RUNNER_MEMORY`, `TASKGENIE_RUNNER_PIDS`): a runaway snippet --
+a fork bomb, a swarm of browsers -- hits that, not TaskGenie, and the
+kernel's out-of-memory killer takes snippets first (and the agent is told
+its snippet was killed for memory). Nothing a snippet starts outlives the
+call: each run has a supervisor that everything it starts stays under --
+even what daemonizes, starts a new session or clears its environment --
+and when the run ends (or times out, or its agent is stopped) it's all
+killed, and the agent told if something was still running.
 `TASKGENIE_EXEC_CONCURRENCY` limits how many run at once. If the runner
 isn't up, nothing runs -- never anywhere else instead.
 
@@ -375,18 +385,20 @@ browser). Workers are told what's installed; what they `pip install` or
 `npm install` stays for the session, and downloads are cached for every
 session. A commit an agent makes carries its name.
 
-MCP servers run in the runner too: mount your `mcp.json` at
+MCP servers run in the mcp container: mount your `mcp.json` at
 `/config/mcp.json` in the taskgenie service (see compose.yaml; `npx`
-servers need node). Each gets a home of its own in the work folder and its
-`env`. A server that fetches or searches the web is still a way for data
-to leave. Pin versions rather than letting `npx -y` / `uvx` fetch the
-latest at every start.
+servers need node). Each gets a home and a download cache of its own
+there, and its `env`; if the container restarts, TaskGenie connects again
+at the next call. They see the projects folder, like agents' code. A
+server that fetches or searches the web is still a way for data to leave.
+Pin versions rather than letting `npx -y` / `uvx` fetch the latest at
+every start.
 
 *What's still exposed:* the projects folder (an agent can wreck or poison
 the deliverables: treat them as untrusted code until you've read them),
-other sessions (every session's agents' code runs in the one runner, which
-sees every project and scratch folder), other agents (through what they
-read), and the network: the runner reaches the internet, and through it
+other sessions (every session's agents' code runs in the one runner as one
+user: it sees every project and scratch folder, and other sessions'
+running snippets), other agents (through what they read), and the network: the runner reaches the internet, and through it
 whatever your machine can (your LAN, your model server). Escaping a
 container takes a container or kernel exploit. Keep secrets TaskGenie
 doesn't need out of its `.env`.
@@ -410,10 +422,14 @@ module is a script; they start a runner of their own. From a checkout, in
 the image (built with the browser, for the web smoke test):
 
 ```bash
-docker compose run --rm --no-deps -v "$PWD:/src:ro" -w /src \
-  --entrypoint python taskgenie -m tests.test_runner_container
-docker compose run --rm --no-deps -v "$PWD:/src:ro" -w /src \
-  --entrypoint python taskgenie scripts/web_smoke.py
+docker compose build taskgenie
+docker run --rm -v "$PWD:/src:ro" -w /src --entrypoint python taskgenie -m tests.test_runner_container
+docker run --rm -v "$PWD:/src:ro" -w /src --entrypoint python taskgenie scripts/web_smoke.py
+# The runner as compose runs it (root, with only its capabilities; the
+# tests drop to uid 1000 after starting it):
+docker run --rm --user 0 --cap-drop ALL --cap-add SETUID --cap-add SETGID \
+  --cap-add KILL -v "$PWD:/src:ro" -w /src --entrypoint python taskgenie \
+  -m tests.test_runner_container
 ```
 
 CI runs them on Linux (`.github/workflows/ci.yml`), with ruff, mypy and

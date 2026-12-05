@@ -108,7 +108,8 @@ async def _main(
             except asyncio.CancelledError:
                 console.print("[yellow]stopping[/]")
                 code = await manager.shutdown()
-                return 130 if code is None else code
+                # (143: stopped by `docker stop`, as in run mode.)
+                return (143 if _TERMINATED else 130) if code is None else code
             return 0  # unreachable
 
         try:

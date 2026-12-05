@@ -51,6 +51,13 @@ jobs:
       - run: >-
           docker run --rm -v "$PWD:/src:ro" -w /src -e PYTHONDONTWRITEBYTECODE=1
           --entrypoint python taskgenie -m tests.test_runner_container
+      # The runner as compose runs it: root with only its capabilities, runs
+      # as uid 1000 (the tests drop to it after starting it).
+      - run: >-
+          docker run --rm --user 0 --cap-drop ALL --cap-add SETUID --cap-add SETGID
+          --cap-add KILL --security-opt no-new-privileges:true
+          -v "$PWD:/src:ro" -w /src -e PYTHONDONTWRITEBYTECODE=1
+          --entrypoint python taskgenie -m tests.test_runner_container
 
   # The web UI in a real browser: a whole session against the scripted model
   # (scripts/demo_llm.py), desktop and phone layouts, no console errors.

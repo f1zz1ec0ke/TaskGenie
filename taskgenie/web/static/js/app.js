@@ -814,7 +814,7 @@ function Message({ m, i, aid }) {
     ${text && html`<div class="pre">${long && !open ? clip(text, 900) : text}</div>`}
     ${long && html`<button class="link small" onClick=${() => setOpen(!open)}>${open ? "Show less" : `Show all (${fmtCount(text.length)} chars)`}</button>`}
     ${images.map((u) => html`<${PictureImg} url=${u} />`)}
-    ${pictures.map((p) => html`<${Picture} aid=${aid} part=${p} />`)}
+    ${pictures.map((p) => html`<${Picture} key=${p.id || p.n} aid=${aid} part=${p} />`)}
     ${m.tool_calls?.map((tc) => html`<div class="toolcall"><div class="tc-name">${tc.function?.name}</div><div class="pre mono small">${clip(prettyArgs(tc.function?.arguments || ""), 4000)}</div></div>`)}
   </div>`;
 }

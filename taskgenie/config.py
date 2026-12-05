@@ -30,11 +30,21 @@ def _env_float(key: str, default: float) -> float:
     return float(raw) if raw else default
 
 
+_TRUE = frozenset({"1", "true", "yes", "y", "on", "enabled"})
+_FALSE = frozenset({"0", "false", "no", "n", "off", "disabled", ""})
+
+
 def _env_bool(key: str, default: bool) -> bool:
     raw = os.environ.get(key)
     if raw is None:
         return default
-    return raw.strip().lower() in ("1", "true", "yes")
+    value = raw.strip().lower()
+    if value in _TRUE:
+        return True
+    if value in _FALSE:
+        return False
+    # ("on" read as false turned vision off, silently.)
+    raise ValueError(f"{key}={raw!r}: expected true or false")
 
 
 def _resolve_api_key() -> str:
@@ -122,6 +132,11 @@ class Config:
     # run only there, in a container of their own. compose.yaml sets it;
     # without it nothing an agent wrote runs.
     exec_socket: str = _env("TASKGENIE_EXEC_SOCKET", "")
+    # MCP servers' runner (compose.yaml's mcp service: apart from agents'
+    # code), and the folder their homes are in, there. Default: the
+    # agents' runner, and the work folder.
+    mcp_socket_setting: str = _env("TASKGENIE_MCP_SOCKET", "")
+    mcp_home_setting: str = _env("TASKGENIE_MCP_HOME", "")
     # Snippets can run a real headless browser (Python Playwright with
     # Chromium): workers are told to test web pages in it. The container
     # image built with WITH_BROWSER=true sets it.
@@ -290,6 +305,14 @@ class Config:
     @property
     def work_dir(self) -> Path:
         return Path(self.work_dir_setting or Path(self.data_dir) / "work")
+
+    @property
+    def mcp_socket(self) -> str:
+        return self.mcp_socket_setting or self.exec_socket
+
+    @property
+    def mcp_home(self) -> Path:
+        return Path(self.mcp_home_setting or self.work_dir / "mcp")
 
     @property
     def cache_dir(self) -> Path:

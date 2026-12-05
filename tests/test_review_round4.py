@@ -76,7 +76,9 @@ async def test_the_reply_fits_the_window() -> None:
     try:
         client = _client(create)
         await client.chat([{"role": "user", "content": "x" * 30_000}])  # ~10K tokens
-        assert 1024 <= sent[0]["max_tokens"] <= 32768 - 10_000, sent[0]["max_tokens"]
+        # (A fair estimate of the prompt -- 30,000 characters, ~7,500 tokens;
+        # a server that says the real size gets an exact limit: round 5.)
+        assert 1024 <= sent[0]["max_tokens"] <= 32768 - 7_000, sent[0]["max_tokens"]
         await client.chat([{"role": "user", "content": "short"}])
         assert sent[1]["max_tokens"] > 30_000, sent[1]["max_tokens"]
     finally:
