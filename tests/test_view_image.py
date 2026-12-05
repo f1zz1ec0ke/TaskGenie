@@ -428,10 +428,13 @@ async def test_retries_count_from_the_first_failure() -> None:
             usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
         )
 
-    saved = (CONFIG.llm_retry_seconds, CONFIG.max_concurrent_llm)
+    saved = (CONFIG.llm_retry_seconds, CONFIG.max_concurrent_llm, CONFIG.priority_slots)
     # A window longer than the first backoff (~2 s), shorter than the wait.
     object.__setattr__(CONFIG, "llm_retry_seconds", 4)
     object.__setattr__(CONFIG, "max_concurrent_llm", 1)
+    # (No reserved slots: an environment's TASKGENIE_PRIORITY_SLOTS -- docker
+    # compose puts .env in it -- doesn't fit one slot.)
+    object.__setattr__(CONFIG, "priority_slots", 0)
     try:
         client = LMStudioClient()
         client._make_client = lambda: SimpleNamespace(  # type: ignore[method-assign]
@@ -446,6 +449,7 @@ async def test_retries_count_from_the_first_failure() -> None:
     finally:
         object.__setattr__(CONFIG, "llm_retry_seconds", saved[0])
         object.__setattr__(CONFIG, "max_concurrent_llm", saved[1])
+        object.__setattr__(CONFIG, "priority_slots", saved[2])
     print("[retries_count_from_the_first_failure] OK")
 
 
