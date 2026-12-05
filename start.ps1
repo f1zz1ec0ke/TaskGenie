@@ -94,6 +94,54 @@ function Get-Models([string]$Url, [string]$Key) {
     }
 }
 
+function Get-Json([string]$Url, [string]$Key) {
+    $headers = @{}
+    if ($Key) { $headers["Authorization"] = "Bearer $Key" }
+    try {
+        return Invoke-RestMethod -Uri $Url -Headers $headers -TimeoutSec 5 -UseBasicParsing
+    } catch {
+        return $null
+    }
+}
+
+function Get-ServerLimits([string]$Url, [string]$Key) {
+    # How many tokens one request can hold (Context) and how many requests
+    # the server runs at once (Slots), as far as it says: llama.cpp's /props
+    # (and servers like it), the model list (vLLM's max_model_len, n_ctx),
+    # LM Studio's loaded models, Ollama's running ones. 0: it didn't say.
+    $root = $Url -replace '/v1$', ''
+    $limits = @{ Context = 0; Slots = 0 }
+    $props = Get-Json "$root/props" $Key
+    if ($props) {
+        if ($props.default_generation_settings.n_ctx) { $limits.Context = [int]$props.default_generation_settings.n_ctx }
+        if ($props.total_slots) { $limits.Slots = [int]$props.total_slots }
+    }
+    if (-not $limits.Context) {
+        $first = @((Get-Json "$Url/models" $Key).data)[0]
+        if ($first.max_model_len) { $limits.Context = [int]$first.max_model_len }
+        elseif ($first.meta.n_ctx) { $limits.Context = [int]$first.meta.n_ctx }
+    }
+    if (-not $limits.Context) {
+        $loaded = @((Get-Json "$root/api/v0/models" $Key).data | Where-Object { $_.state -eq "loaded" -and $_.loaded_context_length })[0]
+        if ($loaded) { $limits.Context = [int]$loaded.loaded_context_length }
+    }
+    if (-not $limits.Context) {
+        $running = @((Get-Json "$root/api/ps" $Key).models | Where-Object { $_.context_length })[0]
+        if ($running) { $limits.Context = [int]$running.context_length }
+    }
+    return $limits
+}
+
+function Read-Number([string]$Question, [int]$Default) {
+    while ($true) {
+        $answer = (Read-Host "$Question [$Default]").Trim()
+        if (-not $answer) { return $Default }
+        if ($answer -match '^(\d+)\s*[kK]$') { return [int]$Matches[1] * 1024 }
+        if ($answer -match '^\d+$' -and [int]$answer -gt 0) { return [int]$answer }
+        Write-Host "A whole number, please (32768, or 32k)."
+    }
+}
+
 function ConvertTo-ContainerUrl([string]$Url) {
     # Inside the container "localhost" is the container itself: this
     # machine is host.docker.internal.
@@ -105,7 +153,7 @@ function Write-Utf8([string]$Name, [string]$Text) {
     [System.IO.File]::WriteAllText($path, ($Text -replace "`r`n", "`n"), (New-Object System.Text.UTF8Encoding $false))
 }
 
-function Write-EnvFile([string]$Url, [string]$Key, [bool]$Vision) {
+function Write-EnvFile([string]$Url, [string]$Key, [bool]$Vision, [int]$Context, [int]$Slots) {
     # .env from .env.example, with the answers filled in.
     if (-not (Test-Path -LiteralPath ".env.example")) {
         Fail "No .env.example here: run this from TaskGenie's folder."
@@ -115,6 +163,8 @@ function Write-EnvFile([string]$Url, [string]$Key, [bool]$Vision) {
         if ($line -like "TASKGENIE_BASE_URL=*") { "TASKGENIE_BASE_URL=$Url" }
         elseif ($line -like "TASKGENIE_API_KEY=*") { "TASKGENIE_API_KEY=$Key" }
         elseif ($line -like "TASKGENIE_VISION=*") { "TASKGENIE_VISION=$($Vision.ToString().ToLower())" }
+        elseif ($line -like "TASKGENIE_CTX_WINDOW=*") { "TASKGENIE_CTX_WINDOW=$Context" }
+        elseif ($line -like "TASKGENIE_MAX_CONCURRENT_LLM=*") { "TASKGENIE_MAX_CONCURRENT_LLM=$Slots" }
         else { $line }
     }
     $out += ""
@@ -172,8 +222,24 @@ function Initialize-Settings {
     } else {
         Write-Host "$url answered with HTTP $($probe.Status): check the address (it usually ends in /v1)." -ForegroundColor Yellow
     }
+    # TaskGenie compacts an agent's history before it outgrows a request,
+    # and never sends more requests at once than the server runs: too high,
+    # and requests fail (or queue behind workers); too low only costs speed.
+    Write-Host ""
+    $limits = if ($probe.Status -eq 200) { Get-ServerLimits $url $key } else { @{ Context = 0; Slots = 0 } }
+    $said = @()
+    if ($limits.Context) { $said += "$($limits.Context) tokens per request" }
+    if ($limits.Slots) { $said += "$($limits.Slots) requests at once" }
+    if ($said.Count -gt 0) { Write-Host ("The server says: " + ($said -join ", ") + ".") -ForegroundColor Green }
+    if (-not $limits.Context) {
+        Write-Host "How much one request can hold is your server's setting for the model (LM Studio: Context Length)."
+    }
+    $contextDefault = if ($limits.Context) { $limits.Context } else { 32768 }
+    $slotsDefault = if ($limits.Slots) { $limits.Slots } else { 2 }
+    $context = Read-Number "Context window: tokens one request can hold" $contextDefault
+    $slots = Read-Number "Requests the server runs at once (its parallel slots)" $slotsDefault
     $vision = Read-YesNo "Can the model see pictures (a vision model)? Agents can then look at their screenshots." $true
-    Write-EnvFile $url $key $vision
+    Write-EnvFile $url $key $vision $context $slots
     Write-Host "Saved to .env."
 }
 

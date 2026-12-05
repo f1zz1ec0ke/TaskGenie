@@ -58,15 +58,65 @@ probe_models() {
   rm -f "$body"
 }
 
+# A URL's body when it answers 200 (nothing otherwise). $2: the API key.
+fetch() {
+  local auth=()
+  [ -n "$2" ] && auth=(-H "Authorization: Bearer $2")
+  curl -sf -m 5 ${auth[@]+"${auth[@]}"} "$1" 2>/dev/null
+}
+
+# A whole-number field of the JSON on stdin: the first "name": 123.
+json_number() { grep -o "\"$1\" *: *[0-9][0-9]*" | head -n 1 | grep -o '[0-9]*$'; }
+
+# How many tokens one request can hold, then how many requests the server
+# runs at once, as far as it says (0: it didn't): llama.cpp's /props (and
+# servers like it), the model list (vLLM's max_model_len, n_ctx), LM
+# Studio's loaded models, Ollama's running ones.
+server_limits() {
+  local url=$1 key=$2 root=${1%/v1} body context="" slots=""
+  body=$(fetch "$root/props" "$key")
+  if [ -n "$body" ]; then
+    context=$(printf '%s' "$body" | json_number n_ctx)
+    slots=$(printf '%s' "$body" | json_number total_slots)
+  fi
+  if [ -z "$context" ]; then
+    body=$(fetch "$url/models" "$key")
+    context=$(printf '%s' "$body" | json_number max_model_len)
+    [ -z "$context" ] && context=$(printf '%s' "$body" | json_number n_ctx)
+  fi
+  [ -z "$context" ] && context=$(fetch "$root/api/v0/models" "$key" | json_number loaded_context_length)
+  [ -z "$context" ] && context=$(fetch "$root/api/ps" "$key" | json_number context_length)
+  echo "${context:-0} ${slots:-0}"
+}
+
+# read_number QUESTION DEFAULT: a whole number (32768, or 32k).
+read_number() {
+  local reply
+  while :; do
+    read -r -p "$1 [$2] " reply
+    reply=${reply:-$2}
+    case "$reply" in
+      *[kK])
+        reply=${reply%[kK]}
+        reply=${reply% }
+        case "$reply" in '' | *[!0-9]*) ;; *) echo $((10#$reply * 1024)); return ;; esac ;;
+      '' | *[!0-9]*) ;;
+      *) if [ $((10#$reply)) -gt 0 ]; then echo $((10#$reply)); return; fi ;;
+    esac
+    echo "A whole number, please (32768, or 32k)." >&2
+  done
+}
+
 # Inside the container "localhost" is the container itself: this machine is
 # host.docker.internal.
 container_url() {
   printf '%s' "$1" | sed -E 's#^(https?://)(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])#\1host.docker.internal#'
 }
 
-# .env from .env.example, with the answers filled in: url, key, vision.
+# .env from .env.example, with the answers filled in: url, key, vision,
+# context window, parallel slots.
 write_env() {
-  local url=$1 key=$2 vision=$3 line
+  local url=$1 key=$2 vision=$3 context=$4 slots=$5 line
   [ -f .env.example ] || fail "No .env.example here: run this from TaskGenie's folder."
   {
     while IFS= read -r line || [ -n "$line" ]; do
@@ -75,6 +125,8 @@ write_env() {
         TASKGENIE_BASE_URL=*) printf 'TASKGENIE_BASE_URL=%s\n' "$url" ;;
         TASKGENIE_API_KEY=*) printf 'TASKGENIE_API_KEY=%s\n' "$key" ;;
         TASKGENIE_VISION=*) printf 'TASKGENIE_VISION=%s\n' "$vision" ;;
+        TASKGENIE_CTX_WINDOW=*) printf 'TASKGENIE_CTX_WINDOW=%s\n' "$context" ;;
+        TASKGENIE_MAX_CONCURRENT_LLM=*) printf 'TASKGENIE_MAX_CONCURRENT_LLM=%s\n' "$slots" ;;
         *) printf '%s\n' "$line" ;;
       esac
     done < .env.example
@@ -118,7 +170,7 @@ setup() {
   echo
   echo "TaskGenie needs a model server with an OpenAI-compatible API (LM Studio,"
   echo "llama.cpp's server, vLLM, Ollama...), with a model that calls tools."
-  local url key="" vision=false result status models
+  local url key="" vision=false result status="" models limits context slots said=""
   read -r -p "Its address [http://localhost:1234/v1]: " url
   url=${url:-http://localhost:1234/v1}
   url=${url%/}
@@ -140,8 +192,26 @@ setup() {
       warn "$url answered with HTTP $status: check the address (it usually ends in /v1)."
     fi
   fi
+  # TaskGenie compacts an agent's history before it outgrows a request, and
+  # never sends more requests at once than the server runs: too high, and
+  # requests fail (or queue behind workers); too low only costs speed.
+  echo
+  limits="0 0"
+  [ "$status" = 200 ] && limits=$(server_limits "$url" "$key")
+  context=${limits% *}
+  slots=${limits#* }
+  [ "$context" != 0 ] && said="$context tokens per request"
+  [ "$slots" != 0 ] && said="${said:+$said, }$slots requests at once"
+  [ -n "$said" ] && ok "The server says: $said."
+  if [ "$context" = 0 ]; then
+    echo "How much one request can hold is your server's setting for the model (LM Studio: Context Length)."
+    context=32768
+  fi
+  [ "$slots" = 0 ] && slots=2
+  context=$(read_number "Context window: tokens one request can hold" "$context")
+  slots=$(read_number "Requests the server runs at once (its parallel slots)" "$slots")
   yes_no "Can the model see pictures (a vision model)? Agents can then look at their screenshots." y && vision=true
-  write_env "$url" "$key" "$vision"
+  write_env "$url" "$key" "$vision" "$context" "$slots"
   echo "Saved to .env."
 }
 

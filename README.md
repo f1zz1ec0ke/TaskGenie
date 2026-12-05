@@ -47,8 +47,11 @@ Studio, llama.cpp, vLLM, Ollama...) running a model that calls tools.
 - **Linux / macOS:** `./start.sh`
 
 The first time, it asks where your model server is (and checks it
-answers), whether the model can see pictures, and whether agents get Node.js
-and a real browser to test web pages in. Then it builds TaskGenie's
+answers), how many tokens one request can hold and how many requests the
+server runs at once -- read from the server when it says (llama.cpp, vLLM,
+LM Studio, Ollama), so you just confirm -- whether the model can see
+pictures, and whether agents get Node.js and a real browser to test web
+pages in. Then it builds TaskGenie's
 container -- agents' code runs in there, not on your machine -- starts it
 and opens the web UI, signed in. It starts Docker Desktop if it isn't
 running.
