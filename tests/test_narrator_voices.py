@@ -253,7 +253,7 @@ async def test_the_server_count_triggers_condensing() -> None:
             calls.append(messages)
             n = len(calls)
             # The 12th reply reports the conversation nearly full.
-            tokens = 60_000 if n == 12 else 1_000 * n
+            tokens = int(narrator_module._budget() * 0.9) if n == 12 else 1_000 * n
             return {
                 "content": f"line {n}",
                 "usage": {"prompt_tokens": tokens, "completion_tokens": 50},
