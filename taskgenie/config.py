@@ -141,9 +141,9 @@ class Config:
     # image built with WITH_BROWSER=true sets it.
     exec_browser: bool = _env_bool("TASKGENIE_EXEC_BROWSER", False)
     # The model takes pictures: agents get `view_image` (screenshots, charts
-    # and art come back as the tool's result). Off for text-only models,
-    # which refuse a request with a picture in it.
-    vision: bool = _env_bool("TASKGENIE_VISION", False)
+    # and art come back as the tool's result). Turn it off for a text-only
+    # model, which refuses a request with a picture in it.
+    vision: bool = _env_bool("TASKGENIE_VISION", True)
     # Who narrates new sessions (taskgenie/voices.py): a voice ("cynic"),
     # "surprise" (one at random), or two for a duo ("sports+nature").
     narrator_style: str = _env("TASKGENIE_NARRATOR_STYLE", "cynic")

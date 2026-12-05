@@ -183,7 +183,7 @@ class _LookingLLM(ScriptedLLM):
 
 
 async def test_the_agent_sees_the_picture() -> None:
-    REGISTRY.register(work._VIEW_IMAGE_SCHEMA, kind="both", dispatcher=work._view_image)
+    assert REGISTRY.dispatcher("view_image") is work._view_image, "on by default"
     saved_llm = agent_module.LLM
     llm = _LookingLLM()
     agent_module.LLM = llm  # type: ignore[assignment]
@@ -224,24 +224,25 @@ async def test_the_agent_sees_the_picture() -> None:
         org.agents.clear()
         BUS.unsubscribe(events)
         agent_module.LLM = saved_llm
-        REGISTRY.unregister("view_image")
     print("[the_agent_sees_the_picture] OK")
 
 
-def test_vision_is_opt_in() -> None:
-    assert not CONFIG.vision, "tests run with the default"
-    assert "view_image" not in {t["function"]["name"] for t in REGISTRY.work_tools()}
-    worker = prompts.worker_prompt("W", "M", "Build it.")
-    assert "view_image" not in worker
-    object.__setattr__(CONFIG, "vision", True)
+def test_vision_is_on_by_default() -> None:
+    assert CONFIG.vision, "tests run with the default"
+    for tools in (REGISTRY.work_tools(), REGISTRY.management_tools()):
+        assert "view_image" in {t["function"]["name"] for t in tools}
+    assert "SEEING: `view_image`" in prompts.worker_prompt("W", "M", "Build it.")
+    assert "`view_image` the screenshots" in prompts.manager_prompt(
+        "M", "CEO", "Lead it."
+    )
+    # A text-only model (TASKGENIE_VISION=false): nobody is told to look.
+    object.__setattr__(CONFIG, "vision", False)
     try:
-        assert "SEEING: `view_image`" in prompts.worker_prompt("W", "M", "Build it.")
-        assert "`view_image` the screenshots" in prompts.manager_prompt(
-            "M", "CEO", "Lead it."
-        )
+        assert "view_image" not in prompts.worker_prompt("W", "M", "Build it.")
+        assert "view_image" not in prompts.manager_prompt("M", "CEO", "Lead it.")
     finally:
-        object.__setattr__(CONFIG, "vision", False)
-    print("[vision_is_opt_in] OK")
+        object.__setattr__(CONFIG, "vision", True)
+    print("[vision_is_on_by_default] OK")
 
 
 def test_the_snippet_environment() -> None:
@@ -306,7 +307,7 @@ def main() -> None:
     test_what_a_picture_costs()
     test_view_image_reads_safely()
     asyncio.run(_amain())
-    test_vision_is_opt_in()
+    test_vision_is_on_by_default()
     test_the_snippet_environment()
     test_workers_are_told_their_machine()
     print("All view_image tests passed.")

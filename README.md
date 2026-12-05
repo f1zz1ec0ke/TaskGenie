@@ -297,7 +297,7 @@ full list with comments. Key vars:
 | `TASKGENIE_EXEC_MEMORY_MB` | `4096` | Memory one snippet and everything it starts may use together (`0` = no limit) |
 | `TASKGENIE_EXEC_MAX_PROCESSES` | `64` | Processes one snippet may have at once |
 | `TASKGENIE_EXEC_CPUS` | `2` | CPUs a sandboxed snippet may use |
-| `TASKGENIE_VISION` | `false` | The model takes pictures: agents get `view_image`, and a screenshot, chart or piece of art comes back as the tool's result for them to look at (the History tab shows it too). Leave it off for a text-only model: it would refuse every request after the first picture |
+| `TASKGENIE_VISION` | `true` | The model takes pictures: agents get `view_image`, and a screenshot, chart or piece of art comes back as the tool's result for them to look at (the History tab shows it too). Set `false` for a text-only model: it would refuse every request after the first picture |
 | `TASKGENIE_EXEC_BROWSER` | `false` | Snippets can run a headless browser (Python Playwright + Chromium): workers are told to test web pages in it. The container image built with `WITH_BROWSER=true` sets it |
 | `TASKGENIE_EXEC_CONCURRENCY` | CPUs, 2..8 | Snippets running at once, across all sessions (more wait their turn) |
 | `TASKGENIE_MAX_CONCURRENT_LLM` | `2` | Requests in flight at the model server: set it to the server's parallel slots. The rest wait in TaskGenie's queue, CEO and managers first |

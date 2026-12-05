@@ -114,7 +114,7 @@ function Write-EnvFile([string]$Url, [string]$Key, [bool]$Vision) {
     $out = foreach ($line in $lines) {
         if ($line -like "TASKGENIE_BASE_URL=*") { "TASKGENIE_BASE_URL=$Url" }
         elseif ($line -like "TASKGENIE_API_KEY=*") { "TASKGENIE_API_KEY=$Key" }
-        elseif ($Vision -and $line -like "TASKGENIE_VISION=*") { "TASKGENIE_VISION=true" }
+        elseif ($line -like "TASKGENIE_VISION=*") { "TASKGENIE_VISION=$($Vision.ToString().ToLower())" }
         else { $line }
     }
     $out += ""
@@ -172,7 +172,7 @@ function Initialize-Settings {
     } else {
         Write-Host "$url answered with HTTP $($probe.Status): check the address (it usually ends in /v1)." -ForegroundColor Yellow
     }
-    $vision = Read-YesNo "Can the model see pictures (a vision model)? Agents can then look at their screenshots." $false
+    $vision = Read-YesNo "Can the model see pictures (a vision model)? Agents can then look at their screenshots." $true
     Write-EnvFile $url $key $vision
     Write-Host "Saved to .env."
 }

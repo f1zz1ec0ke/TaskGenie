@@ -74,8 +74,7 @@ write_env() {
       case "$line" in
         TASKGENIE_BASE_URL=*) printf 'TASKGENIE_BASE_URL=%s\n' "$url" ;;
         TASKGENIE_API_KEY=*) printf 'TASKGENIE_API_KEY=%s\n' "$key" ;;
-        TASKGENIE_VISION=*)
-          if [ "$vision" = true ]; then echo "TASKGENIE_VISION=true"; else printf '%s\n' "$line"; fi ;;
+        TASKGENIE_VISION=*) printf 'TASKGENIE_VISION=%s\n' "$vision" ;;
         *) printf '%s\n' "$line" ;;
       esac
     done < .env.example
@@ -141,7 +140,7 @@ setup() {
       warn "$url answered with HTTP $status: check the address (it usually ends in /v1)."
     fi
   fi
-  yes_no "Can the model see pictures (a vision model)? Agents can then look at their screenshots." n && vision=true
+  yes_no "Can the model see pictures (a vision model)? Agents can then look at their screenshots." y && vision=true
   write_env "$url" "$key" "$vision"
   echo "Saved to .env."
 }
