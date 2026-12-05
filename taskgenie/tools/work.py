@@ -1318,6 +1318,8 @@ def _scrubbed_env(agent: Any | None = None) -> dict[str, str]:
     # ANSI code page, and printing a check mark or an emoji crashes).
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    # No __pycache__ folders among the deliverables (a real run shipped one).
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     if agent is not None:
         if getattr(agent, "workspace_dir", None):
             env["TASKGENIE_WORKSPACE"] = str(agent.workspace_dir)
@@ -1651,6 +1653,7 @@ async def _run_sandboxed(agent: Any, args: dict[str, Any], cwd: str, label: str)
         "PYTHONUSERBASE": f"{HOME}/.local",
         "PYTHONUTF8": "1",
         "PYTHONIOENCODING": "utf-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
         "PIP_DISABLE_PIP_VERSION_CHECK": "1",
         "TMPDIR": "/tmp",
         "TASKGENIE_WORKSPACE": WORKSPACE,

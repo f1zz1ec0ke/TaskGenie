@@ -721,6 +721,18 @@ async def test_a_runaway_reasoning_is_clipped() -> None:
     print("[a_runaway_reasoning_is_clipped] OK")
 
 
+def test_small_things_from_the_second_run() -> None:
+    """The 4D run: 8 of its 11 errors were exec calls without `language`
+    (the refusal didn't say what it takes), and a tests/__pycache__ folder
+    shipped with the deliverables."""
+    from taskgenie.agent import _fit_args
+
+    _args, problem = _fit_args("exec_workspace", {"code": "node tests/run.js"})
+    assert problem == "missing `language` (python or shell)", problem
+    assert work._scrubbed_env()["PYTHONDONTWRITEBYTECODE"] == "1"
+    print("[small_things_from_the_second_run] OK")
+
+
 async def _async_tests(root: Path) -> None:
     for name in ("outage", "mcp", "late"):
         (root / name).mkdir()
@@ -756,6 +768,7 @@ def main() -> int:
     test_agent_ids_never_collide()
     test_the_agent_limit()
     test_tests_go_where_others_can_rerun_them()
+    test_small_things_from_the_second_run()
     test_agents_say_what_tools_are_missing()
     test_the_browser_note_follows_the_setting()
     print("\nAll fifth-review regression tests passed.")

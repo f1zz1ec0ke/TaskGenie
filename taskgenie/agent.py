@@ -167,7 +167,12 @@ def _fit_args(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | No
     props = params.get("properties") or {}
     missing = [k for k in params.get("required") or [] if args.get(k) is None]
     if missing:
-        needed = ", ".join(f"`{k}`" for k in missing)
+
+        def choices(key: str) -> str:
+            options = (props.get(key) or {}).get("enum")
+            return f" ({' or '.join(map(str, options))})" if options else ""
+
+        needed = ", ".join(f"`{k}`{choices(k)}" for k in missing)
         if not args:
             # Seen when a very long call (a whole file in one argument) doesn't
             # survive the server's tool-call parsing: it arrives empty.
