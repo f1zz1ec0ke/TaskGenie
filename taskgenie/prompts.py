@@ -192,8 +192,10 @@ NO_TOOL_CALL_NUDGE = (
 
 CUT_OFF_NUDGE = (
     "Your last reply was cut off at the output limit before you called a "
-    "tool. Think more briefly, then call a tool (`complete` with your report "
-    "if you are done)."
+    "tool: you thought for too long (most of that reasoning was dropped from "
+    "your history). Don't work it all out again -- decide with what you have, "
+    "or hand the open question to someone on your team, then call a tool "
+    "(`complete` with your report if you are done)."
 )
 
 

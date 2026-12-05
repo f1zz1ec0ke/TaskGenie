@@ -210,6 +210,26 @@ def _fit_args(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | No
     return out, None
 
 
+# A reply's reasoning cut off at the output limit keeps this much of its
+# start and end in the history.
+_RUNAWAY_HEAD_CHARS = 6000
+_RUNAWAY_TAIL_CHARS = 3000
+
+
+def _clip_runaway(reasoning: str) -> str:
+    """The start and end of reasoning that ran to the output limit."""
+    keep = _RUNAWAY_HEAD_CHARS + _RUNAWAY_TAIL_CHARS
+    if len(reasoning) <= keep + 200:
+        return reasoning
+    dropped = len(reasoning) - keep
+    return (
+        reasoning[:_RUNAWAY_HEAD_CHARS]
+        + f"\n\n[... {dropped:,} characters of this reasoning dropped: it ran to "
+        "the output limit without deciding anything ...]\n\n"
+        + reasoning[-_RUNAWAY_TAIL_CHARS:]
+    )
+
+
 def _as_text(value: Any) -> str:
     """A tool argument the model should have sent as a string. Models
     sometimes send an object or a list (a report as JSON); keep it, as text,
@@ -1666,11 +1686,17 @@ class Agent:
                 tc.get("name") in _WAIT_TOOLS for tc in tool_calls
             )
             tools_started = time.monotonic()
+            reasoning = response.get("reasoning", "") or ""
+            if response.get("finish_reason") == "length":
+                # Thinking that ran to the output limit is usually a loop:
+                # resent whole with every turn, it would fill the context
+                # (and survive compaction among the recent messages).
+                reasoning = _clip_runaway(reasoning)
             self.messages.append(
                 self._build_assistant_message(
                     content,
                     tool_calls,
-                    reasoning=response.get("reasoning", "") or "",
+                    reasoning=reasoning,
                     reasoning_key=response.get("reasoning_key"),
                 )
             )

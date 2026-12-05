@@ -87,6 +87,10 @@ class Config:
     manager_model: str = _env("TASKGENIE_MANAGER_MODEL", "")
     worker_model: str = _env("TASKGENIE_WORKER_MODEL", "")
     temperature: float = _env_float("TASKGENIE_TEMPERATURE", 0.1)
+    # Most tokens one reply may have, thinking included (0 = no limit). A
+    # model stuck in a reasoning loop otherwise runs until the context is
+    # full: a real run lost 12 minutes of a slot to 177k tokens of it.
+    max_output_tokens: int = _env_int("TASKGENIE_MAX_OUTPUT_TOKENS", 32768)
     max_depth: int = _env_int("TASKGENIE_MAX_DEPTH", 8)
     max_turns_per_agent: int = _env_int("TASKGENIE_MAX_TURNS", 1000)
     # Most agents (not counting fired ones) a session may have: a runaway

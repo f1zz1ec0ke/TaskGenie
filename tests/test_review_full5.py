@@ -631,6 +631,96 @@ def test_tests_go_where_others_can_rerun_them() -> None:
     print("[tests_go_where_others_can_rerun_them] OK")
 
 
+async def test_replies_have_a_length_limit(tmp_path: Path) -> None:
+    """A real run: one reply thought in circles for 12 minutes, 177k tokens,
+    until the context was full -- no request set a limit."""
+    bodies: list[dict] = []
+
+    async def completions(request: web.Request) -> web.Response:
+        bodies.append(await request.json())
+        return web.json_response(
+            {
+                "id": "x",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "ok"},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            }
+        )
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", completions)
+    server = TestServer(app)
+    await server.start_server()
+    try:
+        url = f"http://{server.host}:{server.port}/v1"
+        with isolated(tmp_path, base_url=url, api_key="x", model="m", stream=False):
+            await LMStudioClient().chat([{"role": "user", "content": "hi"}])
+            object.__setattr__(CONFIG, "max_output_tokens", 0)
+            await LMStudioClient().chat([{"role": "user", "content": "hi"}])
+            object.__setattr__(CONFIG, "max_output_tokens", 32768)
+        assert bodies[0].get("max_tokens") == 32768, bodies[0]
+        assert (
+            "max_tokens" not in bodies[1] and "max_completion_tokens" not in bodies[1]
+        )
+    finally:
+        await server.close()
+    print("[replies_have_a_length_limit] OK")
+
+
+async def test_a_runaway_reasoning_is_clipped() -> None:
+    from taskgenie.prompts import CUT_OFF_NUDGE
+
+    loop = "But wait -- is that the right conversion? " * 15000  # ~630k chars
+
+    def dev(n: int, messages: list) -> dict[str, Any]:
+        if n == 0:
+            return {
+                "content": "",
+                "tool_calls": [],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 177687,
+                    "total_tokens": 177697,
+                },
+                "finish_reason": "length",
+                "reasoning": "Level 1 camera faces +z. "
+                + loop
+                + "B) Fix the level data.",
+            }
+        return reply(tc("c", "complete", report="decided: fix the level data"))
+
+    restore = _install(ScriptLLM({"Dev": dev}))
+    try:
+        _boss, _mgr, worker = _team()
+        result = await worker.run("check the camera directions")
+        assert result.kind == "done", result
+        stored = next(m for m in worker.messages if m.get("role") == "assistant")
+        thought = str(stored.get("reasoning_content") or "")
+        assert (
+            len(thought) < 10_000 and "characters of this reasoning dropped" in thought
+        ), len(thought)
+        assert thought.startswith("Level 1 camera") and thought.endswith(
+            "B) Fix the level data."
+        )
+        assert any(m.get("content") == CUT_OFF_NUDGE for m in worker.messages)
+        assert "thought for too long" in CUT_OFF_NUDGE
+    finally:
+        restore()
+    print("[a_runaway_reasoning_is_clipped] OK")
+
+
 async def _async_tests(root: Path) -> None:
     for name in ("outage", "mcp", "late"):
         (root / name).mkdir()
@@ -647,6 +737,9 @@ async def _async_tests(root: Path) -> None:
     await test_a_call_without_its_arguments_is_explained()
     await test_the_story_is_told_when_a_turn_ends()
     await test_scratch_files_can_be_edited()
+    (root / "limit").mkdir()
+    await test_replies_have_a_length_limit(root / "limit")
+    await test_a_runaway_reasoning_is_clipped()
 
 
 def main() -> int:

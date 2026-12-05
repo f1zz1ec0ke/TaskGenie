@@ -539,6 +539,15 @@ class LMStudioClient:
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
+        if CONFIG.max_output_tokens > 0:
+            # (OpenAI's own API wants the newer name; its reasoning models
+            # refuse max_tokens.)
+            key = (
+                "max_completion_tokens"
+                if "api.openai.com" in CONFIG.base_url
+                else "max_tokens"
+            )
+            kwargs[key] = CONFIG.max_output_tokens
         stream = on_delta is not None and CONFIG.stream
 
         logger.debug(f"LLM call: {len(messages)} messages, {len(tools or [])} tools")
