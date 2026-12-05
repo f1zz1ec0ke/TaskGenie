@@ -145,6 +145,10 @@ class Config:
     narrator_style: str = _env("TASKGENIE_NARRATOR_STYLE", "cynic")
     # A JSON file of more voices: {"id": {"name", "blurb", "style"}}.
     narrator_voices_file: str = _env("TASKGENIE_NARRATOR_VOICES", "")
+    # Tokens a narrator voice's conversation may use: at 80% its older turns
+    # condense to the lines said in them (it keeps the whole story, not the
+    # details). Never more than TASKGENIE_CTX_WINDOW.
+    narrator_context_tokens: int = _env_int("TASKGENIE_NARRATOR_CONTEXT", 65536)
     mcp_call_timeout_seconds: int = _env_int("TASKGENIE_MCP_CALL_TIMEOUT", 60)
     # Context-window management knobs (see taskgenie/context.py + archivist.py).
     # Default ctx_window matches Claude 3.5+ / many local models; smaller

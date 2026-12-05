@@ -9,7 +9,9 @@ are on.
 Each voice keeps a conversation of its own (append-only, so the server's
 cache serves it): it remembers what it said. A commentary duo takes turns,
 one voice per entry; each turn the speaker also hears its co-host's latest
-line, and answers it.
+line, and answers it. When a conversation reaches 80% of the narrator's
+budget, all but its last turns are condensed to a transcript of what was
+said -- the events and reasoning go, the commentary stays.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import asyncio
 import dataclasses
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 from taskgenie import voices as voices_module
@@ -55,9 +58,57 @@ _TURN_OVER = frozenset(
 )
 # The closing narration when a session stops waits at most this long.
 FINAL_SECONDS = 60.0
-# A voice's own conversation, past this many characters, drops its older
-# half (in one go: the server's cache restarts once, not every turn).
-CONTEXT_CHARS = 120_000
+# A voice's conversation, at this share of the narrator's budget
+# (TASKGENIE_NARRATOR_CONTEXT), condenses all but its last KEEP_TURNS turns
+# to the lines said in them -- in one go: the server's cache restarts once.
+CONDENSE_AT = 0.8
+KEEP_TURNS = 10
+
+
+@dataclass
+class _Conversation:
+    """One voice's conversation with the model."""
+
+    # The earlier turns' lines ("You: ...", "<co-host>: ..."), condensed.
+    transcript: list[str] = field(default_factory=list)
+    # The recent turns in full: {"user", "assistant", "heard", "said"}.
+    turns: list[dict[str, Any]] = field(default_factory=list)
+
+    def messages(self, system: str, turn: dict[str, Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = [{"role": "system", "content": system}]
+        if self.transcript:
+            out.append(
+                {
+                    "role": "user",
+                    "content": "The story so far -- your earlier turns, their "
+                    "events left out:\n\n" + "\n".join(self.transcript),
+                }
+            )
+        for t in self.turns:
+            out += [t["user"], t["assistant"]]
+        out.append(turn)
+        return out
+
+
+def _budget() -> int:
+    """Tokens a voice's conversation may use (never past the window)."""
+    return max(4096, min(CONFIG.ctx_window_tokens, CONFIG.narrator_context_tokens))
+
+
+def _condense(conversation: _Conversation, partner_name: str | None) -> None:
+    """All but the last KEEP_TURNS turns become transcript lines (what
+    the co-host said, what this voice said); the events and reasoning go.
+    If the transcript itself passes half the budget, its oldest lines go."""
+    turns = conversation.turns
+    keep = KEEP_TURNS if len(turns) > KEEP_TURNS else len(turns) // 2
+    old, conversation.turns = turns[: len(turns) - keep], turns[len(turns) - keep :]
+    for t in old:
+        if t["heard"] and partner_name:
+            conversation.transcript.append(f"{partner_name}: {t['heard']}")
+        conversation.transcript.append(f"You: {t['said']}")
+    lines = conversation.transcript
+    while lines and sum(len(line) for line in lines) // 4 > _budget() // 2:
+        del lines[: max(1, len(lines) // 4)]
 
 
 # What a session phase change means, for the narration prompt.
@@ -138,9 +189,9 @@ class StoryNarrator:
         self.voices = voices_module.usable(voices)
         # Told when the voices change (the session saves them).
         self.on_voices = on_voices
-        # Each voice's conversation (without its system prompt), by (voice,
-        # co-host): a new pairing starts a new one.
-        self._contexts: dict[tuple[str, str | None], list[dict[str, Any]]] = {}
+        # Each voice's conversation, by (voice, co-host): a new pairing starts
+        # a new one.
+        self._contexts: dict[tuple[str, str | None], _Conversation] = {}
         self._turn = 0  # whose turn, in a duo
         self._last_line: tuple[str, str] | None = None  # (voice, what it said)
         self._buf: list[Event] = []
@@ -221,11 +272,10 @@ class StoryNarrator:
             if self._last_line is not None and self._last_line[0] == partner
             else None
         )
-        reply = await self._generate(speaker, partner, new, heard)
+        text = await self._generate(speaker, partner, new, heard)
         self._last = time.time()
-        if not reply:
+        if not text:
             return
-        text = voices_module.strip_label(reply, speaker)
         self._turn += 1
         self._last_line = (speaker, text)
         # On the bus so the web UI shows it live and the session log keeps
@@ -307,7 +357,7 @@ class StoryNarrator:
         """`speaker`'s next line, in its own conversation: what's happened
         since the last entry, and (in a duo) what its co-host just said."""
         names = voices_module.all_voices()
-        context = self._contexts.setdefault((speaker, partner), [])
+        conversation = self._contexts.setdefault((speaker, partner), _Conversation())
         parts = [
             "What the agents did since the last update:\n\n"
             + (_format_events(events) or "(nothing new)")
@@ -316,15 +366,11 @@ class StoryNarrator:
             parts.append(f'Your co-host, {names[partner].name}, just said: "{heard}"')
         parts.append("Your turn." if partner is not None else "Narrate this.")
         turn = {"role": "user", "content": "\n\n".join(parts)}
+        messages = conversation.messages(
+            voices_module.system_prompt(speaker, partner), turn
+        )
         response = await LLM.chat(
-            messages=[
-                {
-                    "role": "system",
-                    "content": voices_module.system_prompt(speaker, partner),
-                },
-                *context,
-                turn,
-            ],
+            messages=messages,
             tools=None,
             # Background: never in a worker's place (see scheduler).
             lane="background",
@@ -333,23 +379,30 @@ class StoryNarrator:
             conversation=f"narrator-{speaker}-{partner or 'solo'}",
         )
         reply = (response.get("content") or "").strip()
-        if reply:
-            said: dict[str, Any] = {"role": "assistant", "content": reply}
-            reasoning = response.get("reasoning") or ""
-            if reasoning and CONFIG.resend_reasoning:
-                # As agents do: the next request then matches what the
-                # server cached.
-                said[response.get("reasoning_key") or "reasoning_content"] = reasoning
-            context += [turn, said]
-            _trim(context)
-        return reply
-
-
-def _trim(context: list[dict[str, Any]]) -> None:
-    """Past CONTEXT_CHARS, drop the older half of a voice's conversation
-    (whole turns: it keeps starting with the user's message)."""
-    size = sum(len(str(v)) for m in context for v in m.values())
-    if size > CONTEXT_CHARS:
-        keep = len(context) // 2
-        keep -= keep % 2
-        del context[: len(context) - keep]
+        if not reply:
+            return ""
+        line = voices_module.strip_label(reply, speaker)
+        said: dict[str, Any] = {"role": "assistant", "content": reply}
+        reasoning = response.get("reasoning") or ""
+        if reasoning and CONFIG.resend_reasoning:
+            # As agents do: the next request then matches what the server
+            # cached.
+            said[response.get("reasoning_key") or "reasoning_content"] = reasoning
+        conversation.turns.append(
+            {
+                "user": turn,
+                "assistant": said,
+                "heard": heard if partner else None,
+                "said": line,
+            }
+        )
+        # How full it is: the server's count when it gives one.
+        usage = response.get("usage") or {}
+        used = int(usage.get("prompt_tokens") or 0) + int(
+            usage.get("completion_tokens") or 0
+        )
+        if not used:
+            used = sum(len(str(v)) for m in [*messages, said] for v in m.values()) // 4
+        if used > CONDENSE_AT * _budget():
+            _condense(conversation, names[partner].name if partner else None)
+        return line

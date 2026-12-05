@@ -198,20 +198,87 @@ async def test_a_duo_takes_turns_in_their_own_conversations() -> None:
     print("[a_duo_takes_turns_in_their_own_conversations] OK")
 
 
-def test_a_long_conversation_drops_its_older_half() -> None:
-    context: list[dict[str, Any]] = []
-    for i in range(40):
-        context += [
-            {"role": "user", "content": "events " * 600},
-            {"role": "assistant", "content": f"line {i}"},
-        ]
-    narrator_module._trim(context)
-    assert len(context) == 40 and context[0]["role"] == "user"
-    assert context[-1]["content"] == "line 39" and context[1]["content"] == "line 20"
-    short = [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}]
-    narrator_module._trim(short)
-    assert len(short) == 2
-    print("[a_long_conversation_drops_its_older_half] OK")
+def test_a_long_conversation_keeps_its_story() -> None:
+    """Past 80% of its budget, a voice's older turns condense to the lines
+    said in them -- its own and its co-host's -- and only the events and
+    reasoning go: at turn 100 it still knows what was said at turn 1."""
+    c = narrator_module._Conversation()
+    for i in range(30):
+        c.turns.append(
+            {
+                "user": {"role": "user", "content": "events " * 500},
+                "assistant": {
+                    "role": "assistant",
+                    "content": f"line {i}",
+                    "reasoning_content": "r" * 2000,
+                },
+                "heard": f"co {i}",
+                "said": f"line {i}",
+            }
+        )
+    narrator_module._condense(c, "Coach")
+    assert len(c.turns) == 10 and c.turns[0]["said"] == "line 20"
+    assert c.transcript[:4] == [
+        "Coach: co 0",
+        "You: line 0",
+        "Coach: co 1",
+        "You: line 1",
+    ]
+    assert c.transcript[-1] == "You: line 19" and len(c.transcript) == 40
+    messages = c.messages("SYSTEM", {"role": "user", "content": "now"})
+    assert len(messages) == 1 + 1 + 20 + 1
+    story = messages[1]["content"]
+    assert (
+        story.startswith("The story so far")
+        and "You: line 0" in story
+        and "events events" not in story  # the old event lists are gone
+    )
+    # A transcript past half the budget loses its oldest lines, not its newest.
+    big = narrator_module._Conversation(
+        transcript=[f"You: {i} " + "x" * 1000 for i in range(300)]
+    )
+    narrator_module._condense(big, None)
+    assert (
+        sum(len(line) for line in big.transcript) // 4 <= narrator_module._budget() // 2
+    )
+    assert big.transcript[-1].startswith("You: 299")
+    print("[a_long_conversation_keeps_its_story] OK")
+
+
+async def test_the_server_count_triggers_condensing() -> None:
+    calls: list[list[dict[str, Any]]] = []
+
+    class _Model:
+        async def chat(self, messages: list, **_kwargs: Any) -> dict[str, Any]:
+            calls.append(messages)
+            n = len(calls)
+            # The 12th reply reports the conversation nearly full.
+            tokens = 60_000 if n == 12 else 1_000 * n
+            return {
+                "content": f"line {n}",
+                "usage": {"prompt_tokens": tokens, "completion_tokens": 50},
+            }
+
+    saved = narrator_module.LLM
+    narrator_module.LLM = _Model()  # type: ignore[assignment]
+    try:
+        n = narrator_module.StoryNarrator(session_id=None, voices=["cynic"])
+        for i in range(13):
+            n._take(Event("tool_call", "e1", "EngineWorker", data={"tool": f"t{i}"}))
+            await n._narrate()
+        before, after = calls[11], calls[12]
+        assert len(before) == 1 + 22 + 1, "12 turns kept in full until then"
+        assert after[1]["content"].startswith("The story so far")
+        assert (
+            "You: line 1" in after[1]["content"]
+            and "You: line 2" in after[1]["content"]
+        )
+        assert len(after) == 1 + 1 + 20 + 1, (
+            "the last 10 turns in full, then the new one"
+        )
+    finally:
+        narrator_module.LLM = saved
+    print("[the_server_count_triggers_condensing] OK")
 
 
 def test_the_narrator_hears_the_user() -> None:
@@ -372,6 +439,7 @@ def test_the_session_keeps_its_voices(tmp_path: Path) -> None:
 
 async def _async_tests(root: Path) -> None:
     await test_a_duo_takes_turns_in_their_own_conversations()
+    await test_the_server_count_triggers_condensing()
     (root / "hub").mkdir()
     await test_the_story_tab_changes_the_voices(root / "hub")
 
@@ -381,7 +449,7 @@ def main() -> int:
     test_the_ten_voices()
     test_choosing_voices()
     test_a_name_label_is_stripped()
-    test_a_long_conversation_drops_its_older_half()
+    test_a_long_conversation_keeps_its_story()
     test_the_narrator_hears_the_user()
     test_the_view_keeps_voices_and_lines()
     asyncio.run(_async_tests(root))
