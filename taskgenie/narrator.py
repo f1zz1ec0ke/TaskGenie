@@ -103,6 +103,19 @@ def _format_events(events: list[Event]) -> str:
         elif e.kind == "chat":
             # The user's messages and the CEO's replies to them.
             detail = f'said: "{str(d.get("text", ""))[:200]}"'
+        elif e.kind == "user_message":
+            # What the user wrote to an agent mid-run (its second event is
+            # the agent reading it: told once). A notice is the harness
+            # writing on the user's behalf.
+            if d.get("delivered"):
+                continue
+            who = "A note from TaskGenie" if d.get("notice") else "The user"
+            lines.append(f'- {who} to {e.agent_name}: "{str(d.get("text", ""))[:200]}"')
+            continue
+        elif e.kind == "mail":
+            detail = (
+                f'messaged {d.get("to_name", "?")}: "{str(d.get("text", ""))[:150]}"'
+            )
         elif e.kind == "session" and d.get("phase"):
             detail = _PHASES.get(str(d["phase"]), f"the session is now {d['phase']}")
         else:

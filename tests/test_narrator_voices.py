@@ -179,6 +179,44 @@ async def test_the_narrator_speaks_in_its_voices() -> None:
     print("[the_narrator_speaks_in_its_voices] OK")
 
 
+def test_the_narrator_hears_the_user() -> None:
+    """The user messaged the CEO three times in a real run ("How's it
+    looking?"); the narrator saw only "CEO: user_message", no text."""
+    events = [
+        Event(
+            "user_message",
+            "ceo",
+            "CEO",
+            data={"text": "How's it looking?", "delivered": False, "notice": False},
+        ),
+        Event(
+            "user_message",
+            "ceo",
+            "CEO",
+            data={"text": "How's it looking?", "delivered": True},
+        ),
+        Event(
+            "user_message",
+            "m1",
+            "GameLead",
+            data={"text": "You fired Dev: stop", "delivered": False, "notice": True},
+        ),
+        Event(
+            "mail",
+            "m1",
+            "GameLead",
+            data={"text": "Status?", "to_id": "w1", "to_name": "EngineWorker"},
+        ),
+    ]
+    text = narrator_module._format_events([narrator_module._slim(e) for e in events])
+    lines = text.splitlines()
+    assert lines[0] == '- The user to CEO: "How\'s it looking?"', lines
+    assert len(lines) == 3, "the read receipt isn't told again"
+    assert lines[1].startswith("- A note from TaskGenie to GameLead")
+    assert lines[2] == '- GameLead: messaged EngineWorker: "Status?"'
+    print("[the_narrator_hears_the_user] OK")
+
+
 def test_the_view_keeps_voices_and_lines() -> None:
     vm = ViewModel("s1")
     vm.apply(
@@ -302,6 +340,7 @@ def main() -> int:
     test_the_ten_voices()
     test_choosing_voices()
     test_a_duo_is_split_by_speaker()
+    test_the_narrator_hears_the_user()
     test_the_view_keeps_voices_and_lines()
     asyncio.run(_async_tests(root))
     for name, fn in (
