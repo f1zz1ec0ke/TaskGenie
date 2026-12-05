@@ -42,8 +42,6 @@ class MCPClient:
         if not path.exists():
             return client
         try:
-            # UTF-8, whatever the system's code page (cp1252 on most Windows
-            # machines would garble or refuse non-ASCII paths and values).
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (ValueError, OSError) as e:  # bad JSON, not UTF-8, unreadable
             client._connect_errors["<config>"] = f"can't read {path}: {e}"
@@ -74,28 +72,25 @@ class MCPClient:
                 self._connect_errors[name] = f"{type(e).__name__}: {e}"
 
     async def _connect_server(self, name: str, spec: dict[str, Any]) -> None:
-        if spec.get("docker"):
-            # In a container (taskgenie/sandbox.py): it sees none of this
-            # machine's files and only its own `env`.
-            from taskgenie.sandbox import SANDBOX
+        # In the runner (taskgenie/execd.py), like agents' code: an MCP
+        # server is someone else's program, and its tools run what agents
+        # ask. It gets a home of its own in the work folder, and its `env`.
+        from taskgenie.tools.work import NO_RUNNER, _session_home_env, runner_argv
 
-            error = await SANDBOX.ensure_ready(
-                snippets=False,
-                egress=(spec["docker"] or {}).get("network") == "packages",
-            )
-            if error:
-                raise RuntimeError(error)
-            docker_args, client_env = SANDBOX.mcp_argv(spec, spec.get("env"))
-            params = StdioServerParameters(
-                command=SANDBOX.docker or "docker", args=docker_args, env=client_env
-            )
-        else:
-            params = StdioServerParameters(
-                command=spec["command"],
-                args=spec.get("args", []),
-                env=spec.get("env"),
-                cwd=spec.get("cwd"),
-            )
+        if not CONFIG.exec_socket:
+            raise RuntimeError(NO_RUNNER)
+        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)[:60]
+        home = CONFIG.work_dir / "mcp" / (safe or "server")
+        argv = runner_argv(
+            str(spec.get("cwd") or home),
+            [str(spec["command"]), *(str(a) for a in spec.get("args", []))],
+            home,
+        )
+        params = StdioServerParameters(
+            command=argv[0],
+            args=argv[1:],
+            env={**_session_home_env(home), **(spec.get("env") or {})},
+        )
         read, write = await self._stack.enter_async_context(stdio_client(params))
         session = await self._stack.enter_async_context(ClientSession(read, write))
         await session.initialize()

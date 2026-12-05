@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
 import struct
 import sys
 import tempfile
@@ -454,9 +455,9 @@ async def test_retries_count_from_the_first_failure() -> None:
 
 
 def test_file_safety() -> None:
-    """Edits write through the checked handle; folders are made without
-    following a link; reads have a cap; Windows refuses ':'; a write to a
-    pipe nobody reads says so."""
+    """Edits replace the file whole, mode kept; folders are made without
+    following a link; reads have a cap; a write to a pipe nobody reads says
+    so."""
     import os
 
     a = _agent_with_folders()
@@ -464,10 +465,9 @@ def test_file_safety() -> None:
     a.read_workspace_paths = set()
     a.files_touched = {}
 
-    # An edit: in place (same file), mode kept.
+    # An edit: mode kept.
     (ws / "run.sh").write_text("echo old\n", encoding="utf-8")
-    if hasattr(os, "chmod") and os.name != "nt":
-        os.chmod(ws / "run.sh", 0o755)
+    os.chmod(ws / "run.sh", 0o755)
     before = os.stat(ws / "run.sh")
     msg = work._edit_once(
         ws,
@@ -479,80 +479,64 @@ def test_file_safety() -> None:
     )
     assert msg.startswith("edited"), msg
     assert (ws / "run.sh").read_text(encoding="utf-8") == "echo new\n"
-    after = os.stat(ws / "run.sh")
-    if os.name != "nt":
-        assert after.st_ino == before.st_ino and after.st_mode == before.st_mode
+    assert os.stat(ws / "run.sh").st_mode == before.st_mode
 
     # A folder that's a link out of the workspace: nothing made through it.
     outside = Path(tempfile.mkdtemp())
+    (ws / "linked").symlink_to(outside, target_is_directory=True)
     try:
-        (ws / "linked").symlink_to(outside, target_is_directory=True)
-        linked = True
-    except OSError:
-        linked = False  # (Windows without the right to make links)
-    if linked:
-        try:
-            r = work._write_workspace_io(
-                a, {"path": "linked/sub/x.txt", "content": "hi"}
-            )
-        except ValueError as e:  # _safe_path's own check
-            r = str(e)
-        assert not (outside / "sub").exists() and not (outside / "x.txt").exists(), r
+        r = work._write_workspace_io(a, {"path": "linked/sub/x.txt", "content": "hi"})
+    except ValueError as e:  # _safe_path's own check
+        r = str(e)
+    assert not (outside / "sub").exists() and not (outside / "x.txt").exists(), r
 
     # Reads have a cap.
     (ws / "big.csv").write_bytes(b"x" * (work.READ_MAX_BYTES + 1))
     r = work._read_workspace_io(a, {"path": "big.csv"})[0]
     assert "too large to read whole" in r and "head, tail or grep" in r, r
 
-    if os.name == "nt":
-        try:
-            work._safe_path(str(ws), "Chapter 1: The Beginning.md", "workspace")
-        except ValueError as e:
-            assert "':' can't be in a file name" in str(e)
-        else:
-            raise AssertionError("':' was taken")
-    if hasattr(os, "mkfifo"):
-        os.mkfifo(ws / "pipe.txt")
-        r = work._write_workspace_io(
-            a, {"path": "pipe.txt", "content": "x", "mode": "overwrite"}
-        )
-        assert "not a regular file" in r, r
+    os.mkfifo(ws / "pipe.txt")
+    r = work._write_workspace_io(
+        a, {"path": "pipe.txt", "content": "x", "mode": "overwrite"}
+    )
+    assert "not a regular file" in r, r
     print("[file_safety] OK")
 
 
 def test_npx_finds_the_global_commands() -> None:
-    """npx looks in node_modules/.bin folders and the global prefix's bin,
-    never PATH: a session's own npm folder gets links to the global Node
-    commands (or `npx tsc` fetches a stranger's "tsc"). What a session
-    installed itself isn't replaced."""
-    import os
+    """npx looks in node_modules/.bin folders and the global folder, never
+    PATH: the runner makes the image's global packages a session's own, as
+    links -- the package, and its commands pointing into it, like an install
+    (a command linked straight to the image's made `npm -g` refuse: EEXIST).
+    npm itself isn't linked; what a session installed isn't replaced."""
+    from taskgenie import execd
 
-    if os.name == "nt":
-        print(
-            "[npx_finds_the_global_commands] skipped (Windows: npm's global folder is per session)"
-        )
-        return
-    root = Path(tempfile.mkdtemp())
-    (root / "lib" / "node_modules" / "typescript" / "bin").mkdir(parents=True)
-    (root / "lib" / "node_modules" / "typescript" / "bin" / "tsc").write_text(
-        "#!/bin/sh\n"
+    root = Path(tempfile.mkdtemp()) / "lib" / "node_modules"
+    (root / "typescript" / "bin").mkdir(parents=True)
+    (root / "typescript" / "bin" / "tsc").write_text("#!/bin/sh\n")
+    commands = (
+        ("tsc", "../lib/node_modules/typescript/bin/tsc", "typescript"),
+        ("own", "../lib/node_modules/own/cli.js", "own"),
     )
-    (root / "bin").mkdir()
-    (root / "bin" / "tsc").symlink_to("../lib/node_modules/typescript/bin/tsc")
-    (root / "bin" / "python3").write_text("not node's")
-    saved = work._global_node_bins
-    work._global_node_bins = lambda: (root / "bin" / "tsc",)  # type: ignore[assignment]
+    assert execd._package_of("../lib/node_modules/@playwright/test/cli.js") == (
+        "@playwright/test"
+    )
+    assert execd._package_of("../lib/python3/x") is None
+    saved = execd._global_node_packages
+    execd._global_node_packages = lambda: (root, commands)  # type: ignore[assignment]
     try:
-        home = Path(tempfile.mkdtemp())
-        (home / ".npm-global" / "bin").mkdir(parents=True)
-        (home / ".npm-global" / "bin" / "own").write_text("installed by the session")
-        env = work._session_home_env(home)
-        bins = Path(env["npm_config_prefix"]) / "bin"
-        assert (bins / "tsc").is_symlink() and (bins / "tsc").resolve().name == "tsc"
-        assert (bins / "own").read_text() == "installed by the session"
-        assert not (bins / "python3").exists()
+        prefix = Path(tempfile.mkdtemp()) / ".npm-global"
+        (prefix / "bin").mkdir(parents=True)
+        (prefix / "bin" / "own").write_text("installed by the session")
+        execd._link_node_globals(prefix)
+        assert (prefix / "lib" / "node_modules" / "typescript").resolve() == (
+            root / "typescript"
+        ).resolve()
+        assert os.readlink(prefix / "bin" / "tsc") == commands[0][1]
+        assert (prefix / "bin" / "tsc").read_text() == "#!/bin/sh\n"
+        assert (prefix / "bin" / "own").read_text() == "installed by the session"
     finally:
-        work._global_node_bins = saved  # type: ignore[assignment]
+        execd._global_node_packages = saved  # type: ignore[assignment]
     print("[npx_finds_the_global_commands] OK")
 
 
@@ -673,8 +657,9 @@ def test_the_snippet_environment() -> None:
     first = [Path(p) for p in env["PATH"].split(os.pathsep)[:2]]
     assert first == work._session_bin_dirs(home), first
     assert all(str(d).startswith(str(home)) for d in first)
-    # Downloads are shared between sessions, under TaskGenie's data folder.
-    cache = Path(CONFIG.data_dir).resolve() / "cache"
+    # Downloads are shared between sessions, in the work folder (the
+    # runner's: never TaskGenie's own data).
+    cache = CONFIG.cache_dir
     assert env["PIP_CACHE_DIR"] == str(cache / "pip")
     assert env["npm_config_cache"] == str(cache / "npm")
     assert env["UV_CACHE_DIR"] == str(cache / "uv")
@@ -686,18 +671,6 @@ def test_workers_are_told_their_machine() -> None:
     assert f"Python {sys.version_info.major}.{sys.version_info.minor}" in note
     assert "TOOL REQUEST" in note and note in prompts.worker_prompt("W", "M", "Do it.")
     assert note not in prompts.manager_prompt("M", "CEO", "Lead it.")
-    if sys.platform == "win32":
-        assert "convert" not in note.split("programs:", 1)[1], (
-            "Windows' convert converts disks"
-        )
-    saved = CONFIG.exec_sandbox
-    object.__setattr__(CONFIG, "exec_sandbox", "docker")
-    prompts.machine_note.cache_clear()
-    try:
-        assert prompts.machine_note() == "", "snippets run in another image"
-    finally:
-        object.__setattr__(CONFIG, "exec_sandbox", saved)
-        prompts.machine_note.cache_clear()
     print("[workers_are_told_their_machine] OK")
 
 

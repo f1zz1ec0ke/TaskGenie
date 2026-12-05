@@ -140,7 +140,8 @@ def dump_large_tool_result(
     if not result_str or len(result_str) <= threshold_bytes:
         return result_str, None
 
-    Path(scratch_dir).mkdir(parents=True, exist_ok=True)
+    from taskgenie.tools.work import _safe_path, _write_text_safe
+
     safe_call = _SAFE_NAME_RE.sub("", call_id)[:24] or "x"
     safe_tool = _SAFE_NAME_RE.sub("", tool_name)[:24] or "tool"
     call_hash = hashlib.sha1(call_id.encode("utf-8")).hexdigest()[:8]
@@ -156,8 +157,10 @@ def dump_large_tool_result(
     paths: list[str] = []
     for idx, chunk in enumerate(chunks, start=1):
         filename = f"{base}-{idx:0{width}d}.log"
-        target = Path(scratch_dir) / filename
-        target.write_text(chunk, encoding="utf-8")
+        # Never through a link: agents' code (in the runner) can change
+        # the scratch folder while this writes (tools/work.py: _safe_open).
+        target = _safe_path(scratch_dir, filename)
+        _write_text_safe(target, Path(scratch_dir), chunk, "overwrite")
         paths.append(str(target))
 
     total_kb = max(1, len(result_str) // 1024)

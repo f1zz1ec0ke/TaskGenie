@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -48,9 +49,15 @@ from taskgenie.narrator import StoryNarrator
 from taskgenie.org import CURRENT_ORG, Org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
-from taskgenie.session import Session, _atomic_write_text
+from taskgenie.session import Session
 from taskgenie.tools.registry import REGISTRY
-from taskgenie.tools.work import _safe_open, is_link, walk_files, zip_workspace
+from taskgenie.tools.work import (
+    _safe_open,
+    is_link,
+    replace_safe,
+    walk_files,
+    zip_workspace,
+)
 from taskgenie.voices import usable as usable_voices
 
 logger = logging.getLogger(__name__)
@@ -239,10 +246,9 @@ def write_project_readme(
             hashlib.sha256(current).hexdigest() != session.data.readme_digest
         ):
             target = base / REPORT_FILE
-    # Atomic (temp file + os.replace) also means a link an agent planted
-    # there is replaced, never written through: the workspace is
-    # agent-writable.
-    _atomic_write_text(target, text)
+    # Replaced whole, never through a link (agents' code can change the
+    # project folder while this writes): see replace_safe.
+    replace_safe(target, base, text.encode("utf-8"))
     digest = (
         hashlib.sha256(text.encode("utf-8")).hexdigest() if target == readme else None
     )
@@ -261,12 +267,18 @@ def export_project(session: Session) -> Path:
     if not project_dir.exists() or not any(project_dir.iterdir()):
         raise FileNotFoundError("the project directory is empty, nothing to export")
     archive = project_dir.with_name(f"{project_dir.name}.zip")
-    tmp = archive.with_name(f".{archive.name}.{os.getpid()}.tmp")
+    # A temp file of its own (two sessions exporting one project don't share
+    # one), beside the project, in the projects folder itself.
+    fd, name = tempfile.mkstemp(
+        dir=archive.parent, prefix=f".{archive.name}.", suffix=".tmp"
+    )
+    tmp = Path(name)
     try:
-        with tmp.open("wb") as out:
+        with os.fdopen(fd, "wb") as out:
             zip_workspace(project_dir, EXPORT_LIMIT, out)
             out.flush()
             os.fsync(out.fileno())
+        os.chmod(tmp, 0o644)
         os.replace(tmp, archive)
     finally:
         tmp.unlink(missing_ok=True)

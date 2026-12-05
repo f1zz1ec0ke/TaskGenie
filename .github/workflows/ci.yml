@@ -41,17 +41,16 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: pytest tests/ -v --timeout=60
 
-  # The owner develops on Windows: exec (job objects, Git Bash, the
-  # environment it needs), file locking on saves and path handling differ.
-  test-windows:
-    runs-on: windows-latest
+  # The image, as compose.yaml runs it: built, and the runner's tests (the
+  # Node links, npm, MCP through the runner) run inside it.
+  image:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install -e ".[dev]"
-      - run: pytest tests/ -v --timeout=120
+      - run: docker build -t taskgenie --build-arg WITH_NODE=true .
+      - run: >-
+          docker run --rm -v "$PWD:/src:ro" -w /src -e PYTHONDONTWRITEBYTECODE=1
+          --entrypoint python taskgenie -m tests.test_runner_container
 
   # The web UI in a real browser: a whole session against the scripted model
   # (scripts/demo_llm.py), desktop and phone layouts, no console errors.

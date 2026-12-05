@@ -1,7 +1,8 @@
-# TaskGenie in a container: its agents' code (exec_code / exec_workspace,
-# MCP servers) runs in here, with only the projects folder from your machine
-# -- not your files, credentials or accounts. See compose.yaml to run it, and
-# README.md (Safety) for what this does and doesn't protect.
+# TaskGenie's image, for both of compose.yaml's containers: TaskGenie itself,
+# and the runner its agents' code (exec_code / exec_workspace, MCP servers)
+# runs in -- with only the projects folder from your machine, not your files,
+# credentials or accounts. See compose.yaml to run it, and README.md
+# (Safety) for what this does and doesn't protect.
 #
 #   docker build -t taskgenie .
 #   docker build -t taskgenie --build-arg WITH_NODE=true .     # agents get Node.js too
@@ -103,9 +104,11 @@ RUN if [ "$WITH_NODE" = "true" ]; then \
       && npm cache clean --force; \
     fi
 
-# Nothing runs as root. (/data and /projects belong to it: a volume takes
+# Nothing runs as root. (The volumes' folders belong to it: a volume takes
 # its owner from the image's folder.)
-RUN useradd --create-home --uid 1000 taskgenie  && mkdir -p /data /projects /config  && chown taskgenie:taskgenie /data /projects
+RUN useradd --create-home --uid 1000 taskgenie \
+ && mkdir -p /data /work /run/taskgenie /projects /config \
+ && chown taskgenie:taskgenie /data /work /run/taskgenie /projects
 
 COPY pyproject.toml README.md /tmp/taskgenie/
 COPY taskgenie /tmp/taskgenie/taskgenie
@@ -115,18 +118,18 @@ USER taskgenie
 WORKDIR /home/taskgenie
 
 # The model server runs on your machine (host.docker.internal from here).
-# Sessions and scratch live in the /data volume, deliverables in /projects
-# (mount a folder of yours there). Agents' code runs in this container: the
-# Docker snippet sandbox (TASKGENIE_EXEC_SANDBOX=docker) is for running
-# TaskGenie directly on your machine instead.
+# Sessions live in the /data volume (TaskGenie's alone), agents' scratch and
+# the sessions' homes in /work (shared with the runner), deliverables in
+# /projects (mount a folder of yours there).
 ENV TASKGENIE_BASE_URL=http://host.docker.internal:1234/v1 \
     TASKGENIE_DATA_DIR=/data/.taskgenie \
+    TASKGENIE_WORK_DIR=/work \
+    TASKGENIE_EXEC_SOCKET=/run/taskgenie/exec.sock \
     TASKGENIE_PROJECTS_DIR=/projects \
     TASKGENIE_MCP_CONFIG=/config/mcp.json \
     TASKGENIE_WEB_HOST=0.0.0.0 \
     TASKGENIE_WEB_PORT=8765 \
     TASKGENIE_WEB_OPEN_BROWSER=false \
-    TASKGENIE_EXEC_SANDBOX=none \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONUNBUFFERED=1
 

@@ -572,11 +572,12 @@ def _list_files(base: Path) -> tuple[list[dict[str, Any]], bool]:
     out: list[dict[str, Any]] = []
     if not base.exists():
         return out, False
-    for root, dirs, files in os.walk(base, followlinks=False):
-        # Never into a linked directory (a junction isn't a symlink to os.walk).
+    # Through folder handles: never into a linked folder, even one swapped in
+    # while it walks (agents' code, in the runner, can).
+    for root, dirs, files, _fd in os.fwalk(base, follow_symlinks=False):
         dirs[:] = sorted(d for d in dirs if not is_link(Path(root) / d))
         for name in sorted(files):
-            if name.endswith(".tg-edit-tmp"):
+            if name.endswith((".tg-edit-tmp", ".tg-tmp")):
                 continue
             full = Path(root) / name
             try:

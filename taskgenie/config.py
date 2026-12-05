@@ -112,30 +112,16 @@ class Config:
     # of compactions can't take over the priority slots.
     max_concurrent_system_llm: int = _env_int("TASKGENIE_MAX_CONCURRENT_SYSTEM_LLM", 1)
     exec_timeout_seconds: int = _env_int("TASKGENIE_EXEC_TIMEOUT", 60)
-    # Limits on what one exec_* snippet (and everything it starts) may use:
-    # processes and memory (a Windows job object, or the container), and
-    # how many snippets run at once in the whole process.
-    exec_max_processes: int = _env_int("TASKGENIE_EXEC_MAX_PROCESSES", 64)
-    exec_memory_mb: int = _env_int("TASKGENIE_EXEC_MEMORY_MB", 4096)
+    # How many snippets run at once, across every session. (What they may
+    # use together -- memory, processes -- is the runner container's limit:
+    # TASKGENIE_RUNNER_MEMORY / TASKGENIE_RUNNER_PIDS in compose.yaml.)
     exec_concurrency: int = _env_int(
         "TASKGENIE_EXEC_CONCURRENCY", max(2, min(8, os.cpu_count() or 4))
     )
-    # Where exec_* snippets run: "none" = on this machine, as you (a job
-    # object or process group bounds resources, nothing bounds files or the
-    # network); "docker" = each in a fresh container that sees only the
-    # workspace and its scratch (see taskgenie/sandbox.py).
-    exec_sandbox: str = _env("TASKGENIE_EXEC_SANDBOX", "none").strip().lower()
-    exec_image: str = _env("TASKGENIE_EXEC_IMAGE", "python:3.12-slim")
-    # A sandboxed snippet's network: "none", "packages" (HTTPS to
-    # exec_allowed_hosts only, through an egress proxy) or "full".
-    exec_network: str = _env("TASKGENIE_EXEC_NETWORK", "none").strip().lower()
-    exec_allowed_hosts: str = _env(
-        "TASKGENIE_EXEC_ALLOWED_HOSTS",
-        "pypi.org,files.pythonhosted.org,registry.npmjs.org,github.com,"
-        "codeload.github.com,objects.githubusercontent.com,"
-        "raw.githubusercontent.com",
-    )
-    exec_cpus: float = _env_float("TASKGENIE_EXEC_CPUS", 2.0)
+    # The runner's socket (taskgenie/execd.py): agents' code and MCP servers
+    # run only there, in a container of their own. compose.yaml sets it;
+    # without it nothing an agent wrote runs.
+    exec_socket: str = _env("TASKGENIE_EXEC_SOCKET", "")
     # Snippets can run a real headless browser (Python Playwright with
     # Chromium): workers are told to test web pages in it. The container
     # image built with WITH_BROWSER=true sets it.
@@ -181,6 +167,11 @@ class Config:
     llm_retry_seconds: float = _env_float("TASKGENIE_LLM_RETRY_SECONDS", 600.0)
     dump_tool_output_above_bytes: int = _env_int("TASKGENIE_DUMP_OVER_BYTES", 131072)
     data_dir: str = _env("TASKGENIE_DATA_DIR", ".taskgenie")
+    # What agents' code shares with TaskGenie besides the projects: their
+    # scratch folders, the sessions' homes, download caches. The runner
+    # mounts it; TaskGenie's own data (data_dir) it never sees. Default: in
+    # the data folder.
+    work_dir_setting: str = _env("TASKGENIE_WORK_DIR", "")
     mcp_config_path: str = _env("TASKGENIE_MCP_CONFIG", "./mcp.json")
     # Token budget tracking.
     max_session_tokens: int = _env_int("TASKGENIE_MAX_SESSION_TOKENS", 0)
@@ -219,14 +210,6 @@ class Config:
             )
         if self.max_depth < 1:
             errors.append(f"max_depth must be >= 1, got {self.max_depth}")
-        if self.exec_sandbox not in ("none", "docker"):
-            errors.append(
-                f"exec_sandbox must be none or docker, got {self.exec_sandbox!r}"
-            )
-        if self.exec_network not in ("none", "packages", "full"):
-            errors.append(
-                f"exec_network must be none, packages or full, got {self.exec_network!r}"
-            )
         if self.request_timeout_seconds <= 0:
             errors.append(
                 f"request_timeout_seconds must be > 0, got {self.request_timeout_seconds}"
@@ -297,7 +280,16 @@ class Config:
     @property
     def scratch_dir(self) -> Path:
         # Kept for backward-compat with the older work tools that took a raw path.
-        return Path(self.data_dir) / "scratch"
+        return self.work_dir / "scratch"
+
+    @property
+    def work_dir(self) -> Path:
+        return Path(self.work_dir_setting or Path(self.data_dir) / "work")
+
+    @property
+    def cache_dir(self) -> Path:
+        """Download caches every session's snippets share (pip, npm, uv)."""
+        return self.work_dir / "cache"
 
 
 CONFIG = Config()

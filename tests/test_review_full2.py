@@ -8,11 +8,8 @@ from __future__ import annotations
 import asyncio
 import io
 import json
-import os
-import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 from typing import Any
 
@@ -338,75 +335,13 @@ def test_agent_text_cant_send_terminal_escapes() -> None:
     print("[agent_text_cant_send_terminal_escapes] OK")
 
 
-# -- exec on Windows -----------------------------------------------------------------------
-
-
-def _alive(pid: int) -> bool:
-    import ctypes
-
-    k32 = ctypes.WinDLL("kernel32")
-    k32.OpenProcess.restype = ctypes.c_void_p
-    handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-    if not handle:
-        return False
-    code = ctypes.c_ulong()
-    k32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
-    k32.CloseHandle(ctypes.c_void_p(handle))
-    return code.value == 259  # STILL_ACTIVE
-
-
-async def test_windows_exec_times_out_and_works() -> None:
-    if os.name != "nt":
-        print("[windows_exec_times_out_and_works] skipped (not Windows)")
-        return
-    restore = _install(ScriptLLM({}))
-    saved = CONFIG.exec_timeout_seconds
-    object.__setattr__(CONFIG, "exec_timeout_seconds", 2)
-    try:
-        _ceo, _mgr, dev = _team()
-        code = (
-            "import os, subprocess, sys, time\n"
-            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            "open('child.pid', 'w').write(str(child.pid))\n"
-            "time.sleep(60)\n"
-        )
-        started = time.monotonic()
-        out = await work._exec_code(dev, {"language": "python", "code": code})
-        assert "TIMEOUT" in out and time.monotonic() - started < 10, out
-        pid = int(Path(dev.scratch_dir, "child.pid").read_text())
-        await asyncio.sleep(0.5)
-        assert not _alive(pid), "the snippet's child outlived the timeout"
-        # The environment Windows programs need: asyncio, sockets.
-        out = await work._exec_code(
-            dev,
-            {"language": "python", "code": "import asyncio, socket; print('net ok')"},
-        )
-        assert "exit_code=0" in out and "net ok" in out, out
-    finally:
-        object.__setattr__(CONFIG, "exec_timeout_seconds", saved)
-        restore()
-    print("[windows_exec_times_out_and_works] OK")
-
-
 def test_links_arent_followed_out_of_the_workspace() -> None:
     base = Path(tempfile.mkdtemp(prefix="tg-ws-"))
     outside = Path(tempfile.mkdtemp(prefix="tg-outside-"))
     (outside / "secret.txt").write_text("secret", encoding="utf-8")
     (base / "real.txt").write_text("mine", encoding="utf-8")
     link = base / "linked"
-    if os.name == "nt":
-        made = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
-            capture_output=True,
-            check=False,
-        )
-        if made.returncode != 0:
-            print(
-                "[links_arent_followed_out_of_the_workspace] skipped (can't make a junction)"
-            )
-            return
-    else:
-        link.symlink_to(outside, target_is_directory=True)
+    link.symlink_to(outside, target_is_directory=True)
     try:
         names = [p.name for p in work.walk_files(base)]
         assert names == ["real.txt"], names
@@ -422,10 +357,7 @@ def test_links_arent_followed_out_of_the_workspace() -> None:
             archive.unlink()
         assert all("secret" not in n for n in zipped), zipped
     finally:
-        if os.name == "nt":
-            os.rmdir(link)  # removes the junction, not its target
-        else:
-            link.unlink()
+        link.unlink()
     print("[links_arent_followed_out_of_the_workspace] OK")
 
 
@@ -519,7 +451,6 @@ async def _async_tests(root: Path) -> None:
     await test_a_session_is_saved_while_its_turn_runs(root / "autosave")
     await test_a_report_that_isnt_a_string_is_kept_as_text()
     await test_the_ceo_finishing_stops_its_whole_team()
-    await test_windows_exec_times_out_and_works()
     for name in ("route", "csp"):
         (root / name).mkdir()
     await test_a_message_for_another_session_is_refused(root / "route")

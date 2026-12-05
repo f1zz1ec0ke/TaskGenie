@@ -571,15 +571,9 @@ async def test_a_malformed_command_doesnt_end_the_connection(tmp_path: Path) -> 
 
 def test_odds_and_ends() -> None:
     from taskgenie import voices
-    from taskgenie.sandbox import _mount
 
     for _ in range(500):
         assert len(voices.resolve("surprise+cynic")) == 2
-    assert _mount("/p/proj,v2", "/w") == 'type=bind,"source=/p/proj,v2",target=/w'
-    assert (
-        _mount("/p/x", "/w", readonly=True)
-        == "type=bind,source=/p/x,target=/w,readonly"
-    )
     print("[odds_and_ends] OK")
 
 

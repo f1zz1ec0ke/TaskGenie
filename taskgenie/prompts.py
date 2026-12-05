@@ -301,16 +301,9 @@ _PROGRAMS = (
 def machine_note() -> str:
     """What snippets can use on this machine, looked up once: a worker who
     knows what's there doesn't spend turns finding out, and asks for what
-    isn't. Empty with the Docker snippet sandbox (snippets run elsewhere)."""
-    if CONFIG.exec_sandbox == "docker":
-        return ""
+    isn't. (Looked up here: the runner's container is the same image.)"""
     modules = [pkg for mod, pkg in _PY_MODULES.items() if importlib.util.find_spec(mod)]
-    # (Windows has a `convert` of its own: it converts disks, not pictures.)
-    programs = [
-        p
-        for p in _PROGRAMS
-        if shutil.which(p) and not (p == "convert" and sys.platform == "win32")
-    ]
+    programs = [p for p in _PROGRAMS if shutil.which(p)]
     python = f"Python {sys.version_info.major}.{sys.version_info.minor}"
     with_modules = f" (with {', '.join(modules)})" if modules else ""
     return (

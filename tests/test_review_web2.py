@@ -113,67 +113,6 @@ def test_an_older_save_never_lands_after_a_newer_one(tmp_path: Path) -> None:
     print("[an_older_save_never_lands_after_a_newer_one] OK")
 
 
-def test_access_denied_is_retried(tmp_path: Path) -> None:
-    """W22: on Windows, replacing (or reading) state.json while a web
-    request has it open fails for a moment; that used to crash the session
-    (or 500 the request)."""
-    saved = session_module._RETRY_ACCESS_DENIED
-    session_module._RETRY_ACCESS_DENIED = True
-    try:
-        calls = {"n": 0}
-
-        def flaky() -> str:
-            calls["n"] += 1
-            if calls["n"] < 3:
-                raise PermissionError(13, "Access is denied")
-            return "ok"
-
-        assert session_module._retry_on_windows(flaky) == "ok" and calls["n"] == 3
-
-        def always() -> None:
-            raise PermissionError(13, "Access is denied")
-
-        try:
-            session_module._retry_on_windows(always)
-            raise AssertionError("gives up eventually")
-        except PermissionError:
-            pass
-    finally:
-        session_module._RETRY_ACCESS_DENIED = saved
-
-    if sys.platform == "win32":
-        # The real thing: readers polling state.json (far more often than
-        # the UI's every few seconds) while saves replace it.
-        with isolated(tmp_path):
-            session = Session.create("windows replace")
-            ceo = _team(3)
-            snapshot(session, ceo)
-            stop = threading.Event()
-            errors: list[BaseException] = []
-
-            def reader() -> None:
-                while not stop.is_set():
-                    try:
-                        Session.load(session.session_id, agents=False)
-                    except BaseException as e:  # noqa: BLE001 -- collected for the assertion
-                        errors.append(e)
-                    time.sleep(0.003)
-
-            threads = [threading.Thread(target=reader) for _ in range(3)]
-            for t in threads:
-                t.start()
-            try:
-                for i in range(60):
-                    ceo.messages.append({"role": "user", "content": str(i)})
-                    snapshot(session, ceo)
-            finally:
-                stop.set()
-                for t in threads:
-                    t.join()
-            assert not errors, errors[:3]
-    print("[access_denied_is_retried] OK")
-
-
 def test_a_crash_mid_save_leaves_the_last_save_whole(tmp_path: Path) -> None:
     """W25: changed agents were rewritten in place before state.json, so a
     crash in between mixed two saves. They now go to new files and
@@ -361,7 +300,6 @@ def main() -> int:
     for name in ("order", "denied", "crash", "lose"):
         (root / name).mkdir()
     test_an_older_save_never_lands_after_a_newer_one(root / "order")
-    test_access_denied_is_retried(root / "denied")
     test_a_crash_mid_save_leaves_the_last_save_whole(root / "crash")
     test_loading_refuses_to_lose_agents(root / "lose")
     print("\nAll web review (round 2) tests passed.")

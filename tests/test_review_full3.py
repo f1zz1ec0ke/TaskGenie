@@ -339,13 +339,6 @@ async def test_listing_skips_dependencies_and_is_capped() -> None:
 
 
 def _make_link(link: Path, target: Path) -> bool:
-    if os.name == "nt":
-        made = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
-            capture_output=True,
-            check=False,
-        )
-        return made.returncode == 0
     link.symlink_to(target, target_is_directory=True)
     return True
 
@@ -366,10 +359,7 @@ def test_export_doesnt_follow_links(tmp_path: Path) -> None:
                 "secret" in n for n in names
             ), names
         finally:
-            if os.name == "nt":
-                os.rmdir(link)
-            else:
-                link.unlink()
+            link.unlink()
     print("[export_doesnt_follow_links] OK")
 
 
@@ -519,22 +509,6 @@ async def test_back_to_its_task_after_answering() -> None:
         BUS.unsubscribe(queue)
         restore()
     print("[back_to_its_task_after_answering] OK")
-
-
-def test_windows_device_names_are_refused() -> None:
-    if os.name != "nt":
-        print("[windows_device_names_are_refused] skipped (not Windows)")
-        return
-    d = tempfile.mkdtemp()
-    for name in ("NUL", "sub/nul.txt", "COM1.log", "notes\\aux"):
-        try:
-            work._safe_path(d, name)
-            raise AssertionError(f"{name} was allowed")
-        except ValueError as e:
-            assert "device" in str(e)
-    for name in ("console.txt", "null.py", "com10.txt"):
-        work._safe_path(d, name)
-    print("[windows_device_names_are_refused] OK")
 
 
 class _SilentLLM:
@@ -899,7 +873,6 @@ def main() -> int:
         (root / name).mkdir()
         fn(root / name)
     test_the_narrator_keeps_events_short()
-    test_windows_device_names_are_refused()
     print("\nAll third-review regression tests passed.")
     return 0
 

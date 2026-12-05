@@ -24,7 +24,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
-import os
 import sys
 import tempfile
 from pathlib import Path
@@ -77,10 +76,7 @@ async def test_mcp_call_tool_timeout_returns_specific_error() -> None:
 async def test_exec_code_uses_start_new_session_on_posix(tmp_path: Path) -> None:
     """exec_code must pass start_new_session=True to create_subprocess_exec
     so the child becomes its own process group leader. Without that, killpg
-    on timeout has nothing to target. Windows can't do this -- skip there."""
-    if sys.platform == "win32":
-        print("[exec_code_uses_start_new_session_on_posix] SKIP (Windows)")
-        return
+    on timeout has nothing to target."""
 
     captured_kwargs: dict = {}
     original = asyncio.create_subprocess_exec
@@ -134,11 +130,7 @@ def test_kill_proc_tree_handles_dead_pid() -> None:
         def kill(self) -> None:
             raise ProcessLookupError
 
-    # Should not raise. (The POSIX branch needs os.killpg, which Windows
-    # doesn't have -- and never takes: on_posix comes from os.name.)
-    if hasattr(os, "killpg"):
-        work_module._kill_proc_tree(_DeadProc(), on_posix=True)
-    work_module._kill_proc_tree(_DeadProc(), on_posix=False)
+    work_module._kill_proc_tree(_DeadProc())  # should not raise
     print("[kill_proc_tree_handles_dead_pid] OK")
 
 
@@ -193,14 +185,15 @@ async def test_mcp_close_is_idempotent_after_error() -> None:
 
 
 async def test_edit_workspace_writes_in_place(tmp_path: Path) -> None:
-    """An edit is written back through the handle its read was checked on:
-    in place, no temp file and no rename by path (a folder swapped for a
-    link in between sent a rename's file outside the workspace). So there's
-    nothing to clean up, and os.replace isn't used at all."""
+    """An edit replaces the file whole (a reader or a crash never sees half
+    of it), renamed relative to its folder's handle -- never by path: a
+    folder swapped for a link in between sent a path rename's file outside
+    the workspace. Nothing is left behind; the file's mode stays."""
     workspace = tmp_path / "ws"
     workspace.mkdir()
     target = workspace / "file.txt"
     target.write_text("hello world", encoding="utf-8")
+    target.chmod(0o755)
 
     class _Agent:
         workspace_dir = str(workspace)
@@ -208,10 +201,12 @@ async def test_edit_workspace_writes_in_place(tmp_path: Path) -> None:
 
     original_replace = work_module.os.replace
 
-    def boom(src, dst):
-        raise AssertionError("an edit renamed a file by path")
+    def by_handle(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if src_dir_fd is None or dst_dir_fd is None:
+            raise AssertionError("an edit renamed a file by path")
+        original_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
-    work_module.os.replace = boom
+    work_module.os.replace = by_handle
     try:
         result = await work_module._edit_workspace(
             _Agent(),
@@ -221,7 +216,8 @@ async def test_edit_workspace_writes_in_place(tmp_path: Path) -> None:
         work_module.os.replace = original_replace
     assert result.startswith("edited"), result
     assert target.read_text(encoding="utf-8") == "HELLO world"
-    assert list(workspace.glob("*.tg-edit-tmp")) == []
+    assert sorted(p.name for p in workspace.iterdir()) == ["file.txt"]
+    assert target.stat().st_mode & 0o777 == 0o755
     print("[edit_workspace_writes_in_place] OK")
 
 

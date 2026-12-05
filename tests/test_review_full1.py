@@ -241,31 +241,6 @@ def test_hired_names_never_become_paths() -> None:
     print("[hired_names_never_become_paths] OK")
 
 
-def test_windows_shell_skips_the_wsl_launcher() -> None:
-    if os.name != "nt":
-        print("[windows_shell_skips_the_wsl_launcher] skipped (not Windows)")
-        return
-    system32 = os.path.join(
-        os.environ.get("SystemRoot", r"C:\Windows"), "System32", "bash.exe"
-    )
-    assert work._is_wsl_launcher(system32)
-    assert work._is_wsl_launcher(
-        r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\bash.exe"
-    )
-    saved_which, saved_isfile = work.shutil.which, work.os.path.isfile
-    fake_git_bash = r"D:\tools\Git\bin\bash.exe"
-    work.shutil.which = lambda n: {
-        "bash": system32,
-        "git": r"D:\tools\Git\cmd\git.exe",
-    }.get(n)
-    work.os.path.isfile = lambda p: p in (system32, fake_git_bash)
-    try:
-        assert work._find_shell() == fake_git_bash
-    finally:
-        work.shutil.which, work.os.path.isfile = saved_which, saved_isfile
-    print("[windows_shell_skips_the_wsl_launcher] OK")
-
-
 # -- terminal ------------------------------------------------------------------------------
 
 
@@ -478,7 +453,6 @@ def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="tg-full1-"))
     asyncio.run(_async_tests(root))
     test_hired_names_never_become_paths()
-    test_windows_shell_skips_the_wsl_launcher()
     test_agent_text_is_not_rich_markup()
     test_command_replies_survive_a_resync()
     test_chat_ids_stay_unique_past_the_cap()

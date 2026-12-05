@@ -66,7 +66,16 @@ class Smoke:
             subprocess.Popen(  # noqa: S603 -- our own scripts
                 args,
                 cwd=self.tmp,
-                env={**os.environ, **env},
+                # None of the environment's TaskGenie settings (in a container,
+                # compose puts .env there): only this run's.
+                env={
+                    **{
+                        k: v
+                        for k, v in os.environ.items()
+                        if not k.startswith("TASKGENIE_")
+                    },
+                    **env,
+                },
                 stdout=log.open("wb"),
                 stderr=subprocess.STDOUT,
             )
@@ -90,6 +99,23 @@ class Smoke:
             {},
         )
         _wait_http(f"http://127.0.0.1:{model_port}/v1/models")
+        # A runner of its own (agents' code runs only there).
+        runner = self.tmp / "runner" / "exec.sock"
+        self.spawn(
+            "runner",
+            [
+                sys.executable,
+                str(ROOT / "taskgenie" / "execd.py"),
+                "serve",
+                "--socket",
+                str(runner),
+            ],
+            {},
+        )
+        for _ in range(200):
+            if runner.exists():
+                break
+            time.sleep(0.05)
         (self.tmp / "none.json").write_text("{}", encoding="utf-8")
         self.spawn(
             "server",
@@ -111,6 +137,10 @@ class Smoke:
                 "TASKGENIE_MODEL": "demo",
                 "TASKGENIE_MCP_CONFIG": str(self.tmp / "none.json"),
                 "TASKGENIE_DATA_DIR": str(self.tmp / "data"),
+                "TASKGENIE_WORK_DIR": str(self.tmp / "work"),
+                "TASKGENIE_EXEC_SOCKET": str(runner),
+                "TASKGENIE_WEB_HOST": "127.0.0.1",
+                "TASKGENIE_WEB_OPEN_BROWSER": "false",
                 "TASKGENIE_PROJECTS_DIR": str(self.tmp / "projects"),
                 "TASKGENIE_WEB_TOKEN": TOKEN,
                 "TASKGENIE_MAX_CONCURRENT_LLM": "4",

@@ -52,9 +52,8 @@ Two storage zones per session:
 | `taskgenie/web/static/` | No-build frontend: `index.html`, `style.css`, `js/{app,store,graph,util}.js`, `vendor/` (Preact+htm, Cytoscape, qrcode-generator, with licenses). |
 | `scripts/demo_llm.py` | Scripted OpenAI-compatible server (streams, reasoning, a small company) for demos and end-to-end tests without a model. `--company N` / `--chaos P` / `--slots K` make it a scale and fault rehearsal; `GET /demo/stats`. |
 | `scripts/web_smoke.py` | Headless-browser smoke test of the web UI (Playwright) against the demo model; a CI job. |
-| `taskgenie/tools/work.py` | Worker tool schemas + dispatchers (read/write/edit/exec on scratch + workspace). Snippets: `_run_argv` (the process-wide cap), `_run_confined` (job object / process group, output cap, timeout), `_run_sandboxed` (Docker). |
-| `taskgenie/sandbox.py` | `SANDBOX`: running snippets and MCP servers in Docker containers (`TASKGENIE_EXEC_SANDBOX=docker`): one-time setup, the `docker run` command lines, removing containers. |
-| `taskgenie/sandbox_proxy.py` | The egress proxy sandboxed snippets reach the network through with `TASKGENIE_EXEC_NETWORK=packages` (runs in its own container; standard library only). |
+| `taskgenie/tools/work.py` | Worker tool schemas + dispatchers (read/write/edit/exec on scratch + workspace). File safety: `_safe_path`, `_safe_open` / `_open_dir` (every folder from a trusted root, through no link), `replace_safe`. Snippets: `_run_argv` (the process-wide cap, the scrubbed environment), `_run_confined` (the runner's client: output cap, timeout). |
+| `taskgenie/execd.py` | The runner: the daemon in the runner container that runs agents' code and MCP servers (a Unix socket; a process per connection, its stdio passed as file descriptors; its process group and marked escapees killed when it ends or the client goes), and the client TaskGenie starts for each (`python -I execd.py run`). Standard library only. |
 | `Dockerfile`, `compose.yaml` | All of TaskGenie in a container. |
 | `taskgenie/tools/management.py` | Manager + CEO tool schemas (hire/assign/await/review/rehire/fire/ask_user/complete/...). Dispatched directly by `Agent._execute_tool`. |
 | `taskgenie/tools/registry.py` | Tool registration, signature hashing for resume-time diff. |
@@ -193,17 +192,22 @@ Two storage zones per session:
   clipboard or redraw the prompt being answered. Anything an agent wrote
   (names, reports, file names) printed to the terminal is `clean()`ed.
 
-- **Agents' code runs only through `_run_argv`.** Anything that runs
-  code an agent wrote (or a command it chose) starts through it: that's
-  where the concurrency cap, the job object (Windows: started suspended,
-  joined, then resumed), the process group, the session home and the
-  Docker sandbox apply. With `TASKGENIE_EXEC_SANDBOX=docker` a snippet
-  that can't get a container doesn't run -- never fall back to the host.
-  Pass values into a container in the client's environment (`-e NAME`),
-  never on its command line, and never pass TaskGenie's own environment.
+- **Agents' code runs only in the runner.** Anything that runs code an
+  agent wrote, a command it chose or an MCP server starts through
+  `runner_argv` (tools/work.py) -- snippets through `_run_argv`, which
+  adds the concurrency cap and the scrubbed environment. Never in
+  TaskGenie's container, and if the runner isn't there, not at all. Never
+  pass TaskGenie's own environment. The client is started as `python -I`
+  on execd.py: it must never import from a folder agents' code can write.
 
-- **Walk the workspace with `walk_files` / `is_link`** (tools/work.py),
-  never `rglob` or bare `os.walk`: both follow Windows junctions out of it.
+- **The workspace and scratch change under you.** Agents' code (in the
+  runner) can swap any file or folder there for a link at any moment --
+  to TaskGenie's own data, from TaskGenie's side. Open, create, replace
+  and delete there only through `_safe_open`, `replace_safe`,
+  `_make_parents` / `_make_dirs`, `_remove_safe` (every folder from a
+  trusted root, through no link), never by path (`Path.write_text`,
+  `open`, `os.replace`, `mkdir(parents=True)`, `shutil`). Walk with
+  `walk_files` (os.fwalk) / `is_link`, never `rglob` or bare `os.walk`.
 
 - **Workspace writes hold the file's lock.** A tool that reads, changes
   and replaces a workspace file runs under `_under_file_lock` (see
@@ -282,6 +286,11 @@ Two storage zones per session:
 
 ## Testing conventions
 
+- Tests run on Linux, like TaskGenie: in its image (README:
+  Development) or CI. `tests/__init__.py` drops any `TASKGENIE_*`
+  variable from the environment and starts a runner of the tests' own
+  (`tests.RUNNER_SOCKET`), so agents' code in tests runs as it does for
+  real.
 - Every test file is a standalone `python -m tests.test_X` script
   with its own `main()` (CI runs the same functions under pytest).
   Tests print `[name] OK` per case and a summary at the end.
@@ -356,7 +365,6 @@ Two storage zones per session:
   no-shrink compaction the floor should advance so the next 4 turns
   skip the archivist. Transient failures should NOT advance the
   floor.
-- **Symlink/path test fails on macOS:** `O_NOFOLLOW` constant differs
-  and `/proc/self/fd` doesn't exist. The code degrades to leaf-only
-  protection there; the test suite skips the parent-component check
-  when `/proc/self/fd` is absent.
+- **A snippet or MCP server doesn't run:** is the runner up
+  (`docker compose ps`, `docker compose logs runner`)? TaskGenie says at
+  start whether it answers (`execd.ping`).

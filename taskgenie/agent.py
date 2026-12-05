@@ -533,7 +533,13 @@ class Agent:
         agent.prompt_tokens = d.get("prompt_tokens", 0)
         agent.completion_tokens = d.get("completion_tokens", 0)
         agent.cached_tokens = d.get("cached_tokens", 0)
-        agent.scratch_dir = d["scratch_dir"]
+        # Where the session's scratch folders are now (the work folder; an
+        # older session's paths pointed among its own files).
+        agent.scratch_dir = (
+            scratch_for(agent.id, root=org.scratch_root)
+            if org.scratch_root
+            else d["scratch_dir"]
+        )
         agent.workspace_dir = org.workspace_root
         org.agents[agent.id] = agent
         return agent

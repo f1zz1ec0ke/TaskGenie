@@ -722,18 +722,11 @@ async def test_a_runaway_reasoning_is_clipped() -> None:
 
 
 def test_concurrent_writes_into_new_folders_stay_inside(tmp_path: Path) -> None:
-    """Windows: `resolve()` keeps the extended-length prefix when a folder on the path
-    appears while it runs -- another agent's write creating it -- and the
-    containment check then refused a write inside the workspace ("'src/
-    physics.py' leads outside the workspace"): half of all concurrent writes
-    into new folders in a stress test, and an intermittent smoke failure."""
+    """Concurrent writes into folders another write is creating stay
+    inside, and none is refused as leading outside (on Windows `resolve()`
+    once refused half of them)."""
     import threading
 
-    assert work._plain_path(Path("\\\\?\\C:\\ws\\a.py")) == Path("C:\\ws\\a.py")
-    assert work._plain_path(Path("\\\\?\\UNC\\srv\\share\\a.py")) == Path(
-        "\\\\srv\\share\\a.py"
-    )
-    assert work._plain_path(Path("/tmp/ws/a.py")) == Path("/tmp/ws/a.py")
     refused: list[str] = []
     for rnd in range(40):
         start = threading.Barrier(12)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import shutil
+import signal
 import sys
 from collections.abc import Callable
 from datetime import datetime
@@ -47,12 +48,12 @@ async def _main(
     """Run TaskGenie: one session (`task` or `resume`), or the persistent
     server (`serve`). Returns the process exit code."""
     console = Console(stderr=True) if headless else Console()
-    _announce_exec_mode(console)
-    if CONFIG.exec_sandbox == "docker":
-        from taskgenie.sandbox import SANDBOX
-
-        # Snippet containers a run that was killed left behind.
-        await asyncio.to_thread(SANDBOX.remove_leftovers)
+    # `docker stop` (and start.cmd stop / update, a restart) sends SIGTERM:
+    # stop like Ctrl+C -- running sessions are saved -- not at once.
+    main_task = asyncio.current_task()
+    assert main_task is not None
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, _terminate, main_task)
+    await _announce_exec_mode(console)
     mcp = await MCPClient.from_config(CONFIG.mcp_config_path)
     broker = None if headless else PromptBroker()
     manager = SessionManager(
@@ -278,23 +279,31 @@ def _wire_terminal(
     return on_line
 
 
-def _announce_exec_mode(console: Console) -> None:
-    """Say where agents' code runs: on this machine, as you, unless it's
-    sandboxed (or TaskGenie itself runs in a container)."""
-    if CONFIG.exec_sandbox == "docker":
+_TERMINATED = False
+
+
+def _terminate(main_task: asyncio.Task[Any]) -> None:
+    global _TERMINATED
+    _TERMINATED = True
+    main_task.cancel()
+
+
+async def _announce_exec_mode(console: Console) -> None:
+    """Say whether agents' code can run: only in the runner (taskgenie/execd.py)."""
+    from taskgenie import execd
+    from taskgenie.tools.work import NO_RUNNER
+
+    if not CONFIG.exec_socket:
+        console.print(Text(f"Agents' code can't run: {NO_RUNNER}.", style="yellow"))
+        return
+    problem = await asyncio.to_thread(execd.ping, CONFIG.exec_socket)
+    if problem is None:
+        console.print(Text("Agents' code runs in the runner container.", style="dim"))
+    else:
         console.print(
             Text(
-                f"Agents' code runs in Docker containers ({CONFIG.exec_image}, "
-                f"network: {CONFIG.exec_network}).",
-                style="dim",
-            )
-        )
-    elif not Path("/.dockerenv").exists():
-        console.print(
-            Text(
-                "Agents' code (exec_code / exec_workspace) runs on this machine as "
-                "you: it can read and change anything you can. Set "
-                "TASKGENIE_EXEC_SANDBOX=docker to run it in containers (README: Safety).",
+                f"The runner isn't answering yet ({problem}): agents' code runs once it "
+                "does (docker compose ps: is the runner service up?).",
                 style="yellow",
             )
         )
@@ -398,14 +407,15 @@ def _delete_session(session_id: str, force: bool = False) -> int:
             console.print("[yellow]Cancelled.[/]")
             return 1
     if Session.run_lock_held(session_dir):
-        # Deleted under it, a running session's saves fail from then on (on
-        # Windows the delete stops halfway, at a file it holds open).
+        # Deleted under it, a running session's saves fail from then on.
         console.print(
             f"[red]Session {session_id} is running[/] (here or in another TaskGenie "
             "process): stop it first."
         )
         return 1
     shutil.rmtree(session_dir)
+    # Its agents' scratch folders and home (the work folder).
+    shutil.rmtree(CONFIG.work_dir / session_dir.name, ignore_errors=True)
     console.print(f"[green]Deleted session:[/] {session_id}")
     return 0
 
@@ -630,6 +640,16 @@ def cli() -> None:
         ),
     )
     args = parser.parse_args()
+    if sys.platform != "linux":
+        # Agents' code runs in the runner container, beside TaskGenie's own:
+        # TaskGenie runs in its container, on any machine with Docker.
+        print(
+            "TaskGenie runs in Docker: start it with start.cmd (Windows) or "
+            "./start.sh (macOS, Linux), or `docker compose up -d` (README: Quick "
+            "start).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
     # --json implies --headless.
     headless: bool = args.headless or args.json_output or CONFIG.headless
@@ -663,8 +683,8 @@ def cli() -> None:
     if args.port is not None and not (0 < args.port < 65536):
         parser.error("--port must be between 1 and 65535")
 
-    sys.exit(
-        asyncio.run(
+    try:
+        code = asyncio.run(
             _main(
                 task=" ".join(args.task) if args.task else None,
                 resume=args.resume,
@@ -678,7 +698,9 @@ def cli() -> None:
                 port=args.port or CONFIG.web_port,
             )
         )
-    )
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        code = 143 if _TERMINATED else 130  # (saved: see _main's finally)
+    sys.exit(code)
 
 
 if __name__ == "__main__":

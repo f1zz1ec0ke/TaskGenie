@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as _dt
+import fcntl
 import functools
 import hashlib
 import json
@@ -40,7 +41,7 @@ import logging
 import os
 import re
 import secrets
-import sys
+import shutil
 import tempfile
 import threading
 import time
@@ -49,7 +50,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 from taskgenie.config import CONFIG
 from taskgenie.tools.registry import REGISTRY
@@ -65,8 +66,6 @@ STATE_FORMAT = 3
 JOURNAL_SUFFIX = ".jsonl"
 PROJECTS_ROOT_ENV = "TASKGENIE_PROJECTS_DIR"
 DEFAULT_PROJECTS_ROOT = "TaskGenie"
-
-_T = TypeVar("_T")
 
 
 def make_session_id(task: str) -> str:
@@ -291,8 +290,28 @@ class Session:
         return self.root_dir / VIEW_FILE
 
     @property
+    def work_dir(self) -> Path:
+        """What the session's agents' code shares with it (the runner mounts
+        the work folder): their scratch folders and the session's home."""
+        return CONFIG.work_dir / self.session_id
+
+    @property
     def scratch_root(self) -> Path:
-        return self.root_dir / "scratch"
+        return self.work_dir / "scratch"
+
+    def move_work_dirs(self) -> None:
+        """An older session kept its scratch folders and home among its own
+        files, where the runner can't reach them: move them to the work
+        folder. Blocking (in a thread when a session is running)."""
+        for name in ("scratch", "home"):
+            old, new = self.root_dir / name, self.work_dir / name
+            if not old.is_dir() or old.is_symlink():
+                continue
+            if new.is_dir() and not new.is_symlink() and not any(new.iterdir()):
+                new.rmdir()  # (made empty meanwhile: nothing to lose)
+            if not os.path.lexists(new):
+                new.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(old), str(new))
 
     @property
     def project_dir(self) -> Path:
@@ -739,8 +758,7 @@ class Session:
                     try:
                         stale.unlink()
                     except OSError:
-                        # (Windows: a reader has it open.) The next save
-                        # tries again.
+                        # The next save tries again.
                         logger.debug(f"could not remove {stale}", exc_info=True)
             saved = dict(self._saved_fingerprints)
             for aid, fp in prepared.fingerprints.items():
@@ -797,7 +815,7 @@ class Session:
                 f.flush()
                 os.fsync(f.fileno())
 
-        _retry_on_windows(append)
+        append()
         return _Journal(
             op.name,
             base_count + len(lines),
@@ -822,7 +840,7 @@ class Session:
         """Whether a process holds `root_dir`'s run lock (it's running that
         session). Takes the lock to see, and lets go at once."""
         try:
-            fd = _take_run_lock(root_dir)
+            fd = _take_run_lock(root_dir, make=False)
         except RuntimeError:
             return True
         _drop_run_lock(fd)
@@ -834,9 +852,19 @@ class Session:
         process runs it). Locked after loading, another process could save
         the session in between: the stale load would later write over what
         it saved."""
-        fd = _take_run_lock(CONFIG.sessions_dir / session_id)
+        root = CONFIG.sessions_dir / session_id
+        # A session that exists: an unknown id (a typo, a deleted session)
+        # left a folder with only a lock file behind, and "../x" made one
+        # outside the sessions folder.
+        if (
+            root.resolve().parent != CONFIG.sessions_dir.resolve()
+            or not (root / STATE_FILE).is_file()
+        ):
+            raise FileNotFoundError(f"no session {session_id!r}")
+        fd = _take_run_lock(root, make=False)
         try:
             session = Session.load(session_id)
+            session.move_work_dirs()
         except BaseException:
             _drop_run_lock(fd)
             raise
@@ -983,7 +1011,7 @@ def journal_file_name(agent_id: str, generation: int) -> str:
 def read_journal(path: Path, count: int, nbytes: int) -> list[Any]:
     """The committed messages of a journal: its first `nbytes` bytes, which
     must hold `count` messages (anything after is a failed save's tail)."""
-    data = _retry_on_windows(lambda: _read_shared(path))
+    data = path.read_bytes()
     if len(data) < nbytes:
         raise ValueError(f"{path.name} is shorter than its committed size")
     lines = data[:nbytes].splitlines()
@@ -1005,65 +1033,10 @@ def agent_file_name(agent_id: str, generation: int) -> str:
     return f"{safe}-{digest}-g{generation}.json"
 
 
-# Windows refuses to replace (or briefly to open) a file another handle has
-# open -- a web request reading state.json while a save replaces it. Such a
-# clash lasts milliseconds; retry through it.
-_WINDOWS_RETRIES = 12
-_RETRY_ACCESS_DENIED = os.name == "nt"
-
-
-def _retry_on_windows(op: Callable[[], _T]) -> _T:
-    for attempt in range(_WINDOWS_RETRIES):
-        try:
-            return op()
-        except PermissionError:
-            if not _RETRY_ACCESS_DENIED or attempt == _WINDOWS_RETRIES - 1:
-                raise
-            time.sleep(0.005 * (attempt + 1))
-    raise AssertionError("unreachable")
-
-
 def read_text_shared(path: Path) -> str:
-    """Read a file that a save may replace at any moment. On Windows it's
-    opened with FILE_SHARE_DELETE, so it doesn't stop the replace (Python's
-    open() doesn't share delete: a reader would make os.replace fail)."""
-    return _retry_on_windows(lambda: _read_shared(path)).decode("utf-8")
-
-
-def _read_shared(path: Path) -> bytes:
-    if sys.platform != "win32":
-        return path.read_bytes()
-    import ctypes
-    import msvcrt
-    from ctypes import wintypes
-
-    create_file = ctypes.windll.kernel32.CreateFileW
-    create_file.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    ]
-    create_file.restype = wintypes.HANDLE
-    generic_read = 0x80000000
-    share_all = 0x1 | 0x2 | 0x4  # read | write | delete
-    open_existing = 3
-    handle = create_file(
-        str(path), generic_read, share_all, None, open_existing, 0x80, None
-    )
-    if handle is None or handle == wintypes.HANDLE(-1).value:
-        code = ctypes.get_last_error() or ctypes.GetLastError()  # pylint: disable=no-member -- Windows-only
-        if code in (2, 3):  # not found
-            raise FileNotFoundError(2, "No such file or directory", str(path))
-        if code == 5:
-            raise PermissionError(13, "Access is denied", str(path))
-        raise OSError(code, f"can't open {path}")
-    fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
-    with os.fdopen(fd, "rb") as f:
-        return f.read()
+    """Read a file that a save may replace at any moment (on Linux a reader
+    never stands in a replace's way)."""
+    return path.read_text(encoding="utf-8")
 
 
 _read_text = read_text_shared
@@ -1080,20 +1053,15 @@ def _atomic_write_text(path: Path, text: str) -> None:
     _atomic_write_bytes(path, text.encode("utf-8"))
 
 
-def _take_run_lock(root: Path) -> int:
+def _take_run_lock(root: Path, make: bool = True) -> int:
     """The OS lock on a session folder's lock file, as an open fd (see
-    `Session.acquire_run_lock`). RuntimeError if another process has it."""
-    root.mkdir(parents=True, exist_ok=True)
+    `Session.acquire_run_lock`). RuntimeError if another process has it.
+    `make`: make the folder if it isn't there (a new session's)."""
+    if make:
+        root.mkdir(parents=True, exist_ok=True)
     fd = os.open(root / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
     try:
-        if sys.platform == "win32":
-            import msvcrt
-
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as e:
         os.close(fd)
         raise RuntimeError(
@@ -1104,15 +1072,7 @@ def _take_run_lock(root: Path) -> int:
 
 def _drop_run_lock(fd: int) -> None:
     try:
-        if sys.platform == "win32":
-            import msvcrt
-
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_UN)
+        fcntl.flock(fd, fcntl.LOCK_UN)
     except OSError:
         pass  # closing the file releases it anyway
     finally:
@@ -1137,7 +1097,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
             tmp.write(data)
             tmp.flush()
             os.fsync(tmp.fileno())
-        _retry_on_windows(lambda: os.replace(tmp_path, path))
+        os.replace(tmp_path, path)
         consumed = True
     finally:
         if tmp_path and not consumed:
@@ -1148,10 +1108,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 def _fsync_dir(directory: Path) -> None:
-    """Make renames in `directory` durable across power loss (POSIX; Windows
-    doesn't expose this)."""
-    if os.name == "nt":
-        return
+    """Make renames in `directory` durable across power loss."""
     try:
         dir_fd = os.open(directory, os.O_RDONLY)
         try:
