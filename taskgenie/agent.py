@@ -183,7 +183,9 @@ def _fit_args(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | No
                 "send it in smaller parts (several files, or write the first part "
                 "and append the rest)"
             )
-        return args, f"missing {needed}"
+        # What did arrive: the model sees its own slip (`file` for `path`).
+        got = ", ".join(f"`{k}`" for k in sorted(args))
+        return args, f"missing {needed} (it arrived with {got})"
     out = dict(args)
     for key, spec in props.items():
         if key not in out or not isinstance(spec, dict):
@@ -327,6 +329,10 @@ class Agent:
         # turns so the lost-update warning in _write_workspace still fires
         # after the Archivist has compacted the original tool_call away.
         self.read_workspace_paths: set[str] = set()
+        # Workspace files as this agent last saw them (read or wrote):
+        # path -> (mtime, size). Not saved: after a resume the overwrite
+        # warning errs on the side of warning.
+        self.workspace_stamps: dict[str, tuple[int, int] | None] = {}
         # path -> "workspace" / "scratch": files this agent wrote, for the
         # fact sheet a compaction adds (the history it came from is gone).
         self.files_touched: dict[str, str] = {}

@@ -157,12 +157,11 @@ def test_view_image_reads_safely() -> None:
 
     # Outside the workspace: refused before anything is read.
     for escape in ("../sess/agents/a1/s.png", "/etc/passwd"):
-        try:
-            work._view_image_io(a, {"path": escape})
-        except ValueError:
-            pass
-        else:
-            raise AssertionError(f"{escape} was read")
+        refused = work._view_image_io(a, {"path": escape})
+        assert isinstance(refused, str) and refused.startswith("ERROR"), (
+            escape,
+            refused,
+        )
     print("[view_image_reads_safely] OK")
 
 

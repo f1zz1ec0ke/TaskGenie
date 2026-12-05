@@ -276,6 +276,65 @@ async def test_a_lead_calling_a_workers_tool_is_told_so() -> None:
     print("[a_lead_calling_a_workers_tool_is_told_so] OK")
 
 
+async def test_the_live_runs_tool_slips() -> None:
+    """A live run's mistakes, each now caught or explained:
+    - exec_* without `language` (2): guessed from the code;
+    - Python sent as shell (1): run, and told it's Python;
+    - a screenshot's absolute scratch path to view_image (2): found there;
+    - overwrite warnings for an integrator that owns its file (7): only if
+      someone else changed it since this agent read or wrote it;
+    - a missing argument (4): the message names what did arrive."""
+    from taskgenie.agent import _fit_args
+
+    assert work._guess_language("import os\nprint(os.getcwd())") == "python"
+    assert work._guess_language("ls -la && npm test") == "shell"
+    assert work._guess_language("ls -la") == "shell"  # (parses as `ls - la`)
+    assert work._guess_language("x = 1\nprint(x)") == "python"
+    assert work._guess_language("#!/bin/bash\necho hi") == "shell"
+
+    agent = SimpleNamespace(
+        name="Dev",
+        scratch_dir=work.scratch_for("Dev-r6", str(CONFIG.work_dir / "r6" / "scratch")),
+        workspace_dir=tempfile.mkdtemp(),
+        read_workspace_paths=set(),
+        workspace_stamps={},
+    )
+    out = await work._exec_code(agent, {"code": "print(6 * 7)"})
+    assert "42" in out, out
+    out = await work._exec_code(
+        agent, {"language": "shell", "code": "t = open('x.md').read()\nprint(t)"}
+    )
+    assert "run it with language='python'" in out, out
+
+    shot = Path(agent.scratch_dir) / "shots" / "menu.png"
+    shot.parent.mkdir(parents=True)
+    shot.write_bytes(_png(32, 24))
+    reply = work._view_image_io(agent, {"path": str(shot)})  # area left out
+    assert isinstance(reply, images.ImageReply), reply
+    assert "ERROR" in str(work._view_image_io(agent, {"path": "/etc/passwd"}))
+
+    ws = Path(agent.workspace_dir)
+    (ws / "CONTRACT.md").write_text("v1", encoding="utf-8")
+    await work._read_workspace(agent, {"path": "CONTRACT.md"})
+    for version in ("v2", "v3"):
+        out = await work._write_workspace(
+            agent, {"path": "CONTRACT.md", "content": version, "mode": "overwrite"}
+        )
+        assert "WARNING" not in out, out  # its own file, changed by nobody else
+    await asyncio.sleep(0.01)
+    (ws / "CONTRACT.md").write_text("someone else's change", encoding="utf-8")
+    out = await work._write_workspace(
+        agent, {"path": "CONTRACT.md", "content": "v4", "mode": "overwrite"}
+    )
+    assert "WARNING" in out, out
+
+    _args, problem = _fit_args(
+        "edit_file", {"file": "a.py", "old_text": "x", "new_text": "y"}
+    )
+    assert problem is not None and "`file`" in problem and "`path`" in problem, problem
+    print("[the_live_runs_tool_slips] OK")
+
+
 def test_the_view_after_a_reply_and_an_answer() -> None:
     from taskgenie.event_logger import TRUNCATED_MARK
     from taskgenie.viewmodel import ViewModel
@@ -519,6 +578,7 @@ async def _async_tests(root: Path) -> None:
     await test_a_slow_command_doesnt_hold_the_tab(root / "tab")
     await test_files_snippets_and_lists()
     await test_a_lead_calling_a_workers_tool_is_told_so()
+    await test_the_live_runs_tool_slips()
 
 
 def main() -> int:

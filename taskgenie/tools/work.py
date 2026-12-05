@@ -6,12 +6,15 @@ calling agent's scratch directory to scope file operations.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import errno
 import hashlib
+import keyword
 import logging
 import os
 import re
+import shutil
 import stat
 import sys
 import sysconfig
@@ -413,10 +416,14 @@ _EXEC_CODE_SCHEMA = {
         "parameters": {
             "type": "object",
             "properties": {
-                "language": {"type": "string", "enum": ["python", "shell"]},
+                "language": {
+                    "type": "string",
+                    "enum": ["python", "shell"],
+                    "description": "Optional: guessed from the code when left out.",
+                },
                 "code": {"type": "string"},
             },
-            "required": ["language", "code"],
+            "required": ["code"],
         },
     },
 }
@@ -445,10 +452,14 @@ _EXEC_WORKSPACE_SCHEMA = {
         "parameters": {
             "type": "object",
             "properties": {
-                "language": {"type": "string", "enum": ["python", "shell"]},
+                "language": {
+                    "type": "string",
+                    "enum": ["python", "shell"],
+                    "description": "Optional: guessed from the code when left out.",
+                },
                 "code": {"type": "string"},
             },
-            "required": ["language", "code"],
+            "required": ["code"],
         },
     },
 }
@@ -781,7 +792,29 @@ async def _read_file(agent: Any, args: dict[str, Any]) -> str:
     return await asyncio.to_thread(_read_file_io, agent, args)
 
 
+def _own_area(agent: Any, path: str) -> str | None:
+    """The area an absolute path is in -- 'scratch' or 'workspace' -- if
+    it's inside one of the agent's own folders (a path a snippet printed);
+    None for a relative path, or one elsewhere."""
+    if not os.path.isabs(path):
+        return None
+    for area, folder in (
+        ("scratch", getattr(agent, "scratch_dir", None)),
+        ("workspace", getattr(agent, "workspace_dir", None)),
+    ):
+        if folder:
+            root = os.path.abspath(folder)
+            if os.path.abspath(path) == root or os.path.abspath(path).startswith(
+                root + os.sep
+            ):
+                return area
+    return None
+
+
 def _read_file_io(agent: Any, args: dict[str, Any]) -> str:
+    if _own_area(agent, args["path"]) == "workspace":
+        # (An absolute path into the workspace: read it there.)
+        return _read_workspace_io(agent, args)[0]
     base = _scratch_base(agent)
     p = _safe_path(str(base), args["path"])
     try:
@@ -838,11 +871,15 @@ async def _read_workspace(agent: Any, args: dict[str, Any]) -> str:
         paths = getattr(agent, "read_workspace_paths", None)
         if paths is not None:
             paths.add(_normalize_workspace_path(args["path"]))
+        await _note_seen(agent, args["path"], True)
     return text
 
 
 def _read_workspace_io(agent: Any, args: dict[str, Any]) -> tuple[str, bool]:
     """(what the agent sees, whether the file was read)."""
+    if _own_area(agent, args["path"]) == "scratch":
+        # (An absolute path into its scratch: read it there.)
+        return _read_file_io(agent, args), False
     base = _workspace_or_error(agent)
     if isinstance(base, str):
         return base, False
@@ -875,7 +912,11 @@ def _view_image_io(agent: Any, args: dict[str, Any]) -> str | ImageReply:
             "page's DOM and sizes, pixel colours read with Pillow -- and say in "
             "your report that a person should look at it."
         )
-    area = args.get("area") or "workspace"
+    path = args["path"]
+    # An absolute path a snippet printed, in the agent's scratch: that area,
+    # whatever `area` says (a live run's screenshots were refused as
+    # "outside the workspace", twice, before the agent found area='scratch').
+    area = _own_area(agent, path) or args.get("area") or "workspace"
     if area == "workspace":
         base = _workspace_or_error(agent)
         if isinstance(base, str):
@@ -884,8 +925,10 @@ def _view_image_io(agent: Any, args: dict[str, Any]) -> str | ImageReply:
         base = _scratch_base(agent)
     else:
         return f"ERROR: area must be 'workspace' or 'scratch', not {area!r}"
-    path = args["path"]
-    p = _safe_path(str(base), path, area)
+    try:
+        p = _safe_path(str(base), path, area)
+    except ValueError as e:
+        return f"ERROR: {e}"
     try:
         fd = _safe_open(p, base, os.O_RDONLY)
     except FileNotFoundError:
@@ -961,9 +1004,41 @@ def _agent_read_workspace_paths(agent: Any) -> set[str]:
 
 
 async def _write_workspace(agent: Any, args: dict[str, Any]) -> str:
-    return await asyncio.to_thread(
+    result = await asyncio.to_thread(
         _under_file_lock, _write_workspace_io, agent, args, args.get("path")
     )
+    await _note_seen(agent, args.get("path"), result.startswith("wrote"))
+    return result
+
+
+def _stamp(p: Path) -> tuple[int, int] | None:
+    """A file's (modification time, size): metadata only."""
+    try:
+        st = os.stat(p, follow_symlinks=False)
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
+def _seen_stamp(agent: Any, norm_path: str) -> tuple[int, int] | None:
+    stamps = getattr(agent, "workspace_stamps", None)
+    return stamps.get(norm_path) if isinstance(stamps, dict) else None
+
+
+async def _note_seen(agent: Any, rel: Any, changed: bool) -> None:
+    """Remember a workspace file as this agent last saw it (it read or wrote
+    it). On the agent's loop: its state."""
+    stamps = getattr(agent, "workspace_stamps", None)
+    if not changed or not isinstance(stamps, dict) or not isinstance(rel, str):
+        return
+    base = getattr(agent, "workspace_dir", None)
+    if not base:
+        return
+    try:
+        p = _safe_path(str(base), rel, "workspace")
+    except ValueError:
+        return
+    stamps[_normalize_workspace_path(rel)] = await asyncio.to_thread(_stamp, p)
 
 
 def _write_workspace_io(agent: Any, args: dict[str, Any]) -> str:
@@ -1001,6 +1076,11 @@ def _write_workspace_io(agent: Any, args: dict[str, Any]) -> str:
         # (overwrite is a legitimate sometimes-tool), but the warning steers
         # next-turn decisions toward edit_workspace.
         previously_read = norm_path in _agent_read_workspace_paths(agent)
+        # As this agent last saw it (read or wrote it) -- then nobody else
+        # changed it, and there's nothing to warn about (an integrator that
+        # owns a file was warned at each of its 7 versions).
+        if previously_read and _stamp(p) == _seen_stamp(agent, norm_path):
+            previously_read = False
         try:
             _write_text_safe(p, base, content, "overwrite")
         except OSError as e:
@@ -1037,9 +1117,11 @@ def _write_workspace_io(agent: Any, args: dict[str, Any]) -> str:
 
 
 async def _edit_workspace(agent: Any, args: dict[str, Any]) -> str:
-    return await asyncio.to_thread(
+    result = await asyncio.to_thread(
         _under_file_lock, _edit_workspace_io, agent, args, args.get("path")
     )
+    await _note_seen(agent, args.get("path"), result.startswith("edited"))
+    return result
 
 
 def _edit_workspace_io(agent: Any, args: dict[str, Any]) -> str:
@@ -1622,6 +1704,55 @@ def _kill_proc_tree(proc: asyncio.subprocess.Process) -> None:
             pass
 
 
+def _parses_as_python(code: str) -> ast.Module | None:
+    try:
+        return ast.parse(code)
+    except (SyntaxError, ValueError):
+        return None
+
+
+def _command_word(code: str) -> str | None:
+    """The first word of the code if it names a program (`ls`, `npm`,
+    `python3`): shell, even where it also parses as Python (`ls -la` is
+    `ls - la`)."""
+    words = code.strip().split(None, 1)
+    if not words or keyword.iskeyword(words[0]):
+        return None
+    return words[0] if shutil.which(words[0]) else None
+
+
+def _guess_language(code: str) -> str:
+    """`language` left out (two of a live run's argument errors): Python if
+    the code is Python, else shell."""
+    first = code.lstrip().split("\n", 1)[0]
+    if first.startswith("#!"):
+        return "python" if "python" in first else "shell"
+    tree = _parses_as_python(code)
+    if tree is None:
+        return "shell"
+    lead = tree.body[0] if tree.body else None
+    # A bare expression of names (`pwd`, `ls -la`): a command, if one exists.
+    if (
+        isinstance(lead, ast.Expr)
+        and isinstance(lead.value, (ast.Name, ast.BinOp, ast.UnaryOp))
+        and _command_word(code)
+    ):
+        return "shell"
+    return "python"
+
+
+def _language_hint(language: str, code: str, result: str) -> str:
+    """A note when the snippet failed as one language and looks like the
+    other (a live run sent Python as shell, and read bash's syntax error)."""
+    if "exit_code=0" in result[:200]:
+        return ""
+    if language == "shell" and "syntax error" in result and _parses_as_python(code):
+        return "\n[taskgenie: that's Python code -- run it with language='python']"
+    if language == "python" and "SyntaxError" in result and _command_word(code):
+        return "\n[taskgenie: that's a shell command -- run it with language='shell']"
+    return ""
+
+
 def _resolve_argv(language: str, code: str) -> list[str] | None:
     if language == "python":
         return [sys.executable, "-c", code]
@@ -1646,8 +1777,8 @@ def _resolve_file_argv(language: str, path: str) -> list[str] | None:
 async def _run_subprocess(
     agent: Any, args: dict[str, Any], cwd: str, label: str
 ) -> str:
-    language = args["language"]
     code = args["code"]
+    language = args.get("language") or _guess_language(code)
     argv = _resolve_argv(language, code)
     if argv is None:
         return f"[{label} error] no interpreter found for language={language!r}"
@@ -1660,12 +1791,14 @@ async def _run_subprocess(
         snippet = _safe_path(str(base), f".tg-snippet-{uuid.uuid4().hex[:12]}{ext}")
         await asyncio.to_thread(_write_text_safe, snippet, base, code, "create")
         try:
-            return await _run_argv(
+            result = await _run_argv(
                 agent, _resolve_file_argv(language, str(snippet)) or argv, cwd, label
             )
         finally:
             await asyncio.to_thread(_remove_safe, snippet, base)
-    return await _run_argv(agent, argv, cwd, label)
+    else:
+        result = await _run_argv(agent, argv, cwd, label)
+    return result + _language_hint(language, code, result)
 
 
 def _remove_safe(p: Path, base: Path) -> None:

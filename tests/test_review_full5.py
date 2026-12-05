@@ -771,8 +771,11 @@ def test_small_things_from_the_second_run() -> None:
     shipped with the deliverables."""
     from taskgenie.agent import _fit_args
 
+    # Now not even an error: `language` left out is guessed from the code
+    # (round 5: shell, for this one).
     _args, problem = _fit_args("exec_workspace", {"code": "node tests/run.js"})
-    assert problem == "missing `language` (python or shell)", problem
+    assert problem is None, problem
+    assert work._guess_language("node tests/run.js") == "shell"
     assert work._scrubbed_env()["PYTHONDONTWRITEBYTECODE"] == "1"
     print("[small_things_from_the_second_run] OK")
 
