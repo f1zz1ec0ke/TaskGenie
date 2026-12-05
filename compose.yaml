@@ -39,7 +39,10 @@ services:
     # Agents' code runs in here: keep it small and unprivileged.
     read_only: true
     tmpfs:
-      - /tmp
+      # Programs run from here too (a build's output, a script an agent made
+      # executable): agents can run anything in /data anyway, so noexec
+      # would only break them.
+      - /tmp:exec,mode=1777
     cap_drop: [ALL]
     security_opt:
       - "no-new-privileges:true"

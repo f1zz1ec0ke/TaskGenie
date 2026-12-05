@@ -18,6 +18,7 @@ import signal
 import stat
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import uuid
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from taskgenie.config import CONFIG
+from taskgenie.images import MAX_IMAGE_BYTES, ImageReply, data_url, image_info
 from taskgenie.tools.registry import REGISTRY
 
 logger = logging.getLogger(__name__)
@@ -34,7 +36,21 @@ logger = logging.getLogger(__name__)
 # Env vars that always pass through to subprocesses. Everything else is stripped
 # so secrets (API keys, etc.) don't leak into untrusted-by-default exec_code.
 # Users can add more via TASKGENIE_EXEC_ENV_PASSTHROUGH=KEY1,KEY2.
-_DEFAULT_PASSTHROUGH = {"PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "TEMP", "TMP"}
+_DEFAULT_PASSTHROUGH = {
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    # Where the installed browser is (the container's image sets it: without
+    # it a snippet's Playwright looks in its own home and finds nothing), and
+    # the globally installed Node packages (`require` finds them anywhere).
+    "PLAYWRIGHT_BROWSERS_PATH",
+    "NODE_PATH",
+}
 # Windows programs need these to work at all (without SYSTEMROOT, Python's
 # asyncio, sockets and pip fail with WinError 10106). None are secrets.
 _WINDOWS_PASSTHROUGH = {
@@ -166,6 +182,49 @@ _READ_WORKSPACE_SCHEMA = {
                     "type": "string",
                     "description": "Path relative to the workspace root.",
                 }
+            },
+            "required": ["path"],
+        },
+    },
+}
+
+_VIEW_IMAGE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "view_image",
+        "description": (
+            "Look at a picture yourself: a screenshot you took (Playwright's "
+            "`page.screenshot(path=...)`), a chart you plotted, art someone made. "
+            "The picture comes back as this call's result and you see it. Use it to "
+            "check what's actually on screen -- a blank canvas, text cut off or "
+            "blurry, wrong colours, overlapping elements -- which tests that only "
+            "read the DOM miss. PNG, JPEG, GIF or WebP, up to 8 MB. Each picture "
+            "stays in your history (about 1 token per 32x32 pixels: a 1280x720 "
+            "screenshot is ~900), so look at the ones you need.\n\n"
+            "Failure modes:\n"
+            "1. `no such file` -- the path is relative to the area's root; "
+            "`list_workspace` shows the workspace, and a snippet's own folder is "
+            "your scratch (`exec_code` runs there: area='scratch').\n"
+            "2. `not a picture` -- an SVG, HTML page or PDF isn't a bitmap: open it "
+            "in the browser and screenshot it, then view the screenshot.\n"
+            "3. `too large` -- screenshot the part you need (`clip=` or an element's "
+            "`screenshot()`), a smaller viewport, or JPEG (`type='jpeg'`)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path of the picture, relative to the area's root.",
+                },
+                "area": {
+                    "type": "string",
+                    "enum": ["workspace", "scratch"],
+                    "description": (
+                        "'workspace' (default): the shared deliverables folder. "
+                        "'scratch': your own folder, where `exec_code` snippets run."
+                    ),
+                },
             },
             "required": ["path"],
         },
@@ -776,6 +835,66 @@ def _read_workspace_io(agent: Any, args: dict[str, Any]) -> tuple[str, bool]:
     return text, True
 
 
+async def _view_image(agent: Any, args: dict[str, Any]) -> str | ImageReply:
+    return await asyncio.to_thread(_view_image_io, agent, args)
+
+
+def _view_image_io(agent: Any, args: dict[str, Any]) -> str | ImageReply:
+    """The picture at `path`, as a reply the model sees, or why not."""
+    area = args.get("area") or "workspace"
+    if area == "workspace":
+        base = _workspace_or_error(agent)
+        if isinstance(base, str):
+            return base
+    elif area == "scratch":
+        base = _scratch_base(agent)
+    else:
+        return f"ERROR: area must be 'workspace' or 'scratch', not {area!r}"
+    path = args["path"]
+    p = _safe_path(str(base), path, area)
+    try:
+        fd = _safe_open(p, base, os.O_RDONLY)
+    except FileNotFoundError:
+        return (
+            f"ERROR: no such file in {area}: {path} -- paths are relative to the "
+            f"{area}'s root (`list_workspace` lists the workspace; snippets of "
+            "`exec_code` run in your scratch)."
+        )
+    except OSError as e:
+        msg = _path_safety_error(f"{area}/{path}", e)
+        if msg is not None:
+            return msg
+        raise
+    try:
+        size = os.fstat(fd).st_size
+        if size > MAX_IMAGE_BYTES:
+            return (
+                f"ERROR: {path} is too large to view ({size // 1024} KB; the most is "
+                f"{MAX_IMAGE_BYTES // (1024 * 1024)} MB) -- screenshot only the part "
+                "you need (`clip=` or an element's `screenshot()`), use a smaller "
+                "viewport, or save it as JPEG."
+            )
+        chunks: list[bytes] = []
+        while chunk := os.read(fd, 1 << 16):
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    data = b"".join(chunks)
+    info = image_info(data)
+    if info is None:
+        return (
+            f"ERROR: {path} is not a picture this can show (PNG, JPEG, GIF or "
+            "WebP) -- an SVG, HTML page or PDF: open it in the browser and "
+            "screenshot it, then view the screenshot."
+        )
+    size_text = f"{info.width}x{info.height}, " if info.width and info.height else ""
+    return ImageReply(
+        f"{area}/{path}: {info.kind}, {size_text}{max(1, len(data) // 1024)} KB "
+        "(the picture follows).",
+        data_url(info.mime, data),
+    )
+
+
 def _agent_read_workspace_paths(agent: Any) -> set[str]:
     """Paths this agent has read from workspace this run, as a normalised
     set. Source of truth is `agent.read_workspace_paths` (populated by
@@ -1340,10 +1459,45 @@ def _scrubbed_env(agent: Any | None = None) -> dict[str, str]:
             env["TASKGENIE_WORKSPACE"] = str(agent.workspace_dir)
         if getattr(agent, "scratch_dir", None):
             env["TASKGENIE_SCRATCH"] = str(agent.scratch_dir)
-            env.update(
-                _session_home_env(Path(agent.scratch_dir).parent.parent / "home")
+            home = Path(agent.scratch_dir).parent.parent / "home"
+            env.update(_session_home_env(home))
+            # What a snippet installs (pip --user, npm -g) runs by name.
+            env["PATH"] = os.pathsep.join(
+                [*(str(d) for d in _session_bin_dirs(home)), env.get("PATH", "")]
             )
+        if getattr(agent, "name", None):
+            env.update(_git_identity(agent.name))
     return env
+
+
+def _git_identity(name: str) -> dict[str, str]:
+    """Commits a snippet makes are signed with the agent's name: git won't
+    commit without one, and a session's home has no ~/.gitconfig."""
+    name = re.sub(r"[\x00-\x1f<>]", "", name).strip() or "TaskGenie agent"
+    slug = re.sub(r"[^a-z0-9._-]+", "-", name.lower()).strip("-.") or "agent"
+    email = f"{slug}@taskgenie.local"
+    return {
+        "GIT_AUTHOR_NAME": name,
+        "GIT_AUTHOR_EMAIL": email,
+        "GIT_COMMITTER_NAME": name,
+        "GIT_COMMITTER_EMAIL": email,
+    }
+
+
+def _session_bin_dirs(home: Path) -> list[Path]:
+    """Where pip (--user) and npm (-g) put the programs they install, under
+    a session's home (see `_session_home_env`)."""
+    scripts = sysconfig.get_path(
+        "scripts",
+        sysconfig.get_preferred_scheme("user"),
+        vars={"userbase": str(home / ".local")},
+    )
+    npm = (
+        home / "AppData" / "Roaming" / "npm"
+        if os.name == "nt"
+        else home / ".npm-global" / "bin"
+    )
+    return [Path(scripts), npm]
 
 
 def _session_home_env(home: Path) -> dict[str, str]:
@@ -1368,7 +1522,17 @@ def _session_home_env(home: Path) -> dict[str, str]:
     }
     for d in dirs.values():
         d.mkdir(parents=True, exist_ok=True)
-    return {k: str(v) for k, v in dirs.items()}
+    env = {k: str(v) for k, v in dirs.items()}
+    if os.name != "nt":
+        # npm -g into the home (on Windows it already goes to APPDATA's).
+        env["npm_config_prefix"] = str(home / ".npm-global")
+    # Downloads are kept for every session: a package fetched once installs
+    # from here next time (the caches are made for concurrent use).
+    shared = Path(CONFIG.data_dir).resolve() / "cache"
+    env["PIP_CACHE_DIR"] = str(shared / "pip")
+    env["npm_config_cache"] = str(shared / "npm")
+    env["UV_CACHE_DIR"] = str(shared / "uv")
+    return env
 
 
 class _WindowsJob:
@@ -1673,6 +1837,8 @@ async def _run_sandboxed(agent: Any, args: dict[str, Any], cwd: str, label: str)
         "TMPDIR": "/tmp",
         "TASKGENIE_WORKSPACE": WORKSPACE,
         "TASKGENIE_SCRATCH": SCRATCH,
+        "npm_config_prefix": f"{HOME}/.npm-global",
+        **_git_identity(agent.name),
     }
     # What the operator chose to pass on (TASKGENIE_EXEC_ENV_PASSTHROUGH).
     for key in os.environ.get("TASKGENIE_EXEC_ENV_PASSTHROUGH", "").split(","):
@@ -1969,6 +2135,11 @@ def register_builtin_work_tools() -> None:
     REGISTRY.register(
         _READ_WORKSPACE_SCHEMA, kind="both", version="1.0", dispatcher=_read_workspace
     )
+    if CONFIG.vision:
+        # Workers check what's on screen; leads look at what they review.
+        REGISTRY.register(
+            _VIEW_IMAGE_SCHEMA, kind="both", version="1.0", dispatcher=_view_image
+        )
     REGISTRY.register(
         _WRITE_WORKSPACE_SCHEMA, kind="work", version="1.1", dispatcher=_write_workspace
     )

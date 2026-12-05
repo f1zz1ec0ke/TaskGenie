@@ -53,6 +53,7 @@ from typing import Any
 
 from taskgenie.config import CONFIG
 from taskgenie.context import count_tokens
+from taskgenie.images import part_text
 from taskgenie.llm import LLM, is_context_length_error
 from taskgenie.prompts import MAIL_PREFIXES, NO_TOOL_CALL_NUDGE
 
@@ -227,10 +228,8 @@ def _format_messages_for_summary(
         role = msg.get("role", "?")
         content = msg.get("content", "") or ""
         if isinstance(content, list):
-            content = " ".join(
-                str(p.get("text", p)) if isinstance(p, dict) else str(p)
-                for p in content
-            )
+            # A picture is `[image]` here, never its data.
+            content = " ".join(part_text(p) for p in content)
         excerpt = str(content)
         if excerpt_chars is not None:
             excerpt = excerpt[:excerpt_chars]

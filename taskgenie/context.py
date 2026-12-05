@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from taskgenie.config import CONFIG
+from taskgenie.images import url_tokens
 
 CHARS_PER_TOKEN = 3  # heuristic; tune as needed
 
@@ -51,9 +52,13 @@ def count_tokens(messages: list[dict[str, Any]]) -> int:
         if isinstance(content, str):
             total_chars += len(content)
         elif isinstance(content, list):
-            # Some providers nest content as a list of {type, text} parts.
+            # Some providers nest content as a list of {type, text} parts;
+            # a picture (view_image) costs what the model spends on it.
             for part in content:
-                if isinstance(part, dict):
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    url = str((part.get("image_url") or {}).get("url", ""))
+                    total_chars += url_tokens(url) * CHARS_PER_TOKEN
+                elif isinstance(part, dict):
                     total_chars += len(str(part.get("text", "")))
                 else:
                     total_chars += len(str(part))

@@ -271,6 +271,7 @@ full list with comments. Key vars:
 | `TASKGENIE_EXEC_MEMORY_MB` | `4096` | Memory one snippet and everything it starts may use together (`0` = no limit) |
 | `TASKGENIE_EXEC_MAX_PROCESSES` | `64` | Processes one snippet may have at once |
 | `TASKGENIE_EXEC_CPUS` | `2` | CPUs a sandboxed snippet may use |
+| `TASKGENIE_VISION` | `false` | The model takes pictures: agents get `view_image`, and a screenshot, chart or piece of art comes back as the tool's result for them to look at (the History tab shows it too). Leave it off for a text-only model: it would refuse every request after the first picture |
 | `TASKGENIE_EXEC_BROWSER` | `false` | Snippets can run a headless browser (Python Playwright + Chromium): workers are told to test web pages in it. The container image built with `WITH_BROWSER=true` sets it |
 | `TASKGENIE_EXEC_CONCURRENCY` | CPUs, 2..8 | Snippets running at once, across all sessions (more wait their turn) |
 | `TASKGENIE_MAX_CONCURRENT_LLM` | `2` | Requests in flight at the model server: set it to the server's parallel slots. The rest wait in TaskGenie's queue, CEO and managers first |
@@ -325,10 +326,19 @@ Pick one of these instead:
    `.env` for another). The UI is published on 127.0.0.1 only: for your
    phone over a VPN, publish it on your VPN address too, in a
    `compose.override.yaml` (merged in automatically; git ignores it).
-   `--build-arg WITH_NODE=true` gives agents node and npm, and
-   `WITH_BROWSER=true` a real headless browser to test web pages in
-   (Playwright + headless Chromium, about 1.1 GB more; set build args in a
-   `compose.override.yaml`). MCP servers run
+   The image comes with what agents' snippets reach for: git, curl, wget,
+   jq, sqlite3, ripgrep, zip, a C toolchain (gcc, make, cmake), uv, Tk with
+   a virtual display (`xvfb-run`), and Python's pytest, requests, numpy,
+   pandas, Pillow, matplotlib, pyyaml, jinja2, beautifulsoup4, lxml and
+   pygame. `--build-arg WITH_NODE=true` gives agents node and npm (with
+   TypeScript), and `WITH_BROWSER=true` a real headless browser to test web
+   pages in (Playwright + headless Chromium for Python, and Node's
+   `@playwright/test`; about 1.1 GB more). `EXTRA_APT`, `EXTRA_PIP` and
+   `EXTRA_NPM` add your own (Debian, Python and Node packages: ffmpeg,
+   pandoc, Go, Java, Rust...). Set build args in a `compose.override.yaml`.
+   Workers are told what's installed; what they `pip install` or `npm
+   install` stays for the session, and downloads are cached for every
+   session. A commit an agent makes carries its name. MCP servers run
    in the container too (mount your `mcp.json` at `/config/mcp.json`;
    `npx` servers need node).
    *What's still exposed:* everything inside the container -- including

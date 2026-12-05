@@ -23,6 +23,7 @@ from taskgenie.context import (
     tool_output_limit_bytes,
 )
 from taskgenie.events import BUS, Event
+from taskgenie.images import ImageReply
 from taskgenie.live import LIVE
 from taskgenie.llm import LLM
 from taskgenie.llm import is_context_length_error as _is_context_length_error
@@ -1922,6 +1923,20 @@ class Agent:
                     except Exception as e:  # noqa: BLE001 -- any tool failure is reported to the agent as [tool_error]
                         result = f"[tool_error] {type(e).__name__}: {e}"
                         self._emit("error", message=str(result))
+
+                    if isinstance(result, ImageReply):
+                        # A picture (view_image): the reply's own content,
+                        # so the model sees it as the call's result. Only
+                        # its text goes on the bus (never the picture).
+                        self.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc["id"],
+                                "content": result.content(),
+                            }
+                        )
+                        self._emit("tool_result", tool=name, result=result.text)
+                        continue
 
                     result_str = (
                         result

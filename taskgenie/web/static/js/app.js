@@ -768,7 +768,14 @@ function HistoryPane({ agent }) {
 
 function Message({ m, i }) {
   const [open, setOpen] = useState(false);
-  const text = typeof m.content === "string" ? m.content : JSON.stringify(m.content);
+  const parts = Array.isArray(m.content) ? m.content : null;
+  const text = parts
+    ? parts.filter((p) => p?.type !== "image_url").map((p) => (typeof p === "string" ? p : p?.text || "")).join("\n")
+    : typeof m.content === "string" ? m.content : JSON.stringify(m.content);
+  // A picture the agent looked at (view_image), as it saw it: only the
+  // bitmap data: URLs TaskGenie itself makes, never a link to elsewhere.
+  const images = (parts || []).map((p) => (p?.type === "image_url" && p.image_url?.url) || "")
+    .filter((u) => /^data:image\/(png|jpeg|gif|webp);base64,/.test(u));
   const long = text.length > 900;
   const label = { system: "Charter (system prompt)", user: "Instruction", assistant: "Agent", tool: "Tool result" }[m.role] || m.role;
   // The model's reasoning, kept with its turn (see Agent._build_assistant_message).
@@ -778,6 +785,7 @@ function Message({ m, i }) {
     ${thinking && html`<details class="thinking"><summary>Thinking</summary><div class="pre">${thinking}</div></details>`}
     ${text && html`<div class="pre">${long && !open ? clip(text, 900) : text}</div>`}
     ${long && html`<button class="link small" onClick=${() => setOpen(!open)}>${open ? "Show less" : `Show all (${fmtCount(text.length)} chars)`}</button>`}
+    ${images.map((u) => html`<a href=${u} download="view_image.png" title="Download"><img class="msg-image" src=${u} alt="The picture the agent looked at" loading="lazy" /></a>`)}
     ${m.tool_calls?.map((tc) => html`<div class="toolcall"><div class="tc-name">${tc.function?.name}</div><div class="pre mono small">${clip(prettyArgs(tc.function?.arguments || ""), 4000)}</div></div>`)}
   </div>`;
 }

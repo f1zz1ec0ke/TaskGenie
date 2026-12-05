@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import functools
+import importlib.util
+import shutil
+import sys
+
 from taskgenie.config import CONFIG
 
 CEO_ROLE_PROMPT = """You are the CEO of TaskGenie — a self-organizing agency that \
@@ -218,16 +223,116 @@ Playwright). Web deliverables get tested in it -- loaded, played or clicked \
 through, console errors checked -- not only against mocks.
 """
 
+# Added when the model takes pictures (TASKGENIE_VISION): `view_image`.
+WORKER_VISION_NOTE = """
+SEEING: `view_image` shows you a picture -- a screenshot, a chart, art. Tests \
+that pass can still leave a black screen, unreadable text or a broken layout: \
+for anything visual, save a screenshot (the browser's `page.screenshot(path=...)`, \
+matplotlib's `savefig(...)`) and look at it before you call it done. Say in your \
+report what you saw.
+"""
+
+MANAGER_VISION_NOTE = """
+SEEING: you can `view_image` the screenshots and pictures your team saves, and \
+check visual work with your own eyes before you accept it. Ask for screenshots \
+of anything visual.
+"""
+
+# What `machine_note` looks for: Python modules (import name -> package) and
+# programs.
+_PY_MODULES = {
+    "pytest": "pytest",
+    "requests": "requests",
+    "httpx": "httpx",
+    "numpy": "numpy",
+    "pandas": "pandas",
+    "scipy": "scipy",
+    "PIL": "Pillow",
+    "matplotlib": "matplotlib",
+    "yaml": "pyyaml",
+    "jinja2": "jinja2",
+    "bs4": "beautifulsoup4",
+    "lxml": "lxml",
+    "pygame": "pygame",
+    "playwright": "playwright",
+}
+_PROGRAMS = (
+    "git",
+    "node",
+    "npm",
+    "npx",
+    "tsc",
+    "playwright",
+    "curl",
+    "wget",
+    "jq",
+    "sqlite3",
+    "rg",
+    "zip",
+    "unzip",
+    "xz",
+    "gcc",
+    "g++",
+    "make",
+    "cmake",
+    "uv",
+    "uvx",
+    "xvfb-run",
+    "ffmpeg",
+    "magick",
+    "convert",
+    "pandoc",
+    "go",
+    "cargo",
+    "rustc",
+    "java",
+    "dotnet",
+)
+
+
+@functools.cache
+def machine_note() -> str:
+    """What snippets can use on this machine, looked up once: a worker who
+    knows what's there doesn't spend turns finding out, and asks for what
+    isn't. Empty with the Docker snippet sandbox (snippets run elsewhere)."""
+    if CONFIG.exec_sandbox == "docker":
+        return ""
+    modules = [pkg for mod, pkg in _PY_MODULES.items() if importlib.util.find_spec(mod)]
+    # (Windows has a `convert` of its own: it converts disks, not pictures.)
+    programs = [
+        p
+        for p in _PROGRAMS
+        if shutil.which(p) and not (p == "convert" and sys.platform == "win32")
+    ]
+    python = f"Python {sys.version_info.major}.{sys.version_info.minor}"
+    with_modules = f" (with {', '.join(modules)})" if modules else ""
+    return (
+        f"\nYOUR MACHINE (what snippets can use): {python}{with_modules}; programs: "
+        f"{', '.join(programs) or 'none beyond the shell'}. `pip install` and "
+        "`npm install` add packages for this session (a package downloaded before "
+        "comes from a shared cache). Programs that need a system install can't be "
+        "added from here -- if you need one that isn't listed, that's a "
+        "`TOOL REQUEST`.\n"
+    )
+
 
 def manager_prompt(name: str, parent_name: str, role_prompt: str) -> str:
     text = MANAGER_ROLE_PROMPT_TEMPLATE.format(
         name=name, parent_name=parent_name, role_prompt=role_prompt
     )
-    return text + MANAGER_BROWSER_NOTE if CONFIG.exec_browser else text
+    if CONFIG.exec_browser:
+        text += MANAGER_BROWSER_NOTE
+    if CONFIG.vision:
+        text += MANAGER_VISION_NOTE
+    return text
 
 
 def worker_prompt(name: str, parent_name: str, role_prompt: str) -> str:
     text = WORKER_ROLE_PROMPT_TEMPLATE.format(
         name=name, parent_name=parent_name, role_prompt=role_prompt
     )
-    return text + WORKER_BROWSER_NOTE if CONFIG.exec_browser else text
+    if CONFIG.exec_browser:
+        text += WORKER_BROWSER_NOTE
+    if CONFIG.vision:
+        text += WORKER_VISION_NOTE
+    return text + machine_note()
