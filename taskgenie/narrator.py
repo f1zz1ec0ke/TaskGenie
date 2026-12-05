@@ -210,7 +210,7 @@ class StoryNarrator:
 
     async def _loop(self) -> None:
         # A small queue: while _generate waits for a model slot (the
-        # background lane runs only when nobody else is waiting -- that can be
+        # background lane waits for a free slot nobody else wants -- that can be
         # a long time) the bus drops the oldest events, instead of this
         # holding thousands of full ones (tool results, file contents).
         queue = self._queue = BUS.subscribe(maxsize=_QUEUE_EVENTS)
@@ -280,7 +280,7 @@ class StoryNarrator:
                 },
             ],
             tools=None,
-            # Background: only when no agent is waiting for the model.
+            # Background: never in a worker's place (see scheduler).
             lane="background",
             label="Narrator",
             conversation="narrator",

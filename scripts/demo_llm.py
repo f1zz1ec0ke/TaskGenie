@@ -289,6 +289,27 @@ def _plan(who: str, messages: list[dict[str, Any]], ask: bool) -> dict[str, Any]
                     if n in hired
                 ],
             }
+        if turns >= 2:
+            # An assignment refused because the manager was answering a
+            # message (the user asked how it's going just then): a real
+            # model reads the refusal and tries again; so does this one.
+            assigned = {r.get("agent_id") for r in results if "task_handle" in r}
+            missing = [
+                n for n in DEPARTMENTS if n in hired and hired[n] not in assigned
+            ]
+            if missing:
+                return {
+                    "content": f"{_RETRY}: they were busy answering a message.",
+                    "calls": [_call("wait_for_messages", seconds=1)]
+                    + [
+                        _call(
+                            "assign",
+                            agent_id=hired[n],
+                            task=f"{DEPARTMENTS[n]['charter']} Deliver into the workspace.",
+                        )
+                        for n in missing
+                    ],
+                }
         if turns == 2:
             return {
                 "content": "Waiting on both departments.",
@@ -489,6 +510,8 @@ _MAIL_PREFIXES = ("[Message from", "[Reply from")
 # Opens TaskGenie's request for an agent to summarise its own context.
 _SELF_COMPACTION = "[Context compaction]"
 _MAIL_TOOLS = {"check_status", "message", "reply_to_user", "wait_for_messages"}
+# How the CEO's turn opens when it sends a refused assignment again.
+_RETRY = "Assigning again"
 
 
 def _mail_part(text: str) -> str | None:
@@ -536,6 +559,8 @@ def _script_turns(after: list[dict[str, Any]]) -> int:
         names = {(tc.get("function") or {}).get("name", "") for tc in calls}
         if names and names <= _MAIL_TOOLS:
             continue
+        if str(m.get("content") or "").startswith(_RETRY):
+            continue  # an assignment refused earlier, sent again
         if "await_results" in names and any(
             (tc.get("function") or {}).get("name") == "await_results"
             and _partial(replies.get(tc.get("id")))
@@ -1036,7 +1061,7 @@ def make_app(
             text = "Middle management, now with a web dashboard. Progress, allegedly."
             if "The commentators:" in system:
                 block = system.split("The commentators:", 1)[1].split("\n\n", 1)[0]
-                duo = re.findall(r"^- ([^:\n]+): ", block, re.M)
+                duo = re.findall(r"^- ([^:\n]+): ", block, re.MULTILINE)
                 if len(duo) >= 2:
                     text = f"{duo[0]}: {text}\n{duo[1]}: Allegedly is doing a lot of work there."
             plan = {"content": text, "calls": []}

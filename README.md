@@ -282,7 +282,7 @@ full list with comments. Key vars:
 | `TASKGENIE_MAX_CONCURRENT_SYSTEM_LLM` | `1` | Most Archivist compactions at once (the Archivist only runs when an agent's context overflowed; agents normally compact themselves, in their own lane) |
 | `TASKGENIE_MAX_SESSIONS` | `3` | Sessions `--serve` runs at once (they share the model queue) |
 | `TASKGENIE_STREAM` | `true` | Stream replies (powers the live view); turn off if your server's streaming is broken |
-| `TASKGENIE_NARRATOR` | `true` | Story Mode narration (an extra LLM call about every 45s, only when nobody else is waiting for the model) |
+| `TASKGENIE_NARRATOR` | `true` | Story Mode narration (an extra LLM call about every 45s that never takes a worker's place: a free slot nobody is waiting for, or an idle reserved one) |
 | `TASKGENIE_NARRATOR_STYLE` | `cynic` | Who narrates new sessions: `cynic`, `zoomer`, `nature`, `noir`, `sports`, `linkedin`, `bard`, `mission`, `haiku`, `coach`, `surprise` (one at random), or two joined with `+` for a commentary duo (`sports+nature`). The Story tab changes it while a session runs |
 | `TASKGENIE_NARRATOR_VOICES` | (none) | A JSON file of your own voices: `{"pirate": {"name": "Pirate", "blurb": "Arr", "style": "A pirate captain who..."}}` |
 | `TASKGENIE_WEB_HOST` | `127.0.0.1` | Web UI bind address; `0.0.0.0` for LAN / VPN access |

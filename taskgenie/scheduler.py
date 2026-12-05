@@ -14,8 +14,13 @@ keeps everything else in its own queue, where it decides the order:
   reply to finish. Priority calls may use every slot.
 - **System cap:** at most `max_concurrent_system_llm` system calls run at
   once, so a burst of compactions can't take over the reserved slots.
-- **Background** runs only when nobody else is waiting and a non-reserved
-  slot is free: narration never delays real work.
+- **Background** (the narrator) never takes a worker's place: it runs in a
+  free worker slot only when nobody else is waiting -- or, while workers
+  fill theirs, in an idle reserved slot when no lead is waiting (one at a
+  time, so a lead always has the other). Under steady load that's where it
+  runs: the reserved slots idle while the leads wait on their teams. With
+  no reserved slots, one that has waited BACKGROUND_PATIENCE_SECONDS takes
+  its turn in the workers' line instead of starving.
 
 Not on the event bus: acquire/release happens several times a second per
 agent. The web hub listens directly (`add_listener`) and sends the queue
@@ -56,6 +61,10 @@ _RANK: dict[str, int] = {
 
 Listener = Callable[[], None]
 
+# A background call waited this long: it lines up with the workers (only
+# matters with no reserved slot to borrow).
+BACKGROUND_PATIENCE_SECONDS = 60.0
+
 
 def lane_for_role(role_type: str) -> Lane:
     if role_type == "ceo":
@@ -77,12 +86,23 @@ class Ticket:
     granted_at: float | None = None
     future: asyncio.Future[None] | None = None
     loop: asyncio.AbstractEventLoop | None = None  # the waiter's
+    # A background call running in a reserved slot (not a worker's).
+    borrowed: bool = False
 
     @property
     def priority(self) -> bool:
         return self.lane in PRIORITY_LANES
 
+    def patience_over(self) -> bool:
+        return (
+            self.lane == "background"
+            and self.granted_at is None
+            and time.perf_counter() - self.enqueued_at >= BACKGROUND_PATIENCE_SECONDS
+        )
+
     def order(self) -> tuple[int, int]:
+        if self.patience_over():
+            return (_RANK["worker"], self.seq)  # in line with the workers
         return (_RANK[self.lane], self.seq)
 
 
@@ -143,6 +163,14 @@ class SlotScheduler:
     def _running_in(self, *lanes: str) -> int:
         return sum(1 for t in self._running if t.lane in lanes)
 
+    def _worker_side(self) -> int:
+        """Calls in the slots workers may use (all but the reserved ones)."""
+        return sum(
+            1
+            for t in self._running
+            if t.lane == "worker" or (t.lane == "background" and not t.borrowed)
+        )
+
     def _can_start(self, ticket: Ticket) -> bool:
         if len(self._running) >= self.slots:
             return False
@@ -150,12 +178,17 @@ class SlotScheduler:
             return False
         if ticket.priority:
             return True
-        # Workers and background work leave the reserved slots alone.
-        if self._running_in("worker", "background") >= self.slots - self.reserved:
-            return False
+        worker_slots_full = self._worker_side() >= self.slots - self.reserved
         if ticket.lane == "background":
-            return not any(t.lane != "background" for t in self._waiting)
-        return True
+            if any(t.priority for t in self._waiting):
+                return False  # leads first
+            if worker_slots_full:
+                # An idle reserved slot, one narration at a time.
+                return not any(t.borrowed for t in self._running)
+            return ticket.patience_over() or not any(
+                t.lane != "background" for t in self._waiting
+            )
+        return not worker_slots_full
 
     def snapshot(self, queue_limit: int = 500) -> dict[str, Any]:
         """What's running and who's waiting, for the web UI."""
@@ -267,6 +300,10 @@ class SlotScheduler:
         )
 
     def _grant(self, ticket: Ticket) -> None:
+        ticket.borrowed = (
+            ticket.lane == "background"
+            and self._worker_side() >= self.slots - self.reserved
+        )
         ticket.granted_at = time.perf_counter()
         self._running.add(ticket)
         self.granted_total += 1

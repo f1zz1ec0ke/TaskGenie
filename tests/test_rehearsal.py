@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import sys
 import tempfile
 import time
@@ -190,7 +191,78 @@ async def test_an_agent_compacts_itself_over_http(tmp_path: Path) -> None:
     )
 
 
+def test_the_demo_ceo_retries_a_refused_assignment() -> None:
+    """The smoke test failed now and then: the user's "how's it going?"
+    reached EngineManager just before the CEO assigned it, so the assign was
+    refused (it was answering) -- and the scripted CEO never tried again."""
+    demo = _demo_module()
+
+    def tool(call_id: str, result: dict) -> dict:
+        return {"role": "tool", "tool_call_id": call_id, "content": json.dumps(result)}
+
+    def turn(*calls: tuple[str, str, dict], content: str = "") -> dict:
+        return {
+            "role": "assistant",
+            "content": content,
+            "tool_calls": [
+                {
+                    "id": cid,
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args)},
+                }
+                for cid, name, args in calls
+            ],
+        }
+
+    messages = [
+        {"role": "system", "content": "You are the CEO of TaskGenie"},
+        {"role": "user", "content": "Build a platformer with ball pits"},
+        turn(
+            ("h1", "hire", {"name": "EngineManager"}),
+            ("h2", "hire", {"name": "DocsManager"}),
+        ),
+        tool("h1", {"agent_id": "eng-1", "name": "EngineManager"}),
+        tool("h2", {"agent_id": "docs-1", "name": "DocsManager"}),
+        turn(
+            ("a1", "assign", {"agent_id": "eng-1"}),
+            ("a2", "assign", {"agent_id": "docs-1"}),
+        ),
+        tool(
+            "a1",
+            {
+                "error": "EngineManager is answering a message right now. Try again in a moment."
+            },
+        ),
+        tool("a2", {"task_handle": "task-d", "agent_id": "docs-1"}),
+    ]
+    plan = demo._plan("CEO", messages, ask=False)
+    assigns = [
+        json.loads(c["arguments"]) for c in plan["calls"] if c["name"] == "assign"
+    ]
+    assert plan["content"].startswith(demo._RETRY), plan
+    assert [a["agent_id"] for a in assigns] == ["eng-1"], assigns
+    # Once it's accepted, the script carries on where it was: waiting.
+    messages += [
+        turn(
+            ("w1", "wait_for_messages", {}),
+            ("a3", "assign", {"agent_id": "eng-1"}),
+            content=plan["content"],
+        ),
+        tool("w1", {"messages": []}),
+        tool("a3", {"task_handle": "task-e", "agent_id": "eng-1"}),
+    ]
+    plan = demo._plan("CEO", messages, ask=False)
+    awaited = [
+        json.loads(c["arguments"])
+        for c in plan["calls"]
+        if c["name"] == "await_results"
+    ]
+    assert awaited and set(awaited[0]["task_handles"]) == {"task-d", "task-e"}, plan
+    print("[the_demo_ceo_retries_a_refused_assignment] OK")
+
+
 def main() -> int:
+    test_the_demo_ceo_retries_a_refused_assignment()
     root = Path(tempfile.mkdtemp(prefix="tg-rehearsal-"))
     asyncio.run(test_company_with_chaos_finishes_within_the_slots(root))
     (root / "compact").mkdir()

@@ -180,8 +180,8 @@ class Config:
     # Stream agent LLM replies so the web UI can show them as they're
     # generated. Turn off for servers whose streaming is broken.
     stream: bool = _env_bool("TASKGENIE_STREAM", True)
-    # Story Mode: periodic sarcastic narration of the run (an extra LLM call
-    # roughly every 45s, only when no agent is waiting for the model).
+    # Story Mode: periodic narration of the run (an extra LLM call roughly
+    # every 45s, never in a worker's place -- see scheduler).
     narrator: bool = _env_bool("TASKGENIE_NARRATOR", True)
     # Web UI. 127.0.0.1 = this machine only; 0.0.0.0 = reachable from your
     # LAN / VPN (still token-protected and limited to web_allowed_networks).

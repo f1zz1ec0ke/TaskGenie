@@ -104,20 +104,72 @@ async def test_system_cap_and_background_only_when_idle() -> None:
     background.release.set()
     await background.task
 
-    # Background never takes a reserved slot, and yields to anyone queued.
-    sched = SlotScheduler(2, reserved=1)
-    log = []
-    busy = _Holder(sched, "worker", "w", log)
-    await _settle()
-    bg = _Holder(sched, "background", "bg", log)
-    await _settle()
-    assert not bg.started.is_set(), "the free slot is reserved"
-    busy.release.set()
-    await _settle()
-    assert bg.started.is_set()
-    bg.release.set()
-    await asyncio.gather(busy.task, bg.task)
     print("[system_cap_and_background_only_when_idle] OK")
+
+
+async def test_narration_borrows_an_idle_reserved_slot() -> None:
+    """Under steady load (workers always queued) the narrator never got a
+    slot: a real run went 10 minutes without a story entry, while the
+    reserved slots sat idle -- the leads were waiting on their teams."""
+    sched = SlotScheduler(8, reserved=2)
+    log: list[str] = []
+    workers = [_Holder(sched, "worker", f"w{i}", log) for i in range(10)]
+    await _settle()
+    assert sched.in_use == 6
+    narrator = _Holder(sched, "background", "narrator", log)
+    await _settle()
+    assert narrator.started.is_set(), "an idle reserved slot carries the narration"
+    second = _Holder(sched, "background", "narrator2", log)
+    await _settle()
+    assert not second.started.is_set(), "one at a time: a lead keeps the other"
+    manager = _Holder(sched, "manager", "m", log)
+    await _settle()
+    assert manager.started.is_set() and sched.in_use == 8
+    # Workers lose nothing: a worker leaving frees a slot for the next worker.
+    workers[0].release.set()
+    await _settle()
+    assert log[-1] == "w6", log
+    # A lead waiting when the slot frees goes before the next narration.
+    lead = _Holder(sched, "manager", "m2", log)
+    await _settle()
+    assert not lead.started.is_set(), "every slot is busy"
+    narrator.release.set()
+    await _settle()
+    assert lead.started.is_set() and not second.started.is_set()
+    for h in [*workers, manager, lead, second]:
+        h.release.set()
+    await asyncio.gather(*(h.task for h in [*workers, narrator, manager, lead, second]))
+    assert sched.in_use == 0
+    print("[narration_borrows_an_idle_reserved_slot] OK")
+
+
+async def test_narration_doesnt_starve_without_reserved_slots() -> None:
+    from taskgenie import scheduler as scheduler_module
+
+    saved = scheduler_module.BACKGROUND_PATIENCE_SECONDS
+    scheduler_module.BACKGROUND_PATIENCE_SECONDS = 0.2
+    try:
+        sched = SlotScheduler(2, reserved=0)
+        log: list[str] = []
+        busy = [_Holder(sched, "worker", f"busy{i}", log) for i in range(2)]
+        await _settle()
+        narrator = _Holder(sched, "background", "narrator", log)
+        await _settle()
+        late = [_Holder(sched, "worker", f"late{i}", log) for i in range(3)]
+        await _settle()
+        busy[0].release.set()
+        await _settle()
+        assert log[-1] == "late0", "before its patience runs out, workers go first"
+        await asyncio.sleep(0.25)
+        busy[1].release.set()
+        await _settle()
+        assert log[-1] == "narrator", "then it takes its turn in the workers' line"
+        for h in [narrator, *late]:
+            h.release.set()
+        await asyncio.gather(*(h.task for h in [*busy, narrator, *late]))
+    finally:
+        scheduler_module.BACKGROUND_PATIENCE_SECONDS = saved
+    print("[narration_doesnt_starve_without_reserved_slots] OK")
 
 
 async def test_cancelling_a_waiter_or_a_fresh_grant_frees_its_place() -> None:
@@ -228,6 +280,8 @@ async def _async_tests() -> None:
     await test_workers_leave_the_reserved_slots_to_leads()
     await test_a_freed_slot_goes_to_the_best_waiter()
     await test_system_cap_and_background_only_when_idle()
+    await test_narration_borrows_an_idle_reserved_slot()
+    await test_narration_doesnt_starve_without_reserved_slots()
     await test_cancelling_a_waiter_or_a_fresh_grant_frees_its_place()
     await test_a_retry_keeps_its_place_in_line()
     await test_llm_chat_serves_a_late_manager_first()
