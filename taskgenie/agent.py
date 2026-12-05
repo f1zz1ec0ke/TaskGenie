@@ -154,6 +154,14 @@ def mail_mark() -> int:
     return next(_MAIL_SEQ)
 
 
+# A `complete` report that's a stand-in, not a report (see
+# Agent._placeholder_refusal): "placeholder", "placeholder2", "TODO", "...".
+_PLACEHOLDER_REPORT = re.compile(
+    r"[\s\W_]*(placeholder|todo|tbd|tba|wip|x{3,}|\.{3,}|\u2026|<[^<>]*>)[\s\W_]*\d*[\s\W_]*",
+    re.IGNORECASE,
+)
+
+
 def _fit_args(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
     """Fit a call's arguments to the tool's schema where that's
     unambiguous -- an object where a string belongs becomes its JSON (a task
@@ -704,6 +712,8 @@ class Agent:
         # Who it was told about when it tried to end its turn without their
         # answers: trying again with the same ones ends it anyway.
         self._warned_unanswered: frozenset[str] = frozenset()
+        # The run whose placeholder report was refused (see _placeholder_refusal).
+        self._placeholder_refused_in: asyncio.Task[Any] | None = None
         # The newest mail an ending of the turn was refused for (see
         # _unread_mail_refusal).
         self._mail_refused_seq = 0
@@ -1347,6 +1357,30 @@ class Agent:
         # The message is being read now (it's the run's prompt, not mail).
         self._emit("mail_read", count=1)
 
+    def _placeholder_refusal(self, args: dict[str, Any]) -> str | None:
+        """An error for a `complete` whose report says nothing -- a live
+        run's two fired leads each completed with "placeholder" before their
+        deliverable existed, and took their teams with them. Once per run:
+        called again, it goes through. Not in a reply run (a short answer is
+        an answer)."""
+        if self._run_answering:
+            return None
+        run = asyncio.current_task()
+        if run is not None and run is self._placeholder_refused_in:
+            return None
+        report = args.get("report")
+        text = _as_text(report).strip() if report is not None else ""
+        # Placeholder text only: a terse "done" is a report (if a thin one).
+        if text and not _PLACEHOLDER_REPORT.fullmatch(text):
+            return None
+        self._placeholder_refused_in = run
+        return (
+            f"[error] Your report is {text!r}: it's all your manager gets of this task. "
+            "If the work isn't done yet, finish it first (a deliverable a worker's tool "
+            "writes: `assign` it to a worker). Then `complete` with what you did, "
+            "where it is and how you checked it."
+        )
+
     def _unread_mail_refusal(self, tool: str) -> str | None:
         """An error for ending the turn (`complete`, `stand_by`,
         `report_blocker`) while mail that came during it is unread: mail is
@@ -1929,6 +1963,7 @@ class Agent:
                 if name in ("stand_by", "complete", "report_blocker") and (
                     refusal := self._unread_mail_refusal(name)
                     or (name != "report_blocker" and self._unanswered_refusal(name))
+                    or (name == "complete" and self._placeholder_refusal(args))
                 ):
                     self.messages.append(
                         {"role": "tool", "tool_call_id": tc["id"], "content": refusal}

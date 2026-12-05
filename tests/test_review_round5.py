@@ -328,6 +328,18 @@ async def test_the_live_runs_tool_slips() -> None:
     )
     assert "WARNING" in out, out
 
+    # A workspace file edited with the scratch's edit_file: told where it is.
+    (ws / "tests").mkdir()
+    (ws / "tests" / "run.py").write_text("x = 1\n", encoding="utf-8")
+    out = await work._edit_file(
+        agent, {"path": "tests/run.py", "old_text": "x = 1", "new_text": "x = 2"}
+    )
+    assert "IS in the shared workspace" in out and "edit_workspace" in out, out
+    out = await work._read_workspace(agent, {"path": "shots/menu.png"})
+    assert "IS in your scratch" in out, out
+    out = await work._read_file(agent, {"path": "nowhere.txt"})
+    assert "does not exist" in out and "IS in" not in out, out
+
     _args, problem = _fit_args(
         "edit_file", {"file": "a.py", "old_text": "x", "new_text": "y"}
     )
@@ -381,6 +393,39 @@ async def test_a_lead_hears_its_worker_is_waiting_for_it() -> None:
     await asyncio.gather(waiting, return_exceptions=True)
     hold.cancel()
     print("[a_lead_hears_its_worker_is_waiting_for_it] OK")
+
+
+async def test_a_placeholder_report_is_refused_once() -> None:
+    """Live run: two leads completed with "placeholder" (their deliverable
+    unwritten) and were fired with their teams. The first such `complete`
+    in a run is refused; a second goes through; a real report never is."""
+    from tests.test_review_full1 import _team
+    from tests.test_review_rt4 import ScriptLLM, _install, reply, tc
+
+    seen: list[str] = []
+
+    def eng(turn: int, messages: list) -> Any:
+        if turn > 0:
+            seen.append(str(messages[-1].get("content")))
+        if turn == 0:
+            return reply(tc("c0", "complete", report="placeholder"))
+        return reply(tc(f"c{turn}", "complete", report="placeholder2"))
+
+    restore = _install(ScriptLLM({"Eng": eng}))
+    try:
+        _ceo, mgr, _dev = _team()
+        result = await mgr.run("write qa/BUGS.md")
+    finally:
+        restore()
+    assert len(seen) == 1 and "it's all your manager gets" in seen[0], seen
+    assert result.report == "placeholder2", result  # (the second goes through)
+    assert (
+        mgr._placeholder_refusal(
+            {"report": "Wrote qa/BUGS.md (13 bugs); checked by QAReviewer."}
+        )
+        is None
+    )
+    print("[a_placeholder_report_is_refused_once] OK")
 
 
 def test_the_view_after_a_reply_and_an_answer() -> None:
@@ -628,6 +673,7 @@ async def _async_tests(root: Path) -> None:
     await test_a_lead_calling_a_workers_tool_is_told_so()
     await test_the_live_runs_tool_slips()
     await test_a_lead_hears_its_worker_is_waiting_for_it()
+    await test_a_placeholder_report_is_refused_once()
 
 
 def main() -> int:

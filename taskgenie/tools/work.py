@@ -811,6 +811,27 @@ def _own_area(agent: Any, path: str) -> str | None:
     return None
 
 
+def _in_other_area(agent: Any, rel: str, area: str) -> str:
+    """For a "not found": a note if `rel` is a file in the agent's other
+    folder (a live run edited a workspace file with edit_file, and was told
+    to create it with write_file). Empty if not."""
+    try:
+        if area == "scratch":
+            base = getattr(agent, "workspace_dir", None)
+            if not base:
+                return ""
+            other, tools = Path(base), "`read_workspace` / `edit_workspace`"
+            where = "the shared workspace"
+        else:
+            other, tools = _scratch_base(agent), "`read_file` / `edit_file`"
+            where = "your scratch"
+        fd = _safe_open(_safe_path(str(other), rel), other, os.O_RDONLY)
+    except (OSError, ValueError):
+        return ""
+    os.close(fd)
+    return f" It IS in {where}, though: use {tools} for it."
+
+
 def _read_file_io(agent: Any, args: dict[str, Any]) -> str:
     if _own_area(agent, args["path"]) == "workspace":
         # (An absolute path into the workspace: read it there.)
@@ -820,7 +841,9 @@ def _read_file_io(agent: Any, args: dict[str, Any]) -> str:
     try:
         return _read_text_safe(p, base, READ_MAX_BYTES)
     except FileNotFoundError:
-        return f"ERROR: file does not exist: {args['path']}"
+        return f"ERROR: file does not exist: {args['path']}" + _in_other_area(
+            agent, args["path"], "scratch"
+        )
     except OSError as e:
         msg = _path_safety_error(args["path"], e)
         if msg is not None:
@@ -887,7 +910,8 @@ def _read_workspace_io(agent: Any, args: dict[str, Any]) -> tuple[str, bool]:
     try:
         text = _read_text_safe(p, base, READ_MAX_BYTES)
     except FileNotFoundError:
-        return f"ERROR: file does not exist in workspace: {args['path']}", False
+        note = _in_other_area(agent, args["path"], "workspace")
+        return f"ERROR: file does not exist in workspace: {args['path']}{note}", False
     except OSError as e:
         msg = _path_safety_error(f"workspace/{args['path']}", e)
         if msg is not None:
@@ -1134,6 +1158,7 @@ def _edit_workspace_io(agent: Any, args: dict[str, Any]) -> str:
         area="workspace",
         shown=f"workspace/{args['path']}",
         missing="Use `write_workspace(mode='create')` for a new file.",
+        elsewhere=lambda: _in_other_area(agent, args["path"], "workspace"),
         stale=(
             "The file may have been modified by another agent since you last read it -- "
             "re-read the file and retry with the actual current text."
@@ -1152,12 +1177,20 @@ def _edit_file_io(agent: Any, args: dict[str, Any]) -> str:
         area="scratch",
         shown=args["path"],
         missing="Use `write_file` for a new file.",
+        elsewhere=lambda: _in_other_area(agent, args["path"], "scratch"),
         stale="Re-read it (`read_file`) and retry with its actual current text.",
     )
 
 
 def _edit_once(
-    base: Path, args: dict[str, Any], *, area: str, shown: str, missing: str, stale: str
+    base: Path,
+    args: dict[str, Any],
+    *,
+    area: str,
+    shown: str,
+    missing: str,
+    stale: str,
+    elsewhere: Callable[[], str] = lambda: "",
 ) -> str:
     """Replace the one occurrence of old_text in a file under `base` with
     new_text."""
@@ -1167,7 +1200,8 @@ def _edit_once(
         # process every session shares.
         current = _read_text_safe(p, base, READ_MAX_BYTES)
     except FileNotFoundError:
-        return f"ERROR: {shown} does not exist. {missing}"
+        # (`elsewhere` only now: it opens a file in the other folder.)
+        return f"ERROR: {shown} does not exist. {missing}{elsewhere()}"
     except OSError as e:
         msg = _path_safety_error(shown, e)
         if msg is not None:
