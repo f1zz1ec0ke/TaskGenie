@@ -145,17 +145,30 @@ log, `?` help, `Esc` close.
 
 ### On your phone
 
-The UI listens on `127.0.0.1` by default. To open it from your phone on
-the same network (or over a VPN to it), set `TASKGENIE_WEB_HOST=0.0.0.0`
-in `.env`, start TaskGenie, then click the phone icon in the web UI on
-your computer and scan the QR code. Your phone stays signed in.
-Over plain HTTP the sign-in link and the cookie after it travel
-unencrypted: fine on your own network or a VPN like Tailscale, but for
-anything else use the HTTPS settings below.
+Docker publishes the UI on `127.0.0.1` only. To open it from your phone
+on your network (or over a VPN to it), publish it on that address too, in
+a `compose.override.yaml`, and tell TaskGenie where that is (in the
+container it only sees the container's own addresses):
 
-Access is protected by a random token (stored in `.taskgenie/web_token`,
-so bookmarks survive restarts) and limited to private networks
-(`TASKGENIE_WEB_ALLOWED_NETWORKS`). Browsers only allow notifications on
+```yaml
+services: {taskgenie: {ports: ["100.64.1.2:8765:8765"]}}
+```
+
+```bash
+TASKGENIE_PUBLIC_URL=http://100.64.1.2:8765     # in .env
+```
+
+Then `start.cmd update` (`./start.sh update`), click the phone icon in
+the web UI on your computer and scan the QR code. Your phone stays
+signed in. Over plain HTTP the sign-in link and the cookie after it
+travel unencrypted: fine on your own network or a VPN like Tailscale, but
+for anything else use the HTTPS settings below.
+
+Access is protected by a random token (kept in TaskGenie's data volume,
+so bookmarks survive restarts). In Docker every connection comes through
+Docker's own network, so `TASKGENIE_WEB_ALLOWED_NETWORKS` can't tell who's
+connecting: what you publish the port on (and the token) decides who can
+reach it -- publish it only on addresses you trust. Browsers only allow notifications on
 HTTPS pages or localhost; to get them on a phone, point
 `TASKGENIE_WEB_CERT` / `TASKGENIE_WEB_KEY` at a certificate your phone
 trusts (e.g. from mkcert). Otherwise you get in-page alerts and sound.
@@ -304,7 +317,8 @@ full list with comments. Key vars:
 | `TASKGENIE_WEB_PORT` | `8765` | Web UI port (the next free one is used if taken) |
 | `TASKGENIE_WEB_TOKEN` | (generated) | Access token; empty = generate and keep in `.taskgenie/web_token` |
 | `TASKGENIE_WEB_OPEN_BROWSER` | `true` | Open the UI in a browser on start (`--no-browser` too) |
-| `TASKGENIE_WEB_ALLOWED_NETWORKS` | `private` | Who may connect: `private` and/or CIDRs |
+| `TASKGENIE_WEB_ALLOWED_NETWORKS` | `private` | Who may connect: `private` and/or CIDRs. (In Docker every client arrives through Docker's network: what you publish the port on decides who can reach it) |
+| `TASKGENIE_PUBLIC_URL` | (none) | Where your phone reaches TaskGenie (comma-separated), for the pairing QR code: the address you published the port on (README: On your phone) |
 | `TASKGENIE_WEB_CERT` / `_KEY` | (none) | Serve over HTTPS |
 
 ## Safety

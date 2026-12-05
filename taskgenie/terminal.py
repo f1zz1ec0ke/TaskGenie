@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import stat
 import sys
 from collections.abc import Callable, Collection
 from datetime import datetime
@@ -287,15 +288,22 @@ def print_workspace(console: Console, project_dir: Path) -> None:
         return
     from taskgenie.tools.work import is_link, walk_files
 
-    files = [p for p in walk_files(project_dir) if not is_link(p) and p.is_file()]
+    files: list[tuple[Path, int]] = []
+    for p in walk_files(project_dir):
+        try:
+            st = p.lstat()  # (gone meanwhile -- a snippet's temp file: skipped)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and not is_link(p):
+            files.append((p, st.st_size))
     if not files:
         return
     body = Text()
     body.append("Project: ", style="bold")
     body.append(f"{project_dir}\n", style="green")
-    for p in files:
+    for p, size in files:
         body.append(f"\n  {clean(p.relative_to(project_dir))}", style="cyan")
-        body.append(f"  ({p.stat().st_size} bytes)", style="dim")
+        body.append(f"  ({size} bytes)", style="dim")
     console.print(
         Panel(body, title=f"Deliverables ({len(files)} files)", border_style="green")
     )

@@ -770,7 +770,10 @@ async def test_rehire_refuses_running_child_and_resets_state() -> None:
         assert "still running" in boss._tool_rehire(kid.id, "new")
         t.cancel()
         await asyncio.gather(t, return_exceptions=True)
+        # Fired and stopped: not rehired either (hire someone new).
+        assert "was fired" in boss._tool_rehire(kid.id, "new")
 
+        kid._set_status("done")
         kid._compaction_floor = 50
         kid.read_workspace_paths = {"game.py"}
         kid._usage_anchor = (10, 999)

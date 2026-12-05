@@ -38,7 +38,12 @@ from taskgenie import stats as stats_module
 from taskgenie import terminal
 from taskgenie.agent import Agent, mail_mark
 from taskgenie.archivist import ARCHIVED_SUMMARY_PREFIX, PINNED_INSTRUCTION_MARKER
-from taskgenie.artifacts import final_snapshot, render_markdown, write_final
+from taskgenie.artifacts import (
+    REPORT_HTML_VERSION,
+    final_snapshot,
+    render_report,
+    write_final,
+)
 from taskgenie.config import CONFIG
 from taskgenie.event_logger import JSONLEventLogger
 from taskgenie.events import BUS, SESSION_ID, Event
@@ -515,7 +520,12 @@ def plan_resume(session: Session) -> ResumePlan:
         # doesn't have that turn's message yet (it stopped before the next
         # save), send it again rather than asking the user to "continue".
         ceo = session.data.agents.get(session.data.ceo_id or "") or {}
-        if not any(_has_turn(m, pending) for m in ceo.get("messages", [])):
+        messages = ceo.get("messages", [])
+        at = session.data.pending_turn_at
+        # From where it was to go (a compaction since: anywhere -- its
+        # summary pins the turn).
+        since = messages[at:] if at is not None and at <= len(messages) else messages
+        if not any(_has_turn(m, pending) for m in since):
             return ResumePlan(
                 "replay", {"message": pending, "resumed": True}, tool_diff
             )
@@ -805,6 +815,9 @@ class SessionRunner:
         # with the turn's message: a crash during the turn then resumes
         # with it instead of losing what the user asked for.
         self.session.data.pending_turn = message
+        # Where in the CEO's history its message will be: a resume looks
+        # there, not anywhere (a second "yes" was found in the first).
+        self.session.data.pending_turn_at = len(self.ceo.messages)
         await self._save()
         ceo_task = asyncio.create_task(self.ceo.run(message), name="ceo")
         try:
@@ -872,10 +885,15 @@ class SessionRunner:
                 self._err(f"warning: failed to write artifacts: {e}")
             else:
                 self.console.print(Text(f"Failed to write artifacts: {e}", style="red"))
+        # Rendered here, in a thread, once: the web UI's loop (every
+        # session's view) stalled seconds on a long report.
+        report_html, excerpt_html = await asyncio.to_thread(render_report, report)
         self._publish(
             "report",
             report=report,
-            report_html=render_markdown(report or "_(no answer)_"),
+            report_html=report_html,
+            excerpt_html=excerpt_html,
+            html_v=REPORT_HTML_VERSION,
             artifacts={k: str(v) for k, v in paths.items()},
             readme=str(readme) if readme else None,
             ts=time.time(),
@@ -948,7 +966,7 @@ class SessionRunner:
                     archive = await asyncio.to_thread(export_project, self.session)
                     notice = f"/export: created {archive}"
                     self.notice(notice)
-                except (OSError, ValueError) as e:
+                except Exception as e:  # noqa: BLE001 -- an export failing must not end the session
                     notice = f"/export failed: {e}"
                     self.notice(notice, "warn")
                 continue
@@ -1391,20 +1409,29 @@ class SessionManager:
         async def main() -> int:
             # Fresh org, and every event from this task (and the tasks it
             # creates) tagged with this session's id.
-            org = active.org = activate(session)
-            active.context = contextvars.copy_context()
-            # Measured here, before "starting" and before the logger: on the
-            # web UI's loop, later, it took in rows this run had written --
-            # applied again as they arrived live.
             try:
-                active.log_offset = session.events_path.stat().st_size
-            except FileNotFoundError:
-                active.log_offset = 0
-            self._notify("starting", active)
-            event_logger = JSONLEventLogger(
-                session.events_path, session_id=session.session_id
-            )
-            event_logger.start()
+                org = active.org = activate(session)
+                active.context = contextvars.copy_context()
+                # Measured here, before "starting" and before the logger: on
+                # the web UI's loop, later, it took in rows this run had
+                # written -- applied again as they arrived live.
+                try:
+                    active.log_offset = session.events_path.stat().st_size
+                except FileNotFoundError:
+                    active.log_offset = 0
+                self._notify("starting", active)
+                event_logger = JSONLEventLogger(
+                    session.events_path, session_id=session.session_id
+                )
+                event_logger.start()
+            except Exception as exc:  # noqa: BLE001 -- reported; the session ends
+                # (Its project folder can't be made, say.) Not started: the
+                # lock goes now, or every later resume finds it "running in
+                # another process" until a restart.
+                session.release_run_lock()
+                self._crashed(session, exc)
+                self._notify("ended", active)
+                return 1
             narrator: StoryNarrator | None = None
             try:
                 ceo, message, plan = await open_session(org)

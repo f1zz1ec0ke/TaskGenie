@@ -199,6 +199,11 @@ class Config:
     web_allowed_networks: str = _env("TASKGENIE_WEB_ALLOWED_NETWORKS", "private")
     # Optional TLS (e.g. certificates from mkcert). Browsers only allow
     # notifications on HTTPS pages or localhost.
+    # Where your phone reaches this TaskGenie (comma-separated): in Docker
+    # the server only sees the container's own addresses, so pairing a
+    # phone needs the address you published the port on (README: On your
+    # phone), e.g. http://100.64.1.2:8765.
+    public_url: str = _env("TASKGENIE_PUBLIC_URL", "")
     web_cert: str = _env("TASKGENIE_WEB_CERT", "")
     web_key: str = _env("TASKGENIE_WEB_KEY", "")
 

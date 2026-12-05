@@ -683,8 +683,14 @@ class ViewModel:
             return
         view.blocker_reason = data.get("reason", "")
         view.blocker_needs = data.get("needs", "")
-        view.partial_progress = data.get("partial_progress", "")
         view.status = "blocked"
+        if data.get("replay"):
+            # A resume says again who's blocked: what's known stays (the
+            # partial progress the real event had; the activity entry --
+            # added again on every resume).
+            self._touch(view, event.ts)
+            return
+        view.partial_progress = data.get("partial_progress", "")
         self._activity(
             view,
             "blocked",
@@ -887,22 +893,30 @@ class ViewModel:
         self._story_dirty = True
 
     def _on_report(self, event: Event, data: dict[str, Any]) -> None:
-        from taskgenie.artifacts import render_markdown
+        from taskgenie.artifacts import (
+            REPORT_HTML_VERSION,
+            render_report,
+            report_excerpt,
+        )
 
         text = str(data.get("report") or "")
-        # The HTML the browser renders is made here, from the text (raw HTML
-        # off) -- never taken as given from the event (or the log replayed).
-        self.report = {**data, "report_html": render_markdown(text or "_(no answer)_")}
+        # The runner renders it (in a thread: on this loop a long report
+        # stalled every session's view). An older log's HTML -- written when
+        # agents' code could reach the log -- is made again here instead.
+        if data.get("html_v") == REPORT_HTML_VERSION:
+            report_html = str(data.get("report_html") or "")
+            excerpt_html = str(data.get("excerpt_html") or "")
+        else:
+            report_html, excerpt_html = render_report(text)
+        self.report = {**data, "report_html": report_html}
         self._session_dirty = True
         self._report_dirty = True
-        # An excerpt, cut at a line so a table or list isn't cut mid-row,
-        # rendered like the report itself (raw HTML off).
-        excerpt = text if len(text) <= 1500 else text[:1500].rsplit("\n", 1)[0]
+        excerpt = report_excerpt(text)
         self._chat(
             event,
             "report",
             text=excerpt,
-            html=render_markdown(excerpt),
+            html=excerpt_html,
             full=len(excerpt) < len(text),
         )
 

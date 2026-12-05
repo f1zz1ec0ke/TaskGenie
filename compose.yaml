@@ -67,10 +67,12 @@ services:
     restart: unless-stopped
 
   runner:
-    # The same image.
-    build: .
+    # TaskGenie's image, as the taskgenie service builds it (with your build
+    # args from compose.override.yaml): never built or pulled on its own.
+    # (Built here too, it was built without those args -- no Node, no
+    # browser -- and whichever build finished last owned the image.)
     image: taskgenie
-    pull_policy: build
+    pull_policy: never
     # Only the image's settings: none of .env (your model server's key).
     entrypoint: ["python", "-m", "taskgenie.execd", "serve", "--socket", "/run/taskgenie/exec.sock"]
     command: []

@@ -167,4 +167,7 @@ SECURITY_HEADERS = {
 DOWNLOAD_HEADERS = {
     "Content-Security-Policy": "sandbox; default-src 'none'",
     "X-Content-Type-Options": "nosniff",
+    # Streamed downloads get their headers before the middleware runs:
+    # what /api/ responses get there, they carry themselves.
+    "Cache-Control": "no-store",
 }

@@ -215,12 +215,13 @@ def _scan(pgid: int, marker: str) -> list[int]:
 
 
 def _kill(pgid: int, marker: str) -> int:
-    """Kill everything `_scan` finds; how many there were."""
+    """Kill everything `_scan` finds; how many there were. (Found first:
+    killed, the group's processes no longer count.)"""
+    pids = _scan(pgid, marker)
     try:
         os.killpg(pgid, signal.SIGKILL)
     except OSError:
         pass
-    pids = _scan(pgid, marker)
     for pid in pids:
         try:
             os.kill(pid, signal.SIGKILL)

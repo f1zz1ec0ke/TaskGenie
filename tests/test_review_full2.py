@@ -345,7 +345,7 @@ def test_links_arent_followed_out_of_the_workspace() -> None:
     try:
         names = [p.name for p in work.walk_files(base)]
         assert names == ["real.txt"], names
-        files, _ = _list_files(base)
+        files, _, _ = _list_files(base)
         assert [f["path"] for f in files] == ["real.txt"], files
         import zipfile
 

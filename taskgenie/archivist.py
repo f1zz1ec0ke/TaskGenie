@@ -448,7 +448,11 @@ def _discard(_delta: dict[str, Any]) -> None:
 
 
 async def _summary_by_archivist(
-    target_name: str, messages: list[dict[str, Any]], plan: _Plan, agent_id: str | None
+    target_name: str,
+    messages: list[dict[str, Any]],
+    plan: _Plan,
+    agent_id: str | None,
+    calls: list[dict[str, Any]] | None = None,
 ) -> str:
     """The Archivist (its own prompt, no tools) summarises the middle band
     from a transcript. Reads the band afresh: nothing comes from a cache.
@@ -467,7 +471,7 @@ async def _summary_by_archivist(
         # being compacted can't continue until this returns), capped by
         # max_concurrent_system_llm. The caller holds no slot here:
         # _maybe_compact runs BEFORE the agent's own LLM.chat.
-        return await LLM.chat(
+        response = await LLM.chat(
             messages=[
                 {"role": "system", "content": ARCHIVIST_SYSTEM_PROMPT},
                 {
@@ -486,6 +490,9 @@ async def _summary_by_archivist(
             # Its own cache: this prompt isn't the agent's.
             conversation=f"{agent_id}/archivist" if agent_id else "archivist",
         )
+        if calls is not None:
+            calls.append(response)  # counted by the caller (stats, the budget)
+        return response
 
     # First attempt: every message in full, so the archivist can keep what
     # matters from long messages (a child's report is often the most
@@ -564,7 +571,15 @@ async def compact_messages(
             # the Archivist writes it.
             summary = None
     if summary is None:
-        summary = await _summary_by_archivist(target_name, messages, plan, agent_id)
+        calls: list[dict[str, Any]] = []
+        if outcome is not None:
+            # The Archivist's calls, for the caller to count: they were in
+            # no stats, token count or budget (and each reads up to a whole
+            # window, uncached).
+            outcome["archivist_calls"] = calls
+        summary = await _summary_by_archivist(
+            target_name, messages, plan, agent_id, calls
+        )
     if outcome is not None:
         outcome["by"] = by
     return _splice(plan, summary, by=by, facts=facts)

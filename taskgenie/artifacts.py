@@ -186,6 +186,26 @@ def _agent_tree(ceo: Agent) -> list[dict[str, Any]]:
     return nodes
 
 
+# Reports' HTML made by render_report (the event says so: a log written
+# before the runner had its own container -- agents' code could write it --
+# gets rendered again, not trusted).
+REPORT_HTML_VERSION = 2
+
+
+def report_excerpt(text: str) -> str:
+    """The report as the chat shows it: cut at a line (a table or list
+    isn't cut mid-row) after 1500 characters."""
+    return text if len(text) <= 1500 else text[:1500].rsplit("\n", 1)[0]
+
+
+def render_report(text: str) -> tuple[str, str]:
+    """The report's HTML and its excerpt's (raw HTML off). Slow for a long
+    report (a second or more for a megabyte): in a thread, once."""
+    return render_markdown(text or "_(no answer)_"), render_markdown(
+        report_excerpt(text)
+    )
+
+
 def final_snapshot(ceo: Agent) -> dict[str, Any]:
     """What write_final needs of the live agents, read where they live (the
     session's loop): write_final runs in a thread while agents may still

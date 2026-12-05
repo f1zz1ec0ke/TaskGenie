@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -339,7 +340,7 @@ def _list_sessions(filter_text: str | None = None) -> int:
         rows = [r for r in rows if needle in r["task"].lower()]
     if not rows:
         if filter_text:
-            console.print(f"[dim]No sessions matching '{filter_text}'.[/]")
+            console.print(f"[dim]No sessions matching '{escape(str(filter_text))}'.[/]")
         else:
             console.print("[dim]No sessions yet.[/]")
         return 0
@@ -386,16 +387,16 @@ def _delete_session(session_id: str, force: bool = False) -> int:
     # Containment guard: a session_id like '../../etc' would otherwise
     # resolve outside the sessions tree and rmtree an unrelated directory.
     if session_dir.parent != sessions_root:
-        console.print(f"[red]Invalid session id:[/] {session_id}")
+        console.print(f"[red]Invalid session id:[/] {escape(str(session_id))}")
         return 1
     if not session_dir.exists():
-        console.print(f"[red]Session not found:[/] {session_id}")
+        console.print(f"[red]Session not found:[/] {escape(str(session_id))}")
         return 1
     if not force:
         try:
             answer = (
                 console.input(
-                    f"Delete session [cyan]{session_id}[/] and all its data? [y/N] "
+                    f"Delete session [cyan]{escape(str(session_id))}[/] and all its data? [y/N] "
                 )
                 .strip()
                 .lower()
@@ -409,14 +410,14 @@ def _delete_session(session_id: str, force: bool = False) -> int:
     if Session.run_lock_held(session_dir):
         # Deleted under it, a running session's saves fail from then on.
         console.print(
-            f"[red]Session {session_id} is running[/] (here or in another TaskGenie "
+            f"[red]Session {escape(str(session_id))} is running[/] (here or in another TaskGenie "
             "process): stop it first."
         )
         return 1
     shutil.rmtree(session_dir)
     # Its agents' scratch folders and home (the work folder).
     shutil.rmtree(CONFIG.work_dir / session_dir.name, ignore_errors=True)
-    console.print(f"[green]Deleted session:[/] {session_id}")
+    console.print(f"[green]Deleted session:[/] {escape(str(session_id))}")
     return 0
 
 
@@ -424,17 +425,20 @@ def _show_stats(session_id: str) -> int:
     """Show the run stats panel for a past session without resuming it."""
     console = Console()
     try:
-        session = Session.load(session_id)
+        # Only its log: not every agent's history (hundreds of MB).
+        session = Session.load(session_id, agents=False)
     except (FileNotFoundError, ValueError) as e:
-        console.print(f"[red]{e}[/]")
+        console.print(f"[red]{escape(str(e))}[/]")
         return 1
     if not session.events_path.exists():
-        console.print(f"[red]No events log found for session:[/] {session_id}")
+        console.print(
+            f"[red]No events log found for session:[/] {escape(str(session_id))}"
+        )
         return 1
     try:
         stats = stats_module.compute(session.events_path, ceo_id=session.data.ceo_id)
     except Exception as e:  # noqa: BLE001 -- CLI command: report any failure and exit 1
-        console.print(f"[red]Failed to compute stats:[/] {e}")
+        console.print(f"[red]Failed to compute stats:[/] {escape(str(e))}")
         return 1
     console.print(stats_module.render_panel(stats))
     return 0
@@ -446,13 +450,20 @@ def _show_tree(session_id: str) -> int:
 
     console = Console()
     try:
-        session = Session.load(session_id)
+        # The agents' heads only, without their histories.
+        session = Session.load(session_id, agents=False)
     except (FileNotFoundError, ValueError) as e:
-        console.print(f"[red]{e}[/]")
+        console.print(f"[red]{escape(str(e))}[/]")
         return 1
-    agents = session.data.agents
+    agents = {
+        aid: a
+        for aid in (list(session.data.agent_index) or list(session.data.agents))
+        if (a := session.load_agent(aid, history=False)) is not None
+    }
     if not agents:
-        console.print(f"[dim]No agents recorded in session:[/] {session_id}")
+        console.print(
+            f"[dim]No agents recorded in session:[/] {escape(str(session_id))}"
+        )
         return 0
     ceo_id = session.data.ceo_id
     if ceo_id and ceo_id in agents:

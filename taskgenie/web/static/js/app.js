@@ -172,7 +172,11 @@ function PairBody() {
   }, [url]);
   return html`<div class="row between"><h2>Open on your phone</h2><button class="icon-btn" aria-label="Close" onClick=${() => closeDialog(null)}><${Icon} name="close" /></button></div>
     ${err && html`<p class="error">${err}</p>`}
-    ${data && !data.lan && html`<div class="callout warn">
+    ${data && !data.lan && data.container && html`<div class="callout warn">
+      <b>TaskGenie runs in Docker, which only publishes it on this computer.</b> For your phone (on your network or VPN), publish it on that address too, in
+      <code>compose.override.yaml</code>, and set <code>TASKGENIE_PUBLIC_URL</code> to it in <code>.env</code> (README: On your phone); then <code>start.cmd update</code>. Access stays token-protected.
+    </div>`}
+    ${data && !data.lan && !data.container && html`<div class="callout warn">
       <b>The server only listens on this computer.</b> To reach it from your phone (on the same network or VPN), set
       <code>TASKGENIE_WEB_HOST=0.0.0.0</code> in <code>.env</code> (or pass <code>--host 0.0.0.0</code>) and restart. Access stays token-protected and limited to private networks.
     </div>`}
@@ -780,7 +784,7 @@ function Picture({ aid, part }) {
   const [url, setUrl] = useState(null);
   const [err, setErr] = useState(null);
   const show = () => {
-    const q = [sessionQuery(), `n=${part.n}`].filter(Boolean).join("&");
+    const q = [sessionQuery(), `id=${encodeURIComponent(part.id || "")}`].filter(Boolean).join("&");
     api(`/api/agents/${encodeURIComponent(aid)}/picture?${q}`).then(
       (d) => (PICTURE_URL.test(d.url || "") ? setUrl(d.url) : setErr("not a picture")),
       (e) => setErr(e.message),
@@ -1268,10 +1272,11 @@ function FilesView() {
         const last = f.writes?.[f.writes.length - 1];
         return html`<button class=${`file ${sel === f.path ? "on" : ""}`} onClick=${() => setSel(f.path)}>
           <span class="fpath mono">${f.path}</span>
-          <span class="fmeta small muted">${fmtBytes(f.size)}${last ? html` · <span class="writer">${last.agent_name}</span>` : f.symlink ? " · symlink" : ""}</span>
+          <span class="fmeta small muted">${fmtBytes(f.size)}${last ? html` · <span class="writer">${last.agent_name}</span>` : f.symlink ? " · symlink" : f.hardlink ? " · hardlink (not shown or downloaded)" : ""}</span>
         </button>`;
       })}
       ${data.truncated && html`<p class="small muted">Showing the first ${data.files.length} files.</p>`}
+      ${data.skipped_dirs?.length > 0 && html`<p class="small muted">Not listed (dependencies, caches): ${data.skipped_dirs.join(", ")}</p>`}
     </div>
     <div class="preview">
       ${!sel && html`<${Empty} title="Pick a file">Every file shows which agent wrote it. Files written by running code (exec_workspace) have no writer recorded.</${Empty}>`}

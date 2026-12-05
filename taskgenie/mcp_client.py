@@ -8,8 +8,10 @@ shuts every subprocess down.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import re
 import sys
 from contextlib import AsyncExitStack
 from pathlib import Path
@@ -22,6 +24,18 @@ from taskgenie.config import CONFIG
 from taskgenie.tools.registry import REGISTRY
 
 logger = logging.getLogger(__name__)
+
+
+def _tool_name(name: str) -> str:
+    """`name` as a tool name every API takes: letters, digits, _ and -, at
+    most 64 (a long one keeps a hash of the rest, so two can't collide)."""
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", name) or "tool"
+    if len(safe) > 64:
+        digest = hashlib.sha1(name.encode("utf-8"), usedforsecurity=False).hexdigest()[
+            :8
+        ]
+        safe = f"{safe[:55]}_{digest}"
+    return safe
 
 
 class MCPClient:
@@ -101,11 +115,13 @@ class MCPClient:
 
     def _register_mcp_tool(self, server_name: str, tool: Any) -> None:
         original_name = tool.name
-        registered_name = original_name
+        # As strict APIs want a tool's name (^[a-zA-Z0-9_-]{1,64}$): one
+        # with a dot or a space, or too long, failed every worker request.
+        registered_name = _tool_name(original_name)
         if REGISTRY.get(registered_name) is not None:
             # Collision with another tool (built-in or another MCP server) —
             # namespace with the server name.
-            registered_name = f"{server_name}__{original_name}"
+            registered_name = _tool_name(f"{server_name}__{original_name}")
             if REGISTRY.get(registered_name) is not None:
                 # Append to per-server errors rather than clobbering. With
                 # multiple collisions per server, the previous code only

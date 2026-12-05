@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import struct
+import threading
 import zlib
 from collections import OrderedDict
 from collections.abc import Callable
@@ -34,6 +35,10 @@ MAX_IMAGE_SIDE = 16384
 # that doesn't take pictures, and for one picture a server couldn't read.
 PICTURE_NOT_SHOWN = "[picture not shown: the model server doesn't take pictures]"
 PICTURE_NOT_READ = "[picture not shown: the model server couldn't read this picture]"
+PICTURE_EARLIER = (
+    "[earlier picture not shown again: the model server takes only so many per "
+    "request, so only the newest are sent]"
+)
 
 
 @dataclass(frozen=True)
@@ -62,6 +67,34 @@ class ImageReply:
         ]
 
 
+def _gif_size(data: bytes) -> tuple[int, int]:
+    """A GIF's size: its logical screen, or its frames' extent if larger --
+    a 1x1 screen can hold a 12000x12000 frame, which a decoder allocates
+    (the screen alone let one past the size cap). As far as `data` goes."""
+    width, height = struct.unpack("<HH", data[6:10])
+    i = 13
+    if len(data) > 10 and data[10] & 0x80:  # a global colour table
+        i += 3 << ((data[10] & 7) + 1)
+    while i < len(data):
+        block = data[i]
+        if block == 0x2C and i + 10 <= len(data):  # an image (a frame)
+            left, top, w, h = struct.unpack("<HHHH", data[i + 1 : i + 9])
+            width, height = max(width, left + w), max(height, top + h)
+            packed = data[i + 9]
+            i += 10
+            if packed & 0x80:  # a local colour table
+                i += 3 << ((packed & 7) + 1)
+            i += 1  # the LZW code size
+        elif block == 0x21 and i + 2 <= len(data):  # an extension
+            i += 2
+        else:
+            break  # the trailer, or something else: done
+        while i < len(data) and data[i]:  # data sub-blocks, to the empty one
+            i += data[i] + 1
+        i += 1
+    return width, height
+
+
 def image_info(data: bytes) -> ImageInfo | None:
     """The kind and size of a PNG, JPEG, GIF or WebP file; None for anything
     else (an SVG, a PDF, text)."""
@@ -69,8 +102,7 @@ def image_info(data: bytes) -> ImageInfo | None:
         width, height = struct.unpack(">II", data[16:24])
         return ImageInfo("image/png", width, height)
     if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
-        width, height = struct.unpack("<HH", data[6:10])
-        return ImageInfo("image/gif", width, height)
+        return ImageInfo("image/gif", *_gif_size(data))
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return ImageInfo("image/webp", *_webp_size(data))
     if data[:3] == b"\xff\xd8\xff":
@@ -164,6 +196,7 @@ def too_big(info: ImageInfo) -> str | None:
 # itself, the cache kept whole pictures alive).
 _TOKENS: OrderedDict[tuple[int, int], int] = OrderedDict()
 _TOKENS_KEPT = 4096
+_TOKENS_LOCK = threading.Lock()
 
 
 def url_tokens(url: str) -> int:
@@ -172,13 +205,15 @@ def url_tokens(url: str) -> int:
     first 64 KB are read; past that it counts as the most). Remembered: the
     same picture is counted every turn."""
     key = picture_key(url)
-    if (known := _TOKENS.get(key)) is not None:
-        _TOKENS.move_to_end(key)
-        return known
+    with _TOKENS_LOCK:  # (sessions count on their own threads)
+        if (known := _TOKENS.get(key)) is not None:
+            _TOKENS.move_to_end(key)
+            return known
     tokens = _url_tokens(url)
-    _TOKENS[key] = tokens
-    if len(_TOKENS) > _TOKENS_KEPT:
-        _TOKENS.popitem(last=False)
+    with _TOKENS_LOCK:
+        _TOKENS[key] = tokens
+        if len(_TOKENS) > _TOKENS_KEPT:
+            _TOKENS.popitem(last=False)
     return tokens
 
 
@@ -254,8 +289,10 @@ def without_pictures(
 
 def tiny_png() -> str:
     """A small, plain picture any server that takes pictures can read (as a
-    data: URL): the check of whether a model takes pictures at all."""
-    width = height = 16
+    data: URL): the check of whether a model takes pictures at all. 64
+    pixels a side: smaller than a vision model's patch grid, some servers
+    refuse a picture (16x16 was)."""
+    width = height = 64
 
     def chunk(kind: bytes, body: bytes) -> bytes:
         crc = zlib.crc32(kind + body) & 0xFFFFFFFF

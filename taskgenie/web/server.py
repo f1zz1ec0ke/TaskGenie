@@ -19,6 +19,7 @@ WebSocket: /ws (see web/hub.py).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import ipaddress
 import logging
@@ -26,6 +27,7 @@ import os
 import re
 import socket
 import ssl
+import stat
 import tempfile
 import webbrowser
 from pathlib import Path
@@ -41,7 +43,13 @@ from taskgenie.images import picture_urls
 from taskgenie.replay import build_view, index_for
 from taskgenie.runner import ActiveSession
 from taskgenie.session import Session
-from taskgenie.tools.work import _safe_open, _safe_path, is_link, zip_workspace
+from taskgenie.tools.work import (
+    _UNLISTED_DIRS,
+    _safe_open,
+    _safe_path,
+    walk_files,
+    zip_workspace,
+)
 from taskgenie.viewmodel import ViewModel
 from taskgenie.web.hub import WebHub
 from taskgenie.web.security import (
@@ -208,11 +216,24 @@ class WebApp:
         return web.json_response(self.hub.server_state(), dumps=_dumps)
 
     async def _pair(self, request: web.Request) -> web.Response:
-        lan = [u for u in self.urls if "127.0.0.1" not in u and "localhost" not in u]
+        public = [
+            u.strip().rstrip("/") + "/"
+            for u in CONFIG.public_url.split(",")
+            if u.strip()
+        ]
+        # In Docker the addresses here are the container's own (172.x):
+        # no phone reaches those. Only TASKGENIE_PUBLIC_URL says where.
+        container = os.path.exists("/.dockerenv")
+        lan = public or (
+            []
+            if container
+            else [u for u in self.urls if "127.0.0.1" not in u and "localhost" not in u]
+        )
         return web.json_response(
             {
                 "urls": [f"{u}?token={self.token}" for u in (lan or self.urls)],
                 "lan": bool(lan),
+                "container": container,
                 "host": CONFIG.web_host,
                 "secure": self.tls,
             }
@@ -367,14 +388,13 @@ class WebApp:
         return web.json_response(past, dumps=_dumps)
 
     async def _agent_picture(self, request: web.Request) -> web.Response:
-        """One picture of an agent's history (the `n`th: see
+        """One picture of an agent's history (by its id: see
         `_picture_placeholders`), for the History tab to show on demand."""
         aid = request.match_info["aid"]
         sid = request.query.get("session") or None
-        try:
-            n = int(request.query.get("n", ""))
-        except ValueError as e:
-            raise web.HTTPBadRequest(text="n must be an integer") from e
+        wanted = request.query.get("id", "")
+        if not wanted:
+            raise web.HTTPBadRequest(text="which picture? (id)")
         active = self._live(sid)
         agent = (
             active.org.agents.get(aid)
@@ -391,10 +411,12 @@ class WebApp:
             if saved is None:
                 raise web.HTTPNotFound(text="no such agent")
             messages = saved.get("messages", [])
-        urls = picture_urls(messages)
-        if not 0 <= n < len(urls) or not _PICTURE_URL.match(urls[n]):
+        found = next(
+            (u for u in picture_urls(messages) if _picture_id(u) == wanted), None
+        )
+        if found is None or not _PICTURE_URL.match(found):
             raise web.HTTPNotFound(text="that picture isn't in the history any more")
-        return web.json_response({"url": urls[n]})
+        return web.json_response({"url": found})
 
     async def _project_dir(self, request: web.Request) -> Path:
         sid = request.query.get("session") or None
@@ -414,11 +436,17 @@ class WebApp:
             attribution = (
                 await asyncio.to_thread(self._replay, await self._session(sid))
             ).file_attribution()
-        files, truncated = await asyncio.to_thread(_list_files, base)
+        files, truncated, skipped = await asyncio.to_thread(_list_files, base)
         for entry in files:
             entry["writes"] = attribution.get(entry["path"], [])
         return web.json_response(
-            {"root": str(base), "files": files, "truncated": truncated}, dumps=_dumps
+            {
+                "root": str(base),
+                "files": files,
+                "truncated": truncated,
+                "skipped_dirs": skipped[:50],
+            },
+            dumps=_dumps,
         )
 
     async def _open_workspace_file(self, request: web.Request) -> tuple[Path, int]:
@@ -492,7 +520,7 @@ class WebApp:
         finally:
             os.close(fd)
 
-    async def _export(self, request: web.Request) -> web.Response:
+    async def _export(self, request: web.Request) -> web.StreamResponse:
         base = await self._project_dir(request)
         # Written to a file and streamed: built in memory, an export held
         # up to EXPORT_LIMIT per request in the process every session uses.
@@ -506,6 +534,7 @@ class WebApp:
                 }
             )
             response.content_length = path.stat().st_size
+            _harden(response, request)  # sent with prepare(), before the middleware
             await response.prepare(request)
             with path.open("rb") as f:
                 while chunk := await asyncio.to_thread(f.read, 1 << 20):
@@ -568,46 +597,56 @@ def _attachment(name: str) -> str:
     return f'attachment; filename="{safe}"'
 
 
-def _list_files(base: Path) -> tuple[list[dict[str, Any]], bool]:
+def _list_files(base: Path) -> tuple[list[dict[str, Any]], bool, list[str]]:
+    """The workspace's files (through folder handles: never into a linked
+    folder, even one swapped in while it walks), the cap reached or not,
+    and the dependency / cache folders not listed -- they filled the cap
+    and hid the deliverables (node_modules sorts first)."""
     out: list[dict[str, Any]] = []
+    skipped: list[str] = []
     if not base.exists():
-        return out, False
-    # Through folder handles: never into a linked folder, even one swapped in
-    # while it walks (agents' code, in the runner, can).
-    for root, dirs, files, _fd in os.fwalk(base, follow_symlinks=False):
-        dirs[:] = sorted(d for d in dirs if not is_link(Path(root) / d))
-        for name in sorted(files):
-            if name.endswith((".tg-edit-tmp", ".tg-tmp")):
-                continue
-            full = Path(root) / name
-            try:
-                st = full.lstat()
-            except OSError:
-                continue
-            rel = full.relative_to(base).as_posix()
-            out.append(
-                {
-                    "path": rel,
-                    "size": st.st_size,
-                    "mtime": st.st_mtime,
-                    "symlink": is_link(full),
-                }
-            )
-            if len(out) >= WORKSPACE_LIST_LIMIT:
-                return out, True
-    return out, False
+        return out, False, skipped
+    for full in walk_files(base, skip_dirs=_UNLISTED_DIRS, skipped=skipped):
+        if full.name.endswith((".tg-edit-tmp", ".tg-tmp")):
+            continue
+        try:
+            st = full.lstat()
+        except OSError:
+            continue
+        out.append(
+            {
+                "path": full.relative_to(base).as_posix(),
+                "size": st.st_size,
+                "mtime": st.st_mtime,
+                "symlink": stat.S_ISLNK(st.st_mode),
+                # Another name for a file elsewhere: not shown or downloaded.
+                "hardlink": stat.S_ISREG(st.st_mode) and st.st_nlink > 1,
+            }
+        )
+        if len(out) >= WORKSPACE_LIST_LIMIT:
+            return out, True, skipped
+    return out, False, skipped
 
 
 # The pictures the History tab shows: the bitmaps view_image makes.
 _PICTURE_URL = re.compile(r"data:image/(png|jpeg|gif|webp);base64,")
 
 
+def _picture_id(url: str) -> str:
+    """A picture's id in a history, the same in every process: its length
+    and a hash of its ends (a whole 11 MB picture hashed for every history
+    request would hold the loop)."""
+    ends = (url[:65536] + url[-65536:]).encode("utf-8", "replace")
+    return f"{len(url):x}-{hashlib.sha1(ends, usedforsecurity=False).hexdigest()[:16]}"
+
+
 def _picture_placeholders(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """An agent's history without its pictures' data. One picture is up to
     ~11 MB of base64: a history of them, encoded in one json.dumps on the
     web UI's loop, held up every session. Each becomes {"type": "picture",
-    "n", "kind", "bytes"}, and the History tab loads it on demand (`n`: its
-    place among the history's pictures, /api/agents/{aid}/picture?n=)."""
+    "id", "kind", "bytes"}, and the History tab loads it on demand by id
+    (/api/agents/{aid}/picture?id=) -- not by place: a compaction in
+    between moved the places, and "Show" gave another picture."""
     out: list[dict[str, Any]] = []
     n = 0
     for m in messages:
@@ -625,6 +664,7 @@ def _picture_placeholders(messages: list[dict[str, Any]]) -> list[dict[str, Any]
                 parts.append(
                     {
                         "type": "picture",
+                        "id": _picture_id(url),
                         "n": n,
                         "kind": kind.group(1) if kind else "",
                         "bytes": len(url.partition(",")[2]) * 3 // 4,

@@ -174,8 +174,8 @@ async def test_concurrent_edits_both_land() -> None:
     restore = _install(ScriptLLM({}))
     real_read = work._read_text_safe
 
-    def slow_read(p: Any, base: Any) -> str:
-        text = real_read(p, base)
+    def slow_read(p: Any, base: Any, limit: Any = None) -> str:
+        text = real_read(p, base, limit)
         time.sleep(0.2)  # both edits would read the same version
         return text
 
@@ -502,7 +502,8 @@ def test_export_skips_hardlinks(tmp_path: Path) -> None:
     out = io.BytesIO()
     work.zip_workspace(base, 10_000_000, out)
     names = zipfile.ZipFile(io.BytesIO(out.getvalue())).namelist()
-    assert names == ["ws/app.py"], names
+    # (What was left out is listed in the zip.)
+    assert names == ["ws/app.py", "ws/TASKGENIE_SKIPPED.txt"], names
     print("[export_skips_hardlinks] OK")
 
 

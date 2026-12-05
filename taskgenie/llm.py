@@ -24,8 +24,10 @@ from openai import (
 )
 
 from taskgenie.config import CONFIG
+from taskgenie.context import count_tokens, count_tool_tokens
 from taskgenie.events import BUS, SESSION_ID, Event
 from taskgenie.images import (
+    PICTURE_EARLIER,
     PICTURE_NOT_READ,
     PICTURE_NOT_SHOWN,
     has_pictures,
@@ -74,6 +76,44 @@ _PICTURE_WORDS = ("image", "vision", "multimodal", "mmproj", "picture")
 _NOT_SUPPORTED = ("not support", "unsupported", "only supported", "mmproj", "no vision")
 
 
+def _says_no_pictures(exc: BaseException) -> bool:
+    """A refusal that says the model takes no pictures at all ("image input
+    is not supported", "no mmproj loaded"): not just a 400."""
+    text = str(exc).lower()
+    return any(w in text for w in _PICTURE_WORDS) and any(
+        w in text for w in _NOT_SUPPORTED
+    )
+
+
+# "At most 1 image(s) may be provided in one request" (vLLM's
+# limit_mm_per_prompt), "too many images": a limit per request.
+_PICTURE_LIMIT_RE = re.compile(
+    r"at most (\d+) (?:image|picture)|(?:only|up to) (\d+) (?:image|picture)s? "
+    r"(?:per|in one|in a) (?:request|prompt|message)",
+    re.IGNORECASE,
+)
+
+
+def _picture_limit(exc: BaseException, count: int) -> int | None:
+    """How many pictures a request may carry, if a refusal of one with
+    `count` could be about that: the number it names, or one when it
+    names none and there was more than one."""
+    m = _PICTURE_LIMIT_RE.search(str(exc))
+    if m:
+        return int(m.group(1) or m.group(2))
+    return 1 if count > 1 else None
+
+
+def _refuses_temperature(exc: BaseException) -> bool:
+    """A model that takes no temperature (OpenAI's reasoning models: "only
+    the default (1) value is supported")."""
+    text = str(exc).lower()
+    return "temperature" in text and any(
+        w in text
+        for w in ("unsupported", "not support", "only the default", "does not support")
+    )
+
+
 def _refuses_pictures(exc: BaseException) -> bool:
     """Whether a refused request could be refused for its picture: any
     400 / 422 but a context overflow, or a server error saying it doesn't
@@ -82,10 +122,7 @@ def _refuses_pictures(exc: BaseException) -> bool:
     if isinstance(exc, (BadRequestError, UnprocessableEntityError)):
         return not is_context_length_error(exc)
     if isinstance(exc, APIStatusError):
-        text = str(exc).lower()
-        return any(w in text for w in _PICTURE_WORDS) and any(
-            w in text for w in _NOT_SUPPORTED
-        )
+        return _says_no_pictures(exc)
     return False
 
 
@@ -473,6 +510,10 @@ class LMStudioClient:
         # same way each time, so caches still match. And the pictures
         # requests have carried fine.
         self.no_pictures: set[str] = set()
+        # Per model: the most pictures a request may carry (a server's limit,
+        # learned from a refusal); models that take no temperature.
+        self._picture_limits: dict[str, int] = {}
+        self._no_temperature: set[str] = set()
         self._bad_pictures: set[tuple[int, int]] = set()
         self._good_pictures: set[tuple[int, int]] = set()
 
@@ -519,12 +560,28 @@ class LMStudioClient:
                 logger.debug("closing the LLM client failed", exc_info=True)
 
     async def model_name(self) -> str:
+        """The configured model, or the server's (the first it lists that
+        isn't an embedding model). Asking the server waits out an outage
+        like a request does (TASKGENIE_LLM_RETRY_SECONDS): the first task
+        may start while the server is still loading."""
         if self._model:
             return self._model
-        models = await (await self._loop_client()).models.list()
-        if not models.data:
+        deadline = time.monotonic() + CONFIG.llm_retry_seconds
+        wait = 2.0
+        while True:
+            try:
+                models = await (await self._loop_client()).models.list()
+                break
+            except _TRANSIENT as e:
+                if time.monotonic() + wait > deadline:
+                    raise
+                logger.warning("listing the server's models failed: %s; retrying", e)
+                await asyncio.sleep(wait)
+                wait = min(wait * 2, 30.0)
+        ids = [m.id for m in models.data]
+        if not ids:
             raise RuntimeError(f"No models loaded at {CONFIG.base_url}")
-        self._model = models.data[0].id
+        self._model = next((i for i in ids if "embed" not in i.lower()), ids[0])
         logger.info(f"Auto-detected model: {self._model}")
         return self._model
 
@@ -550,7 +607,7 @@ class LMStudioClient:
         Either way the agent's requests say a picture wasn't shown."""
         model = model_override or await self.model_name()
         if has_pictures(messages):
-            messages = without_pictures(messages, self._picture_note(model))
+            messages = without_pictures(messages, self._picture_note(model, messages))
         seq = self.scheduler.new_seq()
 
         async def send(msgs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -572,6 +629,22 @@ class LMStudioClient:
             if not has_pictures(messages) or not _refuses_pictures(e):
                 raise
             logger.warning("the model server refused a request with a picture: %s", e)
+            urls = picture_urls(messages)
+            limit = _picture_limit(e, len(urls))
+            if limit is not None and len(urls) > limit:
+                # Too many in one request? Only the newest, then.
+                newest = set(urls[-limit:])
+                try:
+                    result = await send(
+                        without_pictures(
+                            messages, lambda u: None if u in newest else PICTURE_EARLIER
+                        )
+                    )
+                except APIStatusError:
+                    pass  # not (only) the number: on to the pictures themselves
+                else:
+                    self._picture_limits[model] = limit
+                    return result
             try:
                 result = await send(
                     without_pictures(messages, lambda _url: PICTURE_NOT_READ)
@@ -589,12 +662,19 @@ class LMStudioClient:
         known to refuse pictures."""
         return (model or self._model) not in self.no_pictures
 
-    def _picture_note(self, model: str) -> Callable[[str], str | None]:
+    def _picture_note(
+        self, model: str, messages: list[dict[str, Any]]
+    ) -> Callable[[str], str | None]:
+        limit = self._picture_limits.get(model)
+        newest = set(picture_urls(messages)[-limit:]) if limit else None
+
         def note(url: str) -> str | None:
             if model in self.no_pictures:
                 return PICTURE_NOT_SHOWN
             if picture_key(url) in self._bad_pictures:
                 return PICTURE_NOT_READ
+            if newest is not None and url not in newest:
+                return PICTURE_EARLIER
             return None
 
         return note
@@ -637,7 +717,10 @@ class LMStudioClient:
                 max_tokens=16,
             )
         except APIStatusError as e:
-            if _refuses_pictures(e):
+            # Only when it says so: any other refusal of the check (the
+            # server's own trouble, a picture it found too small) can't
+            # tell, and this verdict holds for the life of the process.
+            if _says_no_pictures(e):
                 self.no_pictures.add(model)
                 BUS.publish(
                     Event(
@@ -703,8 +786,9 @@ class LMStudioClient:
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": coalesce_user_turns(messages),
-            "temperature": CONFIG.temperature,
         }
+        if model not in self._no_temperature:
+            kwargs["temperature"] = CONFIG.temperature
         conversation_id = _conversation_id(conversation or agent_id)
         if CONFIG.conversation_field and conversation_id:
             kwargs["extra_body"] = {CONFIG.conversation_field: conversation_id}
@@ -713,6 +797,12 @@ class LMStudioClient:
             kwargs["tool_choice"] = "auto"
         limit = max_tokens if max_tokens is not None else CONFIG.max_output_tokens
         if limit > 0:
+            # Prompt and reply together must fit the window: vLLM and SGLang
+            # refuse a request whose max_tokens doesn't (as "maximum
+            # context length": force-compacted, and with a 32K window, no
+            # request went at all). The prompt's estimate is an upper bound.
+            prompt = count_tokens(messages) + count_tool_tokens(tools)
+            limit = min(limit, max(1024, CONFIG.ctx_window_tokens - prompt))
             # (OpenAI's own API wants the newer name; its reasoning models
             # refuse max_tokens.)
             key = (
@@ -772,6 +862,13 @@ class LMStudioClient:
                 break
             except _EndpointDown:
                 continue
+            except BadRequestError as e:
+                self.endpoint.release(probe)
+                if "temperature" not in kwargs or not _refuses_temperature(e):
+                    raise
+                # (OpenAI's reasoning models.) Without it, from now on.
+                self._no_temperature.add(model)
+                kwargs.pop("temperature")
             except _TRANSIENT as e:
                 if pictures and _refuses_pictures(e):
                     # A server error about the picture: not the server

@@ -407,7 +407,10 @@ class Agent:
             "parent_id": self.parent.id if self.parent else None,
             "child_ids": [c.id for c in self.children],
             "depth": self.depth,
-            "status": self.status,
+            # In a reply run: the status it goes back to after it (killed
+            # mid-reply, a finished manager came back "interrupted", and
+            # its finished work was assigned again).
+            "status": self._status_before_reply or self.status,
             "messages": self.messages,
             "scratch_dir": self.scratch_dir,
             "blocker_reason": self.blocker_reason,
@@ -683,6 +686,14 @@ class Agent:
         # Who it was told about when it tried to end its turn without their
         # answers: trying again with the same ones ends it anyway.
         self._warned_unanswered: frozenset[str] = frozenset()
+        # The newest mail an ending of the turn was refused for (see
+        # _unread_mail_refusal).
+        self._mail_refused_seq = 0
+        # During a reply run: the status the agent had before it.
+        self._status_before_reply: str | None = None
+        # Bumped when something happens an agent may be waiting for: mail,
+        # a task of its team finishing (see the turn limit in run()).
+        self._news = 0
 
     def _result(self, **kwargs: Any) -> RunResult:
         """Build a RunResult with THIS agent's compaction telemetry attached.
@@ -864,6 +875,8 @@ class Agent:
             outcome = "success"
             return True
         finally:
+            for call in outcome_info.get("archivist_calls", []):
+                self._count_archivist_call(call)
             duration_ms = (time.perf_counter() - start) * 1000
             end_payload["duration_ms"] = duration_ms
             # Tally for the parent-visible telemetry. duration_ms is
@@ -971,9 +984,11 @@ class Agent:
         self.current_task = task
         self._set_status("working", task=task)
         if answering:
+            self._status_before_reply = before[0]
             try:
                 return await self._run_body(drain=False)
             finally:
+                self._status_before_reply = None
                 # Back to the assignment's counts.
                 self._run_compaction_base = base_before
                 if self.status != "fired":
@@ -1067,6 +1082,22 @@ class Agent:
         )
         self._count_usage(usage)
         return response
+
+    def _count_archivist_call(self, response: dict[str, Any]) -> None:
+        """An Archivist call made for this agent: in its stats, its tokens
+        and the session's budget, like its own calls."""
+        usage = response.get("usage") or {}
+        self._emit(
+            "llm_call",
+            prompt_tokens=usage.get("prompt_tokens", 0),
+            completion_tokens=usage.get("completion_tokens", 0),
+            duration_ms=response.get("duration_ms", 0.0),
+            queued_ms=response.get("queued_ms", 0.0),
+            finish_reason=response.get("finish_reason"),
+            purpose="archivist",
+            cached_tokens=usage.get("cached_tokens", 0),
+        )
+        self._count_usage(usage)
 
     def _compaction_facts(self) -> str:
         """What the harness knows for certain, for the summary a compaction
@@ -1184,6 +1215,9 @@ class Agent:
             and not self._run_task.done()
         )
 
+    def _child_finished(self, _task: asyncio.Task[Any]) -> None:
+        self._news += 1
+
     def _own_run(self, task: asyncio.Task[Any], *, answering: bool = False) -> None:
         """Make `task` this agent's run (see `_run_task`)."""
         self._run_task = task
@@ -1197,6 +1231,7 @@ class Agent:
         task.add_done_callback(release)
 
     def _wake(self) -> None:
+        self._news += 1
         if self._mail_event is None:
             self._mail_event = asyncio.Event()
         self._mail_event.set()
@@ -1235,6 +1270,15 @@ class Agent:
             try:
                 result = await self.run(prompt, answering=True)
                 text = result.report or result.reason or result.error or "(no answer)"
+                if result.follow_ups:
+                    # Suggested while answering (a TOOL REQUEST, say): a reply
+                    # run's result goes nowhere else.
+                    text += "\n\nSuggested follow-ups:\n" + "\n".join(
+                        f"- {f.get('what', '')}"
+                        + (f" (who: {f['who']})" if f.get("who") else "")
+                        + (f" -- {f['rationale']}" if f.get("rationale") else "")
+                        for f in result.follow_ups
+                    )
             except asyncio.CancelledError:
                 # Fired (or the session is stopping): the sender still
                 # hears back, then the cancellation goes on.
@@ -1262,6 +1306,23 @@ class Agent:
         # The message is being read now (it's the run's prompt, not mail).
         self._emit("mail_read", count=1)
 
+    def _unread_mail_refusal(self, tool: str) -> str | None:
+        """An error for ending the turn (`complete`, `stand_by`,
+        `report_blocker`) while mail that came during it is unread: mail is
+        read at the next turn, and there wouldn't be one -- the sender was
+        told they'd read it, and waited for an answer that never came. Once
+        per new piece of mail."""
+        fresh = [e for e in self.inbox if e.get("seq", 0) > self._mail_refused_seq]
+        if not fresh:
+            return None
+        self._mail_refused_seq = max(e.get("seq", 0) for e in fresh)
+        senders = sorted({str(e.get("from_name") or "the user") for e in fresh})
+        return (
+            f"[error] New messages arrived while you worked (from {', '.join(senders)}): "
+            f"they're shown next. Read them (and answer if they ask), then call "
+            f"`{tool}` again."
+        )
+
     def _unanswered_refusal(self, tool: str) -> str | None:
         """An error for `stand_by` / `complete` while someone this agent
         messaged is still working on an answer: ending the turn stops them,
@@ -1270,14 +1331,22 @@ class Agent:
         pending = []
         for aid in list(self._awaiting):
             other = self.org.agents.get(aid)
-            if other is None or other.status == "fired":
+            # An answer can still come only while they're running: one that
+            # stopped (fired, or done without answering) isn't awaited any
+            # more -- left in, it would refuse a turn's end long after.
+            if (
+                other is None
+                or other.status == "fired"
+                or not (other._busy() or other.side_tasks)
+            ):
                 self._awaiting.pop(aid, None)
                 continue
-            # An answer can still come only while they're running.
-            if other._busy() or other.side_tasks:
-                pending.append(other)
+            pending.append(other)
         ids = frozenset(a.id for a in pending)
-        if not ids or ids == self._warned_unanswered:
+        if not ids:
+            self._warned_unanswered = frozenset()  # next time warns again
+            return None
+        if ids == self._warned_unanswered:
             return None
         self._warned_unanswered = ids
         names = ", ".join(a.name for a in pending)
@@ -1381,6 +1450,8 @@ class Agent:
             )
         self._emit("mail", to_id=target.id, to_name=target.name, text=text)
         self._awaiting[target.id] = time.time()
+        # A new message: its answer is worth a warning of its own.
+        self._warned_unanswered = self._warned_unanswered - {target.id}
         how = target.receive_mail(text, self)
         return (
             f"Sent to {target.name} ({target.status}); they'll read it {how}. "
@@ -1583,15 +1654,22 @@ class Agent:
         empty_turn_count = 0
         model_override = self._model_override()
         # Turns that only waited on the team (await_results /
-        # wait_for_messages that actually blocked) don't count toward
-        # TASKGENIE_MAX_TURNS: a lead's turn at scale is mostly waiting, and
-        # the CEO's one long turn is the whole job.
+        # wait_for_messages that blocked, and brought something: mail, a
+        # finished task) don't count toward TASKGENIE_MAX_TURNS: a lead's
+        # turn at scale is mostly waiting, and the CEO's one long turn is the
+        # whole job. A wait that brought nothing counts (a loop of
+        # one-second waits went on for good).
         _turn = -1
         counted = 0
         waiting_turn = False
         tools_started = 0.0
+        news_then = 0
         while True:
-            waited = waiting_turn and time.monotonic() - tools_started >= 1.0
+            waited = (
+                waiting_turn
+                and time.monotonic() - tools_started >= 1.0
+                and self._news != news_then
+            )
             waiting_turn = False
             if not waited:
                 if counted >= CONFIG.max_turns_per_agent:
@@ -1701,6 +1779,7 @@ class Agent:
                 tc.get("name") in _WAIT_TOOLS for tc in tool_calls
             )
             tools_started = time.monotonic()
+            news_then = self._news
             reasoning = response.get("reasoning", "") or ""
             if response.get("finish_reason") == "length":
                 # Thinking that ran to the output limit is usually a loop:
@@ -1793,8 +1872,9 @@ class Agent:
                 self._emit("tool_call", tool=name, args=args)
                 self.last_tool = (name, time.time(), _short_args(args))
 
-                if name in ("stand_by", "complete") and (
-                    refusal := self._unanswered_refusal(name)
+                if name in ("stand_by", "complete", "report_blocker") and (
+                    refusal := self._unread_mail_refusal(name)
+                    or (name != "report_blocker" and self._unanswered_refusal(name))
                 ):
                     self.messages.append(
                         {"role": "tool", "tool_call_id": tc["id"], "content": refusal}
@@ -2228,6 +2308,7 @@ class Agent:
         task_handle = f"task-{uuid.uuid4().hex[:6]}"
         coro_task = asyncio.create_task(child.run(task), name=task_handle)
         child._own_run(coro_task)
+        coro_task.add_done_callback(self._child_finished)
         self.task_assignments[task_handle] = coro_task
         self.task_targets[task_handle] = child.id
         self._emit(
@@ -2368,6 +2449,13 @@ class Agent:
                 f"[error] {child.name} is still running a task; rehiring now "
                 "would swap its history mid-run. Call `await_results` on its "
                 "task_handle first, or `fire` it and hire a replacement."
+            )
+        if child.status == "fired":
+            # (Fired by you or the user: back, it would also have got past
+            # TASKGENIE_MAX_AGENTS, which doesn't count the fired.)
+            return (
+                f"[error] {child.name} was fired: `hire` someone new for the new "
+                "charter instead."
             )
         if child.role_type == "manager":
             full_prompt = manager_prompt(child.name, self.name, new_role_prompt)

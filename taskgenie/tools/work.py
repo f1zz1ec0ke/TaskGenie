@@ -1072,7 +1072,9 @@ def _edit_once(
     new_text."""
     p = _safe_path(str(base), args["path"], area)
     try:
-        current = _read_text_safe(p, base)
+        # Capped like a read: an edit held the whole file (twice) in the
+        # process every session shares.
+        current = _read_text_safe(p, base, READ_MAX_BYTES)
     except FileNotFoundError:
         return f"ERROR: {shown} does not exist. {missing}"
     except OSError as e:
@@ -1083,6 +1085,12 @@ def _edit_once(
     old = args["old_text"]
     new = args["new_text"]
     count = current.count(old)
+    if count == 0 and "\r\n" in current and "\n" in old and "\r\n" not in old:
+        # A file with Windows line endings: the model writes old_text with
+        # plain ones, which never matched more than one line.
+        old = old.replace("\n", "\r\n")
+        new = new.replace("\r\n", "\n").replace("\n", "\r\n")
+        count = current.count(old)
     if count == 0:
         return f"ERROR: old_text not found in {shown}. {stale}"
     if count > 1:
@@ -1103,6 +1111,16 @@ def _edit_once(
     return f"edited {shown} ({len(old)} chars -> {len(new)} chars)"
 
 
+def _zip_time(mtime: float) -> tuple[int, int, int, int, int, int]:
+    """A file's time as a zip entry can hold it: 1980 to 2107 (a file dated
+    2200 -- `touch -d`, an archive's bogus dates -- broke the export)."""
+    try:
+        t = time.localtime(mtime)[:6]
+    except (OverflowError, OSError, ValueError):
+        t = (2107, 12, 31, 23, 59, 58)
+    return min(max(t, (1980, 1, 1, 0, 0, 0)), (2107, 12, 31, 23, 59, 58))
+
+
 def is_link(path: Path | str) -> bool:
     """A symlink. An entry that can't be inspected counts as one (don't
     follow it)."""
@@ -1112,15 +1130,29 @@ def is_link(path: Path | str) -> bool:
         return True
 
 
-def walk_files(base: Path) -> Iterator[Path]:
+def walk_files(
+    base: Path,
+    skip_dirs: frozenset[str] = frozenset(),
+    skipped: list[str] | None = None,
+) -> Iterator[Path]:
     """Every entry under `base` that isn't a directory, sorted, without
     descending into linked directories (a link to a file is yielded --
-    callers that open files go through _safe_open, which refuses it).
-    os.fwalk: through folder handles, so a folder swapped for a link while
-    it walks isn't followed either."""
+    callers that open files go through _safe_open, which refuses it) or
+    folders named in `skip_dirs` (listed in `skipped`, if given, with a
+    trailing /). os.fwalk: through folder handles, so a folder swapped for
+    a link while it walks isn't followed either."""
     for root, dirs, files, _fd in os.fwalk(base, follow_symlinks=False):
         here = Path(root)
-        dirs[:] = sorted(d for d in dirs if not is_link(here / d))
+        keep = []
+        for d in sorted(dirs):
+            if is_link(here / d):
+                continue
+            if d in skip_dirs:
+                if skipped is not None:
+                    skipped.append(f"{(here / d).relative_to(base).as_posix()}/")
+                continue
+            keep.append(d)
+        dirs[:] = keep
         for name in sorted(files):
             yield here / name
 
@@ -1235,25 +1267,39 @@ def _workspace_listing(base: Path) -> str:
     return "\n".join(lines)
 
 
+# Not in an export: what a project reinstalls or rebuilds (an
+# `npm install` alone pushed exports past the limit). Version control stays.
+_NOT_EXPORTED_DIRS = _UNLISTED_DIRS - {".git", ".hg", ".svn"}
+SKIPPED_NOTE = "TASKGENIE_SKIPPED.txt"
+
+
 def zip_workspace(base: Path, limit: int, out: IO[bytes]) -> None:
     """The project dir as a zip, written to `out`, without following links
     out of it. Each file is opened like an agent's read (`_safe_open`): a
     link, hardlink or pipe -- or a file swapped for a link after the walk
-    saw it -- is left out, never followed or waited on. Raises
-    FileNotFoundError if it doesn't exist, ValueError past `limit` bytes of
-    files."""
+    saw it -- is left out, never followed or waited on; so are dependency
+    and cache folders (node_modules, .venv...). What was left out is listed
+    in the zip (TASKGENIE_SKIPPED.txt). Raises FileNotFoundError if it
+    doesn't exist, ValueError past `limit` bytes of files."""
     if not base.exists():
         raise FileNotFoundError("the project directory doesn't exist yet")
     total = 0
+    skipped: list[str] = []
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-        for full in walk_files(base):
-            # Links (symlinks, junctions) aren't followed out of the workspace.
-            if is_link(full) or full.name.endswith(".tg-edit-tmp"):
+        for full in walk_files(base, skip_dirs=_NOT_EXPORTED_DIRS, skipped=skipped):
+            rel = full.relative_to(base).as_posix()
+            # Links aren't followed out of the workspace.
+            if full.name.endswith((".tg-edit-tmp", ".tg-tmp")):
+                continue
+            if is_link(full):
+                skipped.append(f"{rel}  (a link)")
                 continue
             try:
                 fd = _safe_open(full, base, os.O_RDONLY)
-            except OSError:
-                continue  # a link, hardlink or pipe -- or gone meanwhile
+            except OSError as e:
+                # A hardlink, a pipe -- or gone meanwhile.
+                skipped.append(f"{rel}  ({e.strerror or e})")
+                continue
             try:
                 st = os.fstat(fd)
                 total += st.st_size
@@ -1261,17 +1307,26 @@ def zip_workspace(base: Path, limit: int, out: IO[bytes]) -> None:
                     raise ValueError(f"the project is over {limit // (1024 * 1024)} MB")
                 info = zipfile.ZipInfo(
                     (Path(base.name) / full.relative_to(base)).as_posix(),
-                    date_time=max(
-                        time.localtime(st.st_mtime)[:6], (1980, 1, 1, 0, 0, 0)
-                    ),
+                    date_time=_zip_time(st.st_mtime),
                 )
                 info.compress_type = zipfile.ZIP_DEFLATED
                 info.external_attr = (st.st_mode & 0xFFFF) << 16
                 with zf.open(info, "w") as dst:
-                    while chunk := os.read(fd, 1 << 20):
+                    # At most its size when opened: a file still being
+                    # written (a snippet's log) can't run past the limit.
+                    left = st.st_size
+                    while left > 0 and (chunk := os.read(fd, min(left, 1 << 20))):
                         dst.write(chunk)
+                        left -= len(chunk)
             finally:
                 os.close(fd)
+        if skipped:
+            zf.writestr(
+                f"{base.name}/{SKIPPED_NOTE}",
+                "Left out of this export by TaskGenie:\n\n"
+                + "\n".join(f"- {s}" for s in skipped)
+                + "\n",
+            )
 
 
 def _stream_copy(src_fd: int, dst_fd: int) -> int:
@@ -1314,7 +1369,10 @@ def _under_file_lock(
     rel: Any,
 ) -> str:
     base = str(getattr(agent, "workspace_dir", "") or "")
-    key = os.path.normcase(os.path.abspath(os.path.join(base, str(rel or ""))))
+    # Case folded: the projects folder is often a case-insensitive disk
+    # (Windows, macOS) mounted in, where App.py and app.py are one file --
+    # two locks for it lost an edit. (Elsewhere they only share a lock.)
+    key = os.path.abspath(os.path.join(base, str(rel or ""))).casefold()
     with _FILE_LOCKS[hash(key) % len(_FILE_LOCKS)]:
         return fn(agent, args)
 

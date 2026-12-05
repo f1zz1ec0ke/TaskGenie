@@ -102,9 +102,12 @@ class _BoundedSubscription:
         try:
             self.queue.put_nowait(event)
         except asyncio.QueueFull:
-            # Drop the oldest event to make room.
+            # Drop the oldest event to make room -- as taken and done: a
+            # queue join() (the event logger's drain) waits for every item
+            # put to be marked done, and waited its full timeout ever after.
             try:
                 self.queue.get_nowait()
+                self.queue.task_done()
             except asyncio.QueueEmpty:
                 pass  # theoretically impossible, but be safe
             self.dropped += 1

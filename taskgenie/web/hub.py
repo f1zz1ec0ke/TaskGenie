@@ -69,9 +69,31 @@ def coalesce_deltas(deltas: list[dict[str, Any]]) -> list[dict[str, Any]]:
             and prev.get("index") == d.get("index")
         ):
             prev["text"] = prev.get("text", "") + d.get("text", "")
+            if "seq" in d:
+                prev["seq"] = d["seq"]  # the run's text goes up to its last piece
         else:
             out.append(dict(d))
     return out
+
+
+def after_snapshot(
+    deltas: list[dict[str, Any]], floor: int
+) -> tuple[list[dict[str, Any]], int]:
+    """The pieces a browser doesn't have yet: those numbered past `floor`
+    (the last piece in the snapshot it was sent), until a new generation
+    begins (numbered from 1 again). Returns them and the floor after.
+    Filtered here, before coalescing: a merged run that straddled the
+    snapshot's number was dropped whole by the browser."""
+    out = []
+    for d in deltas:
+        if d.get("type") == "begin":
+            floor = 0
+            out.append(d)
+        elif isinstance(d.get("seq"), int) and d["seq"] <= floor:
+            continue
+        else:
+            out.append(d)
+    return out, floor
 
 
 class Connection:
@@ -83,6 +105,9 @@ class Connection:
         self.follow_latest = True
         self.watching: str | None = None  # agent whose detail / tokens it gets
         self.live: list[dict[str, Any]] = []
+        # The last streamed piece the watched agent's snapshot held: the
+        # browser has the pieces up to it (see after_snapshot).
+        self.live_floor = 0
         self.needs_resync = False
         self.out: asyncio.Queue[str] = asyncio.Queue(maxsize=OUT_QUEUE_MAX)
         self.writer: asyncio.Task[None] | None = None
@@ -444,6 +469,8 @@ class WebHub:
                 if live_state:
                     conn.send({"t": "live_state", "states": live_state})
                 pending = live.get(conn)
+                if pending:
+                    pending, conn.live_floor = after_snapshot(pending, conn.live_floor)
                 if pending and conn.watching:
                     conn.send(
                         {
@@ -511,7 +538,9 @@ class WebHub:
         if aid is None or vm is None:
             return
         conn.send({"t": "agent_detail", "agent": vm.agent_detail(aid)})
-        conn.send({"t": "live_snapshot", "agent_id": aid, "gen": LIVE.snapshot(aid)})
+        gen = LIVE.snapshot(aid)
+        conn.live_floor = int((gen or {}).get("seq") or 0)
+        conn.send({"t": "live_snapshot", "agent_id": aid, "gen": gen})
 
     # -- connections -------------------------------------------------------------
 
@@ -717,6 +746,11 @@ class WebHub:
             except RuntimeError as e:
                 raise CommandError(str(e)) from e
             return {"routed": "message", "delivery": delivery}
+        if active is not None and active.running:
+            # Starting or resuming: its CEO isn't there yet.
+            raise CommandError(
+                "The session is still starting: send it again in a moment."
+            )
         if sid is not None and self.view(sid) is not None:
             raise CommandError(
                 "This session has ended. Resume it from Sessions to keep talking, "

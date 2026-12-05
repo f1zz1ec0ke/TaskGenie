@@ -394,16 +394,25 @@ def test_agent_ids_never_collide() -> None:
 
 
 async def test_waiting_turns_dont_use_up_the_limit() -> None:
+    """Waits that bring something (here: mail, after a while) don't count
+    toward the turn limit. (One that brings nothing does: see
+    test_review_round4.test_waiting_for_nothing_counts_as_a_turn.)"""
+    team: dict[str, Any] = {}
+
     def dev(n: int, messages: list) -> dict[str, Any]:
         if n < 4:
-            return reply(tc(f"w{n}", "wait_for_messages", seconds=1))
+            asyncio.get_running_loop().call_later(
+                1.2, lambda: team["dev"].receive_mail(f"update {n}", team["mgr"])
+            )
+            return reply(tc(f"w{n}", "wait_for_messages", seconds=5))
         return reply(tc("c", "complete", report="done"))
 
     restore = _install(ScriptLLM({"Dev": dev}))
     saved = CONFIG.max_turns_per_agent
     object.__setattr__(CONFIG, "max_turns_per_agent", 2)
     try:
-        _boss, _mgr, worker = _team()
+        _boss, mgr, worker = _team()
+        team.update(dev=worker, mgr=mgr)
         result = await worker.run("wait a while, then finish")
         assert result.kind == "done", result
     finally:

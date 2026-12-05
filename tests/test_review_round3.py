@@ -212,7 +212,8 @@ def test_export_reads_through_the_checks(tmp_path: Path) -> None:
     finally:
         work.is_link = saved
     names = zipfile.ZipFile(io.BytesIO(out.getvalue())).namelist()
-    assert names == ["proj/ok.txt"], names
+    # (What was left out is listed in the zip.)
+    assert names == ["proj/ok.txt", "proj/TASKGENIE_SKIPPED.txt"], names
     print(
         f"[export_reads_through_the_checks] OK{'' if made_link else ' (no link made here)'}"
     )
@@ -525,13 +526,18 @@ def test_history_pictures_come_on_demand() -> None:
     out = _picture_placeholders(messages)
     assert out[0] is messages[0]
     picture = out[1]["content"][1]
+    from taskgenie.web.server import _picture_id
+
     assert picture == {
         "type": "picture",
+        "id": _picture_id(url),
         "n": 0,
         "kind": "png",
         "bytes": len(url.partition(",")[2]) * 3 // 4,
     }
     assert "base64" not in json.dumps(out)
+    # The id names the picture, not its place: the same in any history.
+    assert _picture_id(url) != _picture_id(url[:-4] + "AAAA")
     print("[history_pictures_come_on_demand] OK")
 
 
