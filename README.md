@@ -32,7 +32,7 @@ the hood.
 - **Its own model queue** -- Never sends your server more requests than it has slots, and serves the CEO and managers first: a lead is never stuck behind hundreds of workers.
 - **Long-running agents** -- Agents compact themselves near the end of their context window, in their own conversation, so a server that caches conversations reads almost nothing new. A fact sheet from the harness (running tasks, team, files) rides along. Large tool outputs go to files.
 - **Built for big orgs** -- Several sessions at once in `--serve`, each on its own thread and event loop, apart from the web UI's: a busy session never freezes the others or your phone. A save appends only what each agent added since the last one, so it stays cheap with hundreds of agents and long histories. Saved while it works (every 30 s, not just between turns), so even a crash mid-run resumes; `--resume` picks up where you left off.
-- **Web UI** -- Chat, live org chart, per-agent live generation (including the model's "thinking"), activity, history, files with who-wrote-what, stats, a Story Mode narrator in ten voices (or two at once, as a commentary duo), replay of past sessions. Works on a phone.
+- **Web UI** -- Chat, live org chart, per-agent live generation (including the model's "thinking"), activity, history, files with who-wrote-what, stats, a Story Mode narrator in ten voices (or two taking turns, as a commentary duo), replay of past sessions. Works on a phone.
 - **Steer any agent** -- Message an agent, pause it, or fire it (its manager is told).
 - **Blockers + questions** -- Agents `report_blocker` up the chain; only the CEO asks you (`ask_user`).
 - **MCP tools** -- Drop a `mcp.json` and workers get external tools automatically.
@@ -283,8 +283,8 @@ full list with comments. Key vars:
 | `TASKGENIE_MAX_CONCURRENT_SYSTEM_LLM` | `1` | Most Archivist compactions at once (the Archivist only runs when an agent's context overflowed; agents normally compact themselves, in their own lane) |
 | `TASKGENIE_MAX_SESSIONS` | `3` | Sessions `--serve` runs at once (they share the model queue) |
 | `TASKGENIE_STREAM` | `true` | Stream replies (powers the live view); turn off if your server's streaming is broken |
-| `TASKGENIE_NARRATOR` | `true` | Story Mode narration (an extra LLM call about every 45s that never takes a worker's place: a free slot nobody is waiting for, or an idle reserved one) |
-| `TASKGENIE_NARRATOR_STYLE` | `cynic` | Who narrates new sessions: `cynic`, `zoomer`, `nature`, `noir`, `sports`, `linkedin`, `bard`, `mission`, `haiku`, `coach`, `surprise` (one at random), or two joined with `+` for a commentary duo (`sports+nature`). The Story tab changes it while a session runs |
+| `TASKGENIE_NARRATOR` | `true` | Story Mode narration (an extra LLM call about every 30s that never takes a worker's place: a free slot nobody is waiting for, or an idle reserved one) |
+| `TASKGENIE_NARRATOR_STYLE` | `cynic` | Who narrates new sessions: `cynic`, `zoomer`, `nature`, `noir`, `sports`, `linkedin`, `bard`, `mission`, `haiku`, `coach`, `surprise` (one at random), or two joined with `+` for a commentary duo that takes turns, each answering the other (`sports+nature`). The Story tab changes it while a session runs |
 | `TASKGENIE_NARRATOR_VOICES` | (none) | A JSON file of your own voices: `{"pirate": {"name": "Pirate", "blurb": "Arr", "style": "A pirate captain who..."}}` |
 | `TASKGENIE_WEB_HOST` | `127.0.0.1` | Web UI bind address; `0.0.0.0` for LAN / VPN access |
 | `TASKGENIE_WEB_PORT` | `8765` | Web UI port (the next free one is used if taken) |

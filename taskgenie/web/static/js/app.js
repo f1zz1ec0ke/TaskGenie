@@ -1300,17 +1300,17 @@ function StoryView() {
   </div>`;
 }
 
-// One narration: a single voice's paragraph, or a duo's exchange.
+// One narration: a single voice's paragraph, or a duo's turn -- under the
+// speaker's name, in the color of its role (narrator, co-host) throughout.
 function StoryEntry({ entry, nameOf }) {
   const lines = entry.lines?.length ? entry.lines : [{ voice: null, text: entry.text }];
-  const speakers = [...new Set(lines.map((l) => l.voice))];
-  if (speakers.length < 2) {
+  const cast = entry.voices?.length ? entry.voices : [...new Set(lines.map((l) => l.voice))];
+  if (cast.length < 2) {
     const who = lines[0].voice ? ` · ${nameOf(lines[0].voice)}` : "";
     return html`<p class="story-p"><span class="muted small">${fmtTime(entry.ts)}${who}</span> ${lines.map((l) => l.text).join("\n")}</p>`;
   }
   return html`<div class="story-duo">
-    <div class="muted small">${fmtTime(entry.ts)}</div>
-    ${lines.map((l) => html`<p class="story-line"><span class=${`speaker speaker-${speakers.indexOf(l.voice) === 0 ? "a" : "b"}`}>${nameOf(l.voice)}</span> ${l.text}</p>`)}
+    ${lines.map((l, i) => html`<p class="story-line">${i === 0 && html`<span class="muted small">${fmtTime(entry.ts)}</span> `}<span class=${`speaker speaker-${cast.indexOf(l.voice) === 1 ? "b" : "a"}`}>${nameOf(l.voice)}</span> ${l.text}</p>`)}
   </div>`;
 }
 

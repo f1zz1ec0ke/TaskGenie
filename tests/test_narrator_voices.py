@@ -44,19 +44,15 @@ def test_the_ten_voices() -> None:
         assert v.name and v.blurb and len(v.style) > 80, v
     names = [v.name for v in voices.BUILTIN_VOICES]
     assert len(set(names)) == len(names)
-    one = voices.system_prompt(["noir"])
+    one = voices.system_prompt("noir")
     assert (
         "Detective" in one
         and "noir" in one.lower()
         and "Only what the events show" in one
     )
-    duo = voices.system_prompt(["sports", "nature"])
-    assert (
-        "Commentator" in duo
-        and "Naturalist" in duo
-        and "two-person commentary team" in duo
-    )
-    assert '"Commentator: ..."' in duo
+    duo = voices.system_prompt("sports", "nature")
+    assert "You are Commentator" in duo and "Your co-host -- Naturalist" in duo
+    assert "never write your co-host's lines" in duo and "hushed" in duo
     print("[the_ten_voices] OK")
 
 
@@ -90,93 +86,132 @@ def test_choosing_voices() -> None:
     print("[choosing_voices] OK")
 
 
-def test_a_duo_is_split_by_speaker() -> None:
-    ids = ["sports", "haiku"]
-    reply = (
-        "Here's the commentary:\n"
-        "Commentator: AND EngineWorker LISTS THE WORKSPACE AGAIN!\n"
-        "**Haiku Poet:** Empty folder waits\n"
-        "a worker checks, then checks once more\n"
-        "spring has not yet come\n"
-        "commentator: Unbelievable scenes."
+def test_a_name_label_is_stripped() -> None:
+    """The UI shows who speaks; a model that starts with its own name anyway
+    loses the label (not someone else's name, which is part of the line)."""
+    assert voices.strip_label("Commentator: AND IT'S IN!", "sports") == "AND IT'S IN!"
+    haiku = "**Haiku Poet:** Empty folder waits\nspring has not yet come"
+    assert (
+        voices.strip_label(haiku, "haiku")
+        == "Empty folder waits\nspring has not yet come"
     )
-    lines = voices.parse_duo(reply, ids)
-    assert [line["voice"] for line in lines] == ["sports", "haiku", "sports"], lines
-    assert lines[1]["text"].count("\n") == 2  # the haiku keeps its lines
-    text = voices.as_text(lines)
-    assert text.startswith("Commentator: AND") and "Haiku Poet: Empty folder" in text
-    # No labels at all: the whole reply, unattributed.
-    plain = voices.parse_duo("They both just stared at the workspace.", ids)
-    assert plain == [{"voice": None, "text": "They both just stared at the workspace."}]
-    print("[a_duo_is_split_by_speaker] OK")
+    assert (
+        voices.strip_label("Detective: not my name", "sports")
+        == "Detective: not my name"
+    )
+    assert voices.strip_label("  just the line  ", "sports") == "just the line"
+    print("[a_name_label_is_stripped] OK")
 
 
-async def test_the_narrator_speaks_in_its_voices() -> None:
-    systems: list[str] = []
+async def test_a_duo_takes_turns_in_their_own_conversations() -> None:
+    """Two voices, two model conversations: each step one speaks -- about
+    what's new, and to what its co-host just said -- from its own context
+    (cached by the server as its own conversation)."""
+    calls: list[dict[str, Any]] = []
     replies = iter(
         [
-            "EngineWorker stared into the void.",
-            "Detective: The workspace was empty.\nCoach: And THAT'S OKAY!",
+            "The workspace was empty. It always is.",
+            "Coach: And THAT'S OKAY, team!",
+            "Then the files came, like rain on a Tuesday.",
+            "Files arrive now / the empty folder fills up / spring, at last, has come",
         ]
     )
 
     class _Model:
-        async def chat(self, messages: list, **_kwargs: Any) -> dict[str, Any]:
-            systems.append(messages[0]["content"])
-            return {"content": next(replies)}
+        async def chat(self, messages: list, **kwargs: Any) -> dict[str, Any]:
+            calls.append(
+                {"messages": messages, "conversation": kwargs.get("conversation")}
+            )
+            return {"content": next(replies), "reasoning": "thinking it over"}
 
-    saved = narrator_module.LLM, narrator_module.NARRATE_INTERVAL
+    saved = narrator_module.LLM
     narrator_module.LLM = _Model()  # type: ignore[assignment]
-    narrator_module.NARRATE_INTERVAL = 3600.0
-    token = SESSION_ID.set("s-voices")
+    token = SESSION_ID.set("s-duo")
     seen = BUS.subscribe()
     chosen: list[list[str]] = []
     try:
         n = narrator_module.StoryNarrator(
-            session_id="s-voices", voices=["noir"], on_voices=chosen.append
+            session_id="s-duo", voices=["noir", "coach"], on_voices=chosen.append
         )
-        await n.start()
-        await asyncio.sleep(0.05)
-        BUS.publish(
-            Event("tool_call", "e1", "EngineWorker", data={"tool": "list_workspace"})
+
+        async def step(tool: str) -> None:
+            n._take(Event("tool_call", "e1", "EngineWorker", data={"tool": tool}))
+            await n._narrate()
+
+        await step("list_workspace")
+        await step("write_workspace")
+        await step("exec_workspace")
+        noir1, coach1, noir2 = calls
+        assert "You are Detective" in noir1["messages"][0]["content"]
+        assert "You are Coach" in coach1["messages"][0]["content"]
+        assert noir1["conversation"] == noir2["conversation"] != coach1["conversation"]
+        # What's new (not what the Detective already covered), and its line.
+        heard = coach1["messages"][-1]["content"]
+        assert "write_workspace" in heard and "list_workspace" not in heard
+        assert (
+            'Your co-host, Detective, just said: "The workspace was empty. It always is."'
+            in heard
         )
-        BUS.publish(
-            Event("session", "session", "Session", data={"phase": "awaiting_followup"})
-        )
-        for _ in range(100):
-            if systems:
-                break
-            await asyncio.sleep(0.05)
-        assert "Detective" in systems[0] and "two-person" not in systems[0]
-        assert n.set_voices(["noir", "coach"]) == ["noir", "coach"] and chosen == [
-            ["noir", "coach"]
+        # The Detective's conversation goes on from its first turn -- its
+        # reasoning kept, so the server's cache matches.
+        assert [m["role"] for m in noir2["messages"]] == [
+            "system",
+            "user",
+            "assistant",
+            "user",
         ]
-        BUS.publish(
-            Event("tool_call", "e1", "EngineWorker", data={"tool": "write_workspace"})
+        assert (
+            noir2["messages"][2]["content"] == "The workspace was empty. It always is."
         )
-        await asyncio.sleep(0.05)
-        await n.stop()
-        assert "two-person commentary team" in systems[1]
+        assert noir2["messages"][2]["reasoning_content"] == "thinking it over"
+        assert (
+            'Coach, just said: "And THAT\'S OKAY, team!"'
+            in noir2["messages"][-1]["content"]
+        )
+        # A new cast: the narrator opens, in a conversation of its own.
+        assert n.set_voices(["haiku"]) == ["haiku"] and chosen == [["haiku"]]
+        await step("complete")
+        solo = calls[-1]
+        assert (
+            "You narrate, live" in solo["messages"][0]["content"]
+            and len(solo["messages"]) == 2
+        )
+        assert solo["conversation"].startswith("narrator-haiku")
         events = []
         while not seen.empty():
             events.append(seen.get_nowait())
         stories = [e for e in events if e.kind == "story"]
-        said = [e.data["voices"] for e in events if e.kind == "narrator"]
-        assert said == [["noir"], ["noir", "coach"]], said
-        assert stories[0].data["lines"] == [
-            {"voice": "noir", "text": "EngineWorker stared into the void."}
+        assert [e.data["lines"][0]["voice"] for e in stories] == [
+            "noir",
+            "coach",
+            "noir",
+            "haiku",
         ]
-        assert [line["voice"] for line in stories[1].data["lines"]] == ["noir", "coach"]
-        assert (
-            stories[1].data["text"]
-            == "Detective: The workspace was empty.\nCoach: And THAT'S OKAY!"
-        )
-        assert all(e.session_id == "s-voices" for e in stories)
+        assert stories[1].data["text"] == "And THAT'S OKAY, team!"  # its label stripped
+        assert all(e.data["voices"] == ["noir", "coach"] for e in stories[:3])
+        assert [e.data["voices"] for e in events if e.kind == "narrator"] == [["haiku"]]
+        assert all(e.session_id == "s-duo" for e in stories)
     finally:
-        narrator_module.LLM, narrator_module.NARRATE_INTERVAL = saved
+        narrator_module.LLM = saved
         BUS.unsubscribe(seen)
         SESSION_ID.reset(token)
-    print("[the_narrator_speaks_in_its_voices] OK")
+    print("[a_duo_takes_turns_in_their_own_conversations] OK")
+
+
+def test_a_long_conversation_drops_its_older_half() -> None:
+    context: list[dict[str, Any]] = []
+    for i in range(40):
+        context += [
+            {"role": "user", "content": "events " * 600},
+            {"role": "assistant", "content": f"line {i}"},
+        ]
+    narrator_module._trim(context)
+    assert len(context) == 40 and context[0]["role"] == "user"
+    assert context[-1]["content"] == "line 39" and context[1]["content"] == "line 20"
+    short = [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}]
+    narrator_module._trim(short)
+    assert len(short) == 2
+    print("[a_long_conversation_drops_its_older_half] OK")
 
 
 def test_the_narrator_hears_the_user() -> None:
@@ -230,7 +265,12 @@ def test_the_view_keeps_voices_and_lines() -> None:
         {"voice": "nature", "text": "Remarkable."},
     ]
     vm.apply(
-        Event("story", "narrator", "Narrator", data={"text": "x", "lines": lines}),
+        Event(
+            "story",
+            "narrator",
+            "Narrator",
+            data={"text": "x", "lines": lines, "voices": ["sports", "nature"]},
+        ),
         force=True,
     )
     vm.apply(
@@ -240,6 +280,7 @@ def test_the_view_keeps_voices_and_lines() -> None:
     out = vm.session_json()
     assert out["narrator_voices"] == ["sports", "nature"]
     assert out["story"][0]["lines"] == lines and "lines" not in out["story"][1]
+    assert out["story"][0]["voices"] == ["sports", "nature"]
     back = ViewModel.from_state(json.loads(json.dumps(vm.to_state(), default=str)))
     assert back.session_json()["narrator_voices"] == ["sports", "nature"]
     print("[the_view_keeps_voices_and_lines] OK")
@@ -330,7 +371,7 @@ def test_the_session_keeps_its_voices(tmp_path: Path) -> None:
 
 
 async def _async_tests(root: Path) -> None:
-    await test_the_narrator_speaks_in_its_voices()
+    await test_a_duo_takes_turns_in_their_own_conversations()
     (root / "hub").mkdir()
     await test_the_story_tab_changes_the_voices(root / "hub")
 
@@ -339,7 +380,8 @@ def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="tg-voices-"))
     test_the_ten_voices()
     test_choosing_voices()
-    test_a_duo_is_split_by_speaker()
+    test_a_name_label_is_stripped()
+    test_a_long_conversation_drops_its_older_half()
     test_the_narrator_hears_the_user()
     test_the_view_keeps_voices_and_lines()
     asyncio.run(_async_tests(root))

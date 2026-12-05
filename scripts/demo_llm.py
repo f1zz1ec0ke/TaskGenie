@@ -1055,16 +1055,10 @@ def make_app(
                 "calls": [],
             }
         elif who == "narrator":
-            # A duo answers in labelled lines (the commentators are listed
-            # as "- Name: style" under "The commentators:").
-            system = str(messages[0].get("content", ""))
-            text = "Middle management, now with a web dashboard. Progress, allegedly."
-            if "The commentators:" in system:
-                block = system.split("The commentators:", 1)[1].split("\n\n", 1)[0]
-                duo = re.findall(r"^- ([^:\n]+): ", block, re.MULTILINE)
-                if len(duo) >= 2:
-                    text = f"{duo[0]}: {text}\n{duo[1]}: Allegedly is doing a lot of work there."
-            plan = {"content": text, "calls": []}
+            plan = {
+                "content": "Middle management, now with a web dashboard. Progress, allegedly.",
+                "calls": [],
+            }
         elif org is not None:
             plan = _company_plan(who, messages, org)
         else:

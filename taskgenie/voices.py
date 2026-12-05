@@ -1,7 +1,7 @@
 """The Story Mode narrator's voices: who tells the story of a run.
 
-A session's narration has one voice, or two (a commentary duo bouncing off
-each other). Built-in voices are below; TASKGENIE_NARRATOR_VOICES names a
+A session's narration has one voice, or two (a commentary duo taking turns,
+each answering the other). Built-in voices are below; TASKGENIE_NARRATOR_VOICES names a
 JSON file of more:
 
     {"pirate": {"name": "Pirate", "blurb": "Arr", "style": "A pirate captain..."}}
@@ -19,7 +19,6 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
 
 from taskgenie.config import CONFIG
 
@@ -217,19 +216,20 @@ _RULES = """Rules:
 - Name the agents and say what they actually did. Only what the events show: \
 don't invent results, files, bugs or numbers.
 - Pick out what's interesting; you don't have to mention every event.
-- Plain text: no markdown, no hashtags, and no emojis unless a voice allows them.
-- Build on the previous narration; don't repeat it."""
+- Plain text: no markdown, no hashtags, and no emojis unless your voice allows them.
+- Build on what you've said before; don't repeat it."""
 
 
-def system_prompt(voice_ids: list[str]) -> str:
-    """The narrator's system prompt for one voice or a duo."""
+def system_prompt(voice_id: str, partner_id: str | None = None) -> str:
+    """A narrator's system prompt: one voice -- or, with a partner, one half
+    of a commentary duo (each half has its own conversation; they take
+    turns, and each hears what the other just said)."""
     voices = all_voices()
-    picked = [voices[v] for v in voice_ids]
-    if len(picked) == 1:
-        v = picked[0]
+    v = voices[voice_id]
+    if partner_id is None:
         return (
-            "You narrate, live, a team of AI agents working on a task, from the "
-            "list of their latest events.\n\n"
+            "You narrate, live, a team of AI agents working on a task. Each turn "
+            "you get their latest events.\n\n"
             f"Your voice -- {v.name}: {v.style}\n\n"
             + _RULES.format(
                 length="A short paragraph per update: 3 to 6 sentences (unless "
@@ -237,57 +237,31 @@ def system_prompt(voice_ids: list[str]) -> str:
             )
             + "\n\nReply with only the narration: no preamble."
         )
-    a, b = picked
+    p = voices[partner_id]
     return (
-        "You write live commentary on a team of AI agents working on a task, from "
-        "the list of their latest events, as a two-person commentary team.\n\n"
-        f"The commentators:\n- {a.name}: {a.style}\n- {b.name}: {b.style}\n\n"
-        "They talk to each other, not to the reader: react to what the other "
-        "said, disagree, build on each other's jokes -- each staying in "
-        "character.\n\n"
+        f"You are {v.name}, one half of a two-person commentary team narrating, "
+        "live, a team of AI agents working on a task. You and your co-host take "
+        "turns: each turn you get the agents' latest events and what your co-host "
+        "just said.\n\n"
+        f"You -- {v.name}: {v.style}\n\n"
+        f"Your co-host -- {p.name}: {p.style}\n\n"
+        "React to both: answer your co-host -- agree, tease, disagree, build on "
+        "their jokes -- and bring in what's new. Stay in character and speak only "
+        "as yourself: never write your co-host's lines.\n\n"
         + _RULES.format(
-            length=f"2 to 4 lines per update, taking turns. Each line starts with "
-            f'the speaker\'s name and a colon ("{a.name}: ...", "{b.name}: ...") '
-            "and is one to three sentences (or a haiku, for a haiku voice)."
+            length="One to three sentences per turn (or a haiku, for a haiku "
+            "voice), with no name label in front: just your words."
         )
-        + "\n\nReply with only the lines: no preamble."
+        + "\n\nReply with only your line: no preamble."
     )
 
 
-def parse_duo(text: str, voice_ids: list[str]) -> list[dict[str, Any]]:
-    """A duo's reply as [{"voice": id, "text": ...}], split on the speakers'
-    names. A line without a name continues the line before it (a haiku's
-    lines); anything before the first name is dropped (a preamble). With no
-    names at all, the whole text, unattributed."""
-    voices = all_voices()
-    names = {voices[v].name.lower(): v for v in voice_ids}
-    label = re.compile(
-        r"^\s*[*_]*\s*("
-        + "|".join(re.escape(n) for n in names)
-        + r")\s*[*_]*\s*[:：]\s*[*_]*\s*(.*)$",
+def strip_label(text: str, voice_id: str) -> str:
+    """A reply without a leading "Name:" label (the UI shows who speaks)."""
+    name = all_voices()[voice_id].name
+    m = re.match(
+        r"^\s*[*_]*\s*" + re.escape(name) + r"\s*[*_]*\s*[:：]\s*[*_]*\s*",
+        text,
         re.IGNORECASE,
     )
-    lines: list[dict[str, Any]] = []
-    for raw in text.splitlines():
-        m = label.match(raw)
-        if m:
-            lines.append(
-                {"voice": names[m.group(1).lower()], "text": m.group(2).strip()}
-            )
-        elif raw.strip() and lines:
-            lines[-1]["text"] = (lines[-1]["text"] + "\n" + raw.strip()).strip()
-    lines = [line for line in lines if line["text"]]
-    return lines or [{"voice": None, "text": text.strip()}]
-
-
-def as_text(lines: list[dict[str, Any]]) -> str:
-    """A narration's lines as plain text (the duo's speakers named)."""
-    if len(lines) == 1 and lines[0].get("voice") is None:
-        return str(lines[0]["text"])
-    voices = all_voices()
-    if len({line.get("voice") for line in lines}) == 1:
-        return "\n".join(str(line["text"]) for line in lines)
-    return "\n".join(
-        f"{voices[line['voice']].name if line.get('voice') in voices else 'Narrator'}: {line['text']}"
-        for line in lines
-    )
+    return text[m.end() :].strip() if m else text.strip()

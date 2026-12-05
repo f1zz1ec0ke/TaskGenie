@@ -1,10 +1,15 @@
 """Story Mode narrator: running commentary on the agent run.
 
-A background asyncio task that periodically feeds recent events to the
-LLM and gets back a short narration in the session's voice -- or an
-exchange between two voices, a commentary duo (see taskgenie/voices.py) --
-published as `story` events that the web UI shows on its Story panel. A
-`narrator` event says which voices are on.
+A background asyncio task that, every NARRATE_INTERVAL seconds, feeds the
+events since the last entry to the LLM and gets back a narration in the
+session's voice (taskgenie/voices.py) -- published as `story` events that
+the web UI shows on its Story panel. A `narrator` event says which voices
+are on.
+
+Each voice keeps a conversation of its own (append-only, so the server's
+cache serves it): it remembers what it said. A commentary duo takes turns,
+one voice per entry; each turn the speaker also hears its co-host's latest
+line, and answers it.
 """
 
 from __future__ import annotations
@@ -13,10 +18,10 @@ import asyncio
 import dataclasses
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from typing import Any
 
 from taskgenie import voices as voices_module
+from taskgenie.config import CONFIG
 from taskgenie.events import BUS, Event
 from taskgenie.llm import LLM
 
@@ -39,7 +44,7 @@ def _slim(event: Event) -> Event:
     return dataclasses.replace(event, data=data)
 
 
-NARRATE_INTERVAL = 45.0
+NARRATE_INTERVAL = 30.0
 MIN_NEW_EVENTS = 3
 MAX_EVENTS_IN_PROMPT = 100
 # Session phases that end the CEO's turn (it's done, asks the user, is
@@ -50,12 +55,9 @@ _TURN_OVER = frozenset(
 )
 # The closing narration when a session stops waits at most this long.
 FINAL_SECONDS = 60.0
-
-
-@dataclass
-class NarrationEntry:
-    text: str
-    ts: float = field(default_factory=time.time)
+# A voice's own conversation, past this many characters, drops its older
+# half (in one go: the server's cache restarts once, not every turn).
+CONTEXT_CHARS = 120_000
 
 
 # What a session phase change means, for the narration prompt.
@@ -136,12 +138,20 @@ class StoryNarrator:
         self.voices = voices_module.usable(voices)
         # Told when the voices change (the session saves them).
         self.on_voices = on_voices
-        self.entries: list[NarrationEntry] = []
+        # Each voice's conversation (without its system prompt), by (voice,
+        # co-host): a new pairing starts a new one.
+        self._contexts: dict[tuple[str, str | None], list[dict[str, Any]]] = {}
+        self._turn = 0  # whose turn, in a duo
+        self._last_line: tuple[str, str] | None = None  # (voice, what it said)
         self._buf: list[Event] = []
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
         self._queue: asyncio.Queue[Event] | None = None
         self._last = 0.0  # when the latest narration was made
+        # Events taken since then. Counted, not compared by time: Windows'
+        # clock ticks every ~15 ms, and an event in the same tick would pass
+        # for told.
+        self._new = 0
         self._closing = False  # the turn ended: narrate now
 
     async def start(self) -> None:
@@ -153,6 +163,7 @@ class StoryNarrator:
         """Change who narrates, from the next entry on (on the session's
         loop). ValueError if the choice isn't valid."""
         self.voices = voices_module.resolve(choice)
+        self._turn = 0  # the narrator opens
         self._announce()
         if self.on_voices is not None:
             self.on_voices(list(self.voices))
@@ -192,32 +203,44 @@ class StoryNarrator:
     def _untold(self) -> bool:
         """Something happened since the latest narration (beyond the
         session's own phase changes)."""
-        return any(e.ts > self._last and e.kind != "session" for e in self._buf)
+        return any(e.kind != "session" for e in self._fresh())
+
+    def _fresh(self) -> list[Event]:
+        """The events taken since the latest narration (the buffer keeps the
+        newest)."""
+        return self._buf[-self._new :] if self._new else []
 
     async def _narrate(self) -> None:
         voices = list(self.voices)
-        reply = await self._generate(self._buf[-MAX_EVENTS_IN_PROMPT:], voices)
+        speaker = voices[self._turn % len(voices)]
+        partner = next((v for v in voices if v != speaker), None)
+        new = self._fresh()[-MAX_EVENTS_IN_PROMPT:]
+        self._new = 0
+        heard = (
+            self._last_line[1]
+            if self._last_line is not None and self._last_line[0] == partner
+            else None
+        )
+        reply = await self._generate(speaker, partner, new, heard)
         self._last = time.time()
         if not reply:
             return
-        lines: list[dict[str, Any]]
-        if len(voices) == 2:
-            lines = voices_module.parse_duo(reply, voices)
-        else:
-            lines = [{"voice": voices[0], "text": reply}]
-        text = voices_module.as_text(lines)
-        self.entries.append(NarrationEntry(text=text))
-        if len(self.entries) > 50:
-            self.entries = self.entries[-50:]
+        text = voices_module.strip_label(reply, speaker)
+        self._turn += 1
+        self._last_line = (speaker, text)
         # On the bus so the web UI shows it live and the session log keeps
-        # it for replay. `text` alone is the whole narration; `lines` says
-        # who said what.
+        # it for replay. `voices` is the cast (narrator, co-host), `lines`
+        # who said this.
         BUS.publish(
             Event(
                 "story",
                 "narrator",
                 "Narrator",
-                data={"text": text, "voices": voices, "lines": lines},
+                data={
+                    "text": text,
+                    "voices": voices,
+                    "lines": [{"voice": speaker, "text": text}],
+                },
             )
         )
 
@@ -247,7 +270,7 @@ class StoryNarrator:
                     pass
 
                 now = time.time()
-                new_count = sum(1 for e in self._buf if e.ts > self._last)
+                new_count = self._new
                 due = (
                     now - self._last >= NARRATE_INTERVAL
                     and new_count >= MIN_NEW_EVENTS
@@ -272,30 +295,61 @@ class StoryNarrator:
         if event.kind == "session" and event.data.get("phase") in _TURN_OVER:
             self._closing = True
         self._buf.append(_slim(event))
+        self._new += 1
 
-    async def _generate(self, events: list[Event], voices: list[str]) -> str:
-        prev = ""
-        if self.entries:
-            prev = (
-                f'\n\nThe previous narration: "{self.entries[-1].text}"\n'
-                "Don't repeat it. Build on the story."
-            )
+    async def _generate(
+        self,
+        speaker: str,
+        partner: str | None,
+        events: list[Event],
+        heard: str | None,
+    ) -> str:
+        """`speaker`'s next line, in its own conversation: what's happened
+        since the last entry, and (in a duo) what its co-host just said."""
+        names = voices_module.all_voices()
+        context = self._contexts.setdefault((speaker, partner), [])
+        parts = [
+            "What the agents did since the last update:\n\n"
+            + (_format_events(events) or "(nothing new)")
+        ]
+        if partner is not None and heard:
+            parts.append(f'Your co-host, {names[partner].name}, just said: "{heard}"')
+        parts.append("Your turn." if partner is not None else "Narrate this.")
+        turn = {"role": "user", "content": "\n\n".join(parts)}
         response = await LLM.chat(
             messages=[
-                {"role": "system", "content": voices_module.system_prompt(voices)},
                 {
-                    "role": "user",
-                    "content": (
-                        f"Here's what the agents have been up to:\n\n"
-                        f"{_format_events(events)}{prev}\n\n"
-                        f"Narrate this."
-                    ),
+                    "role": "system",
+                    "content": voices_module.system_prompt(speaker, partner),
                 },
+                *context,
+                turn,
             ],
             tools=None,
             # Background: never in a worker's place (see scheduler).
             lane="background",
-            label="Narrator",
-            conversation="narrator",
+            label=f"Narrator: {names[speaker].name}",
+            # Its own conversation: the server caches each voice's.
+            conversation=f"narrator-{speaker}-{partner or 'solo'}",
         )
-        return (response.get("content") or "").strip()
+        reply = (response.get("content") or "").strip()
+        if reply:
+            said: dict[str, Any] = {"role": "assistant", "content": reply}
+            reasoning = response.get("reasoning") or ""
+            if reasoning and CONFIG.resend_reasoning:
+                # As agents do: the next request then matches what the
+                # server cached.
+                said[response.get("reasoning_key") or "reasoning_content"] = reasoning
+            context += [turn, said]
+            _trim(context)
+        return reply
+
+
+def _trim(context: list[dict[str, Any]]) -> None:
+    """Past CONTEXT_CHARS, drop the older half of a voice's conversation
+    (whole turns: it keeps starting with the user's message)."""
+    size = sum(len(str(v)) for m in context for v in m.values())
+    if size > CONTEXT_CHARS:
+        keep = len(context) // 2
+        keep -= keep % 2
+        del context[: len(context) - keep]

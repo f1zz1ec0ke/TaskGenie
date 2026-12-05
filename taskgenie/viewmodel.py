@@ -869,8 +869,10 @@ class ViewModel:
     def _on_story(self, event: Event, data: dict[str, Any]) -> None:
         entry: dict[str, Any] = {"ts": event.ts, "text": data.get("text", "")}
         if isinstance(data.get("lines"), list):
-            # Who said what (a duo's exchange). Older entries have text only.
+            # Who said it, and the cast (narrator, co-host: the browser colors
+            # a duo's voices by their role). Older entries have text only.
             entry["lines"] = data["lines"]
+            entry["voices"] = list(data.get("voices") or [])
         self.story.append(entry)
         self.story = self.story[-STORY_CAP:]
         self._session_dirty = True
