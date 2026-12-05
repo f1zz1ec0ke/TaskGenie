@@ -79,7 +79,12 @@ _AWAIT_RESULTS_SCHEMA = {
             "come back as {status: 'still_running'} and the message is shown next. "
             "Answer it if it needs an answer, then call `await_results` again with the "
             "handles still running -- they keep going meanwhile. Don't `complete` while "
-            "handles are still running: that cancels them."
+            "handles are still running: that cancels them.\n"
+            "Also returns EARLY when everyone you're still waiting on is waiting for a "
+            "message (`wait_for_messages`) -- their handles come back still_running "
+            "with waiting_for_messages: true. They won't finish until someone writes: "
+            "if you told them to hold for your go-ahead, `message` them now, then "
+            "await again."
         ),
         "parameters": {
             "type": "object",

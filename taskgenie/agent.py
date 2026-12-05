@@ -685,6 +685,14 @@ class Agent:
         self.last_said = ""
         # Agent ids this one is blocked on in await_results.
         self.waiting_on: list[str] = []
+        # wait_for_messages: the waits it has begun, and whether one is going
+        # on; its manager's await_results is told of each (once), and woken
+        # by `_team_waiting` when one starts.
+        self._mail_waits = 0
+        self._in_mail_wait = False
+        self._team_waiting: asyncio.Event | None = None
+        # Child id -> the wait of theirs await_results last reported.
+        self._mail_waits_reported: dict[str, int] = {}
         # Compactions that failed in a row, and the history length the next
         # attempt waits for (see _maybe_compact).
         self._compaction_failures = 0
@@ -1251,6 +1259,29 @@ class Agent:
             self._mail_event = asyncio.Event()
         return self._mail_event
 
+    def _team_waiter(self) -> asyncio.Event:
+        if self._team_waiting is None:
+            self._team_waiting = asyncio.Event()
+        return self._team_waiting
+
+    def _waiting_for_mail(self, handles: dict[str, Any]) -> list[Agent]:
+        """The agents behind `handles` if every one of them is in
+        `wait_for_messages` and one of those waits is new to this agent's
+        await_results -- then waiting for their tasks waits for nothing:
+        they're waiting for a message, likely this agent's go-ahead (a live
+        run: a lead told its tester to hold for GO, then awaited the
+        tester's task; both waited out the tester's 10 minutes). Each wait
+        is reported once, so an await right after doesn't return again."""
+        agents = [self.org.agents.get(self.task_targets.get(h, "")) for h in handles]
+        team = [a for a in agents if a is not None]
+        if len(team) != len(agents) or not all(a._in_mail_wait for a in team):
+            return []
+        if all(self._mail_waits_reported.get(a.id) == a._mail_waits for a in team):
+            return []
+        for a in team:
+            self._mail_waits_reported[a.id] = a._mail_waits
+        return team
+
     def _start_reply_run(self, entry: dict[str, Any], sender: Agent) -> None:
         """Wake an idle agent to answer `sender`'s message: its `complete`
         report is mailed back as the reply. A reply never starts another
@@ -1474,12 +1505,19 @@ class Agent:
             return "You have new messages; they're shown next."
         limit = max(1, min(int(seconds or 120), 900))
         self.waiting_on = ["(messages)"]
+        self._mail_waits += 1
+        self._in_mail_wait = True
+        if self.parent is not None:
+            # (Its manager may be awaiting this agent's task: it can't finish
+            # while it waits for mail -- see _tool_await_results.)
+            self.parent._team_waiter().set()
         try:
             await asyncio.wait_for(self._mail_waiter().wait(), timeout=limit)
         except TimeoutError:
             return f"No messages arrived in {limit}s."
         finally:
             self.waiting_on = []
+            self._in_mail_wait = False
         return "New messages arrived; they're shown next."
 
     def _tool_reply_to_user(self, text: str) -> str:
@@ -2368,19 +2406,29 @@ class Agent:
             else:
                 live[h] = t
         mail = self._mail_waiter()
+        team = self._team_waiter()
         waiting = {h: t for h, t in live.items() if not t.done()}
+        holding: list[Agent] = []
         if waiting and not mail.is_set():
             mail_wait = asyncio.ensure_future(mail.wait())
             try:
                 while waiting and not mail.is_set():
+                    team.clear()  # (before the check: a wait begun after it wakes us)
+                    holding = self._waiting_for_mail(waiting)
+                    if holding:
+                        break
                     self.waiting_on = [self.task_targets.get(h, h) for h in waiting]
+                    team_wait = asyncio.ensure_future(team.wait())
                     # Raises CancelledError if WE are cancelled (Ctrl+C, our
                     # parent fired us): never swallowed. A cancelled child
                     # just completes its task and is reported below.
-                    await asyncio.wait(
-                        {*waiting.values(), mail_wait},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
+                    try:
+                        await asyncio.wait(
+                            {*waiting.values(), mail_wait, team_wait},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        team_wait.cancel()
                     waiting = {h: t for h, t in waiting.items() if not t.done()}
             finally:
                 mail_wait.cancel()
@@ -2393,6 +2441,8 @@ class Agent:
                     "agent_id": child.id if child else None,
                     "agent_name": child.name if child else None,
                 }
+                if child is not None and child in holding:
+                    results[h]["waiting_for_messages"] = True
                 continue
             if t.cancelled():
                 results[h] = {"status": "cancelled"}
@@ -2410,7 +2460,19 @@ class Agent:
                     else {"status": "done", "report": str(r)}
                 )
             self._delivered_handles.add(h)
-        if any(v.get("status") == "still_running" for v in results.values()):
+        if holding and not mail.is_set():
+            names = ", ".join(a.name for a in holding)
+            results["_note"] = {
+                "status": "team_waiting",
+                "message": (
+                    f"{names} {'is' if len(holding) == 1 else 'are'} waiting for a "
+                    "message (`wait_for_messages`) and won't finish until one "
+                    "comes -- if it's your go-ahead they're waiting for (you told "
+                    "them to hold), `message` them now. Then `await_results` "
+                    "again with the handles still_running."
+                ),
+            }
+        elif any(v.get("status") == "still_running" for v in results.values()):
             results["_note"] = {
                 "status": "woken",
                 "message": (

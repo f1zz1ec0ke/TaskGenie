@@ -335,6 +335,54 @@ async def test_the_live_runs_tool_slips() -> None:
     print("[the_live_runs_tool_slips] OK")
 
 
+async def test_a_lead_hears_its_worker_is_waiting_for_it() -> None:
+    """Live run: a lead told its tester to hold for GO, then awaited the
+    tester's task; the tester waited for messages. Each waited for the
+    other until the tester's 10-minute wait ran out. await_results returns
+    once every task it's waiting on is held by a wait for mail."""
+    from tests.test_review_full1 import _team
+
+    _ceo, mgr, dev = _team()
+    loop = asyncio.get_running_loop()
+    hold: asyncio.Future[Any] = loop.create_future()  # the tester's task
+    busy: asyncio.Future[Any] = loop.create_future()  # another worker's
+    mgr.task_assignments.update({"t-tester": hold, "t-other": busy})  # type: ignore[dict-item]
+    mgr.task_targets.update({"t-tester": dev.id, "t-other": "nobody"})
+
+    # While another task is still working, the tester's wait doesn't end it.
+    awaiting = asyncio.ensure_future(mgr._tool_await_results(["t-tester", "t-other"]))
+    waiting = asyncio.ensure_future(dev._tool_wait_for_messages(600))
+    await asyncio.sleep(0.05)
+    assert not awaiting.done(), "returned while another worker was working"
+    from taskgenie.result import RunResult
+
+    busy.set_result(RunResult(kind="done", report="fixed"))
+    out = await asyncio.wait_for(awaiting, 2)
+    assert out["t-other"]["status"] == "done", out
+    assert out["t-tester"].get("waiting_for_messages") is True, out
+    assert "message" in out["_note"]["message"] and "Dev" in out["_note"]["message"], (
+        out
+    )
+
+    # Told once per wait: awaiting again blocks (no loop of model calls).
+    again = asyncio.ensure_future(mgr._tool_await_results(["t-tester"]))
+    await asyncio.sleep(0.05)
+    assert not again.done(), "the same wait was reported twice"
+    # The tester gets its GO, then waits again: that's news.
+    dev.inbox.append({"from_id": mgr.id, "from_name": mgr.name, "text": "GO"})
+    dev._mail_waiter().set()
+    await asyncio.wait_for(waiting, 2)
+    dev._mail_waiter().clear()
+    dev.inbox.clear()
+    waiting = asyncio.ensure_future(dev._tool_wait_for_messages(600))
+    out = await asyncio.wait_for(again, 2)
+    assert out["t-tester"].get("waiting_for_messages") is True, out
+    waiting.cancel()
+    await asyncio.gather(waiting, return_exceptions=True)
+    hold.cancel()
+    print("[a_lead_hears_its_worker_is_waiting_for_it] OK")
+
+
 def test_the_view_after_a_reply_and_an_answer() -> None:
     from taskgenie.event_logger import TRUNCATED_MARK
     from taskgenie.viewmodel import ViewModel
@@ -579,6 +627,7 @@ async def _async_tests(root: Path) -> None:
     await test_files_snippets_and_lists()
     await test_a_lead_calling_a_workers_tool_is_told_so()
     await test_the_live_runs_tool_slips()
+    await test_a_lead_hears_its_worker_is_waiting_for_it()
 
 
 def main() -> int:
