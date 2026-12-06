@@ -148,26 +148,31 @@ def _safe_jsonable(obj: Any) -> Any:
         return repr(obj)
 
 
+def _last_report(messages: list[dict[str, Any]]) -> str:
+    for m in reversed(messages):
+        if m.get("role") != "assistant" or not isinstance(m.get("tool_calls"), list):
+            continue
+        for tc in m["tool_calls"]:
+            fn = tc.get("function", {})
+            if fn.get("name") != "complete":
+                continue
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            report = args.get("report") if isinstance(args, dict) else None
+            return str(report or m.get("content") or "")
+    return ""
+
+
 def _agent_tree(ceo: Agent) -> list[dict[str, Any]]:
     """Snapshot every agent: id, name, role, status, parent, follow_ups, report."""
     nodes: list[dict[str, Any]] = []
     for a in ceo.org.agents.values():
-        # Pull the agent's final report from its last "complete" message if any.
-        report = ""
-        for m in reversed(a.messages):
-            if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
-                for tc in m["tool_calls"]:
-                    fn = tc.get("function", {})
-                    if fn.get("name") == "complete":
-                        try:
-                            report = json.loads(fn.get("arguments", "{}")).get(
-                                "report", ""
-                            )
-                        except json.JSONDecodeError:
-                            pass
-                        break
-                if report:
-                    break
+        # The agent's report: from its last `complete` -- the last one, even
+        # if its report was the message's text (then no `report` argument:
+        # the scan went on to an older assignment's report).
+        report = _last_report(a.messages)
         nodes.append(
             {
                 "id": a.id,

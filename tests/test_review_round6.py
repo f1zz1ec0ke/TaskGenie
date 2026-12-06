@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import taskgenie.agent as agent_module
@@ -1001,6 +1002,199 @@ def test_session_files_kept_and_long_names_moved(tmp_path: Path) -> None:
     print("[session_files_kept_and_long_names_moved] OK")
 
 
+# -- pass 3 --------------------------------------------------------------------------
+
+
+async def test_a_flapping_server_is_ridden_out() -> None:
+    """Pass 2: a lone call whose streams started and then failed gave up
+    after 5 tries (~10 s) -- its own first chunk reset the backoff, made
+    each failure a new trouble, and counted as "others went through"."""
+    from tests.test_review_round4 import _restore, _setting
+    from tests.test_web_ui import STREAM, _client_with, _FakeStream
+
+    started = time.monotonic()
+    calls = {"n": 0}
+
+    async def create(**kw: Any) -> Any:
+        calls["n"] += 1
+        if time.monotonic() - started < 2.0:
+            return _FakeStream(STREAM, fail_after=2)  # starts, then drops
+        return _FakeStream(STREAM)
+
+    saved = _setting(stream=True, llm_retry_seconds=4)
+    try:
+        client = _client_with(create)
+        client.endpoint._PROBE_MAX_SECONDS = 0.05
+        result = await asyncio.wait_for(
+            client.chat([{"role": "user", "content": "go"}], on_delta=lambda _d: None),
+            20,
+        )
+        assert result["tool_calls"] and calls["n"] > 5, calls
+    finally:
+        _restore(saved)
+    print("[a_flapping_server_is_ridden_out] OK")
+
+
+async def test_reply_runs_and_rehires_leave_nothing_behind() -> None:
+    """A reply run that assigned work completed without it ("I've put W on
+    it" -- its outcome never reported); a rehired agent kept its compaction
+    back-off; /reset kept the CEO's unread results of the old team."""
+    from tests.test_review_full1 import _team
+
+    ceo, mgr, dev = _team()
+    loop = asyncio.get_running_loop()
+    running: asyncio.Future[Any] = loop.create_future()
+    mgr._run_answering = True
+    mgr.task_assignments["t-1"] = running  # type: ignore[assignment]
+    mgr._reply_assigned.add("t-1")
+    refusal = mgr._reply_work_refusal()
+    assert refusal is not None and "t-1" in refusal, refusal
+    assert mgr._reply_work_refusal() is None, "refused twice"
+    running.cancel()
+    mgr._run_answering = False
+
+    dev._compaction_failures, dev._compaction_retry_at = 3, 300
+    mgr._tool_rehire(dev.id, "You are Dev, again")
+    assert (dev._compaction_failures, dev._compaction_retry_at) == (0, 0)
+
+    from taskgenie.runner import reset_team
+
+    ceo._restored_results = {"task-x": {"status": "done"}}
+    ceo._delivered_handles = {"task-y"}
+    fake = SimpleNamespace(
+        data=SimpleNamespace(retired_tokens=0), mark_reset=lambda _n: None
+    )
+    await reset_team(fake, ceo)  # type: ignore[arg-type]
+    assert ceo._restored_results == {} and ceo._delivered_handles == set()
+    print("[reply_runs_and_rehires_leave_nothing_behind] OK")
+
+
+def test_the_last_report_is_the_last_one() -> None:
+    import json
+
+    from taskgenie.artifacts import _last_report
+
+    def complete(args: dict[str, Any], content: str = "") -> dict[str, Any]:
+        return {
+            "role": "assistant",
+            "content": content,
+            "tool_calls": [
+                {"function": {"name": "complete", "arguments": json.dumps(args)}}
+            ],
+        }
+
+    messages = [
+        complete({"report": "the first assignment's"}),
+        complete({}, "the latest, as text"),
+    ]
+    assert _last_report(messages) == "the latest, as text"
+    print("[the_last_report_is_the_last_one] OK")
+
+
+async def test_files_snippets_and_names_pass3(tmp_path: Path) -> None:
+    """Overwrites truncated in place (a reader saw half; a failed write lost
+    the old file); a Python snippet over 64 KB couldn't import from its
+    folder; a huge expression broke the language guess; names that aren't
+    UTF-8 broke a resume (old scratch) and an export (its skipped list)."""
+    import io
+    import os
+
+    from taskgenie import session as session_module
+    from taskgenie.tools import work
+
+    ws = Path(tempfile.mkdtemp())
+    agent = SimpleNamespace(
+        name="Dev",
+        scratch_dir=work.scratch_for("Dev-p3", str(CONFIG.work_dir / "p3" / "scratch")),
+        workspace_dir=str(ws),
+        read_workspace_paths=set(),
+        workspace_stamps={},
+    )
+    (ws / "doc.md").write_text("v1", encoding="utf-8")
+    os.chmod(ws / "doc.md", 0o640)
+    before = os.stat(ws / "doc.md").st_ino
+    await work._write_workspace(
+        agent, {"path": "doc.md", "content": "v2", "mode": "overwrite"}
+    )
+    st = os.stat(ws / "doc.md")
+    assert st.st_ino != before and (ws / "doc.md").read_text() == "v2", (
+        "written in place"
+    )
+    assert st.st_mode & 0o777 == 0o640, oct(st.st_mode)
+    (Path(agent.scratch_dir) / "new.md").write_text("v3", encoding="utf-8")
+    before = st.st_ino
+    out = await work._copy_to_workspace(
+        agent,
+        {"scratch_path": "new.md", "workspace_path": "doc.md", "mode": "overwrite"},
+    )
+    assert "copied" in out and os.stat(ws / "doc.md").st_ino != before, out
+
+    (ws / "game.py").write_text("VALUE = 42\n", encoding="utf-8")
+    code = "import game\nprint(game.VALUE)\n" + "# padding\n" * 8000
+    out = await work._exec_workspace(agent, {"language": "python", "code": code})
+    assert "42" in out, out[:400]
+
+    assert work._guess_language("1+" * 30000 + "1") in ("python", "shell")
+
+    old = tmp_path / "old"
+    old.mkdir(parents=True)
+    bad = os.fsencode(old) + b"/caf\xe9.txt"
+    Path(os.fsdecode(bad)).write_bytes(b"kept")
+    new = CONFIG.work_dir / f"p3-{tmp_path.name}"
+    session_module._move_tree(old, new)  # no UnicodeEncodeError
+    assert Path(os.fsdecode(os.fsencode(new) + b"/caf\xe9.txt")).read_bytes() == b"kept"
+
+    proj = tmp_path / "proj"
+    (proj / "d\udce9" / "node_modules").mkdir(parents=True)
+    os.symlink("/etc/hostname", os.fsencode(proj) + b"/lnk\xe9")
+    (proj / "ok.txt").write_text("x")
+    work.zip_workspace(proj, 10_000_000, io.BytesIO())  # no UnicodeEncodeError
+    print("[files_snippets_and_names_pass3] OK")
+
+
+async def test_a_finished_session_lets_go_of_its_agents(tmp_path: Path) -> None:
+    """A finished session kept every agent's history in memory (and a Resume
+    of it loaded a second copy beside)."""
+    from taskgenie.interaction import PromptBroker
+    from taskgenie.runner import RunOptions, SessionManager
+    from tests.helpers import quiet_console
+    from tests.test_review_full1 import _TeamLLM, _wait_for
+
+    saved_narrator = CONFIG.narrator
+    object.__setattr__(CONFIG, "narrator", False)
+    saved_llm = agent_module.LLM
+    with isolated(tmp_path):
+        llm = _TeamLLM()
+        llm.release.set()
+        agent_module.LLM = llm  # type: ignore[assignment]
+        broker = PromptBroker()
+        manager = SessionManager(
+            broker=broker, console=quiet_console(), options=RunOptions()
+        )
+        try:
+            active = manager.start_new("let go")
+            await _wait_for(lambda: broker.pending_for(active.session_id) is not None)
+            broker.reply(broker.pending_for(active.session_id).id, None)  # type: ignore[union-attr]
+            await asyncio.wait_for(active.wait(), 5)
+            await asyncio.sleep(0.2)
+            assert active.org is None and active.ceo is None
+            assert active.session.data.agents == {}
+            try:
+                active.session.save()
+                raise AssertionError("saved a released session")
+            except RuntimeError:
+                pass
+            again = await manager.resume_async(active.session_id)
+            await _wait_for(lambda: broker.pending_for(again.session_id) is not None)
+            broker.reply(broker.pending_for(again.session_id).id, None)  # type: ignore[union-attr]
+            await asyncio.wait_for(again.wait(), 5)
+        finally:
+            await manager.shutdown()
+            agent_module.LLM = saved_llm
+            object.__setattr__(CONFIG, "narrator", saved_narrator)
+    print("[a_finished_session_lets_go_of_its_agents] OK")
+
+
 async def _async_tests(root: Path) -> None:
     await test_a_cancelled_resume_gives_its_lock_back(root / "resume")
     await test_a_stop_during_the_answers_save_keeps_it(root / "answer")
@@ -1014,6 +1208,10 @@ async def _async_tests(root: Path) -> None:
     await test_the_server_is_back_at_the_probes_first_words()
     await test_a_failed_resume_can_be_tried_again(root / "failed-resume")
     await test_a_tab_reply_names_its_prompt()
+    await test_a_flapping_server_is_ridden_out()
+    await test_reply_runs_and_rehires_leave_nothing_behind()
+    await test_files_snippets_and_names_pass3(root / "p3files")
+    await test_a_finished_session_lets_go_of_its_agents(root / "letgo")
     await test_rate_limits_wait_without_stopping_others()
     await test_trouble_after_a_recovery_is_new_trouble()
     await test_a_server_error_inside_the_stream_is_retried()
@@ -1032,6 +1230,7 @@ def main() -> int:
     test_stream_errors_as_openrouter_sends_them()
     test_names_that_arent_utf8(root / "names")
     test_session_files_kept_and_long_names_moved(root / "temps")
+    test_the_last_report_is_the_last_one()
     print("All round-six review tests passed.")
     return 0
 

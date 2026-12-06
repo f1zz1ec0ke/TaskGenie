@@ -319,7 +319,8 @@ check_projects_owner() {
   [ "$(uname -s)" = Linux ] || return 0
   owner=$(stat -c %u "$dir" 2>/dev/null) || return 0
   [ "$owner" = 1000 ] && return 0
-  [ -w "$dir" ] && [ "$(stat -c %a "$dir")" = 777 ] && return 0
+  # Others may write it (777, 1777): so may uid 1000.
+  [ $((8#$(stat -c %a "$dir") & 2)) -ne 0 ] && return 0
   echo
   echo "Note: TaskGenie runs as uid 1000 in its containers, and $dir is uid $owner's:"
   echo "  it can't write there. Give it the folder:  sudo chown 1000:1000 \"$dir\""

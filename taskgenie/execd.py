@@ -59,7 +59,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import functools
+import errno
 import json
 import os
 import selectors
@@ -140,7 +140,17 @@ def _kill(pid: int, start: int | None, sig: int) -> bool:
     checked, then signalled, it can't change in between.)"""
     try:
         fd = os.pidfd_open(pid)
-    except OSError:
+    except OSError as e:
+        # No pidfds (an old kernel, a seccomp profile): checked, then killed
+        # by pid -- a narrow window, rather than killing nothing.
+        if e.errno in (errno.ENOSYS, errno.EPERM) and (
+            start is None or _start_time(pid) == start
+        ):
+            try:
+                os.kill(pid, sig)
+                return True
+            except OSError:
+                return False
         return False  # gone (or a thread, not a process)
     try:
         if start is not None and _start_time(pid) != start:
@@ -231,11 +241,13 @@ def _package_of(target: str) -> str | None:
     return "/".join(parts[3:5]) if parts[3].startswith("@") else parts[3]
 
 
-@functools.cache
 def _node_root() -> str | None:
-    """The image's global Node packages' folder (`npm root -g`), looked up
-    once by the daemon and handed to each run's `start` (a Node start-up per
-    run otherwise: ~120 ms). None without npm."""
+    """The image's global Node packages' folder (`npm root -g`), looked up by
+    the daemon when it starts -- before its orphan reaper runs: npm is its
+    child, and the reaper killed it (every session then went without the
+    image's commands, for the daemon's life) -- and handed to each run's
+    `start` (a Node start-up per run otherwise: ~120 ms). None without
+    npm."""
     # The image's global folder -- not a session's: a run's environment points
     # npm's prefix at the session.
     env = {
@@ -399,6 +411,10 @@ def supervise(
                 code = status
         if code is None:
             time.sleep(0.05)
+    # Ended by the runner (stopped or restarted, or the call went) -- not by
+    # the kernel, and not after it had finished: then it's no "out of memory",
+    # and no "run it again" either.
+    interrupted = proc is not None and code is None
     # What it left running: a moment to finish, then stopped -- all of it,
     # however it left the process's group or session (it's still ours).
     deadline = time.monotonic() + GRACE_SECONDS
@@ -425,9 +441,7 @@ def supervise(
     report = {
         "exit": code if code is not None else -signal.SIGKILL,
         "stopped": len(stopped),
-        # Ended by the runner (it was stopped or restarted, or the call
-        # went), not by the kernel: not "out of memory".
-        "interrupted": stop.is_set(),
+        "interrupted": interrupted,
     }
     try:
         os.write(status_fd, (json.dumps(report) + "\n").encode())
@@ -488,6 +502,7 @@ class _Daemon:
         self.root = os.geteuid() == 0
         self._lock = threading.Lock()
         self._supervisors: dict[int, subprocess.Popen[bytes]] = {}
+        self.node_root: str | None = None
 
     def serve(self) -> None:
         _become_subreaper()
@@ -517,6 +532,7 @@ class _Daemon:
         server.listen(64)
         signal.signal(signal.SIGTERM, self._stop)
         signal.signal(signal.SIGINT, self._stop)
+        self.node_root = _node_root()  # (before the reaper: see _node_root)
         threading.Thread(target=self._reap_orphans, daemon=True).start()
         print(f"taskgenie runner: listening on {self.path}", flush=True)
         while True:
@@ -642,8 +658,8 @@ class _Daemon:
         ]
         if request.get("home"):
             argv += ["--home", request["home"]]
-            if node_root := _node_root():
-                argv += ["--node-root", node_root]
+            if self.node_root:
+                argv += ["--node-root", self.node_root]
         argv += ["--", *request["argv"]]
         try:
             try:

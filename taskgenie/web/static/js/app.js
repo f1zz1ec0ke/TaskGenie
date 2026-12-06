@@ -1270,6 +1270,11 @@ function FilesView() {
   selected.current = sel;
   useEffect(() => {
     if (!sel) return setPreview(null);
+    if (data?.files?.find((f) => f.path === sel)?.bad_name) {
+      // Its name isn't UTF-8 (shown with U+FFFD): it can't be asked for by
+      // that name -- said so, instead of "not found" (or another file).
+      return setPreview({ error: "This file's name isn't valid UTF-8, so it can't be opened here. Export the project to get it." });
+    }
     // Refreshing the same file (it was written): keep showing it meanwhile.
     setPreview((p) => (p && p.path === sel ? p : { loading: true }));
     api(`/api/workspace/file?path=${enc(sel)}&${q}`).then(
@@ -1299,7 +1304,7 @@ function FilesView() {
       ${!sel && html`<${Empty} title="Pick a file">Every file shows which agent wrote it. Files written by running code (exec_workspace) have no writer recorded.</${Empty}>`}
       ${sel && html`<div class="row between preview-head"><button class="icon-btn only-sm" aria-label="Back" onClick=${() => setSel(null)}><${Icon} name="back" /></button>
         <span class="mono small">${sel}</span>
-        <a class="btn small" href=${`/api/workspace/download?path=${enc(sel)}&${q}`} download><${Icon} name="download" />Download</a></div>`}
+        ${!file?.bad_name && html`<a class="btn small" href=${`/api/workspace/download?path=${enc(sel)}&${q}`} download><${Icon} name="download" />Download</a>`}</div>`}
       ${file?.writes?.length > 0 && html`<div class="writes small">${file.writes.map((w) => html`<span class="write"><a href="#" onClick=${(e) => { e.preventDefault(); selectAgent(w.agent_id); }}>${w.agent_name}</a> ${w.tool}${w.mode ? ` (${w.mode})` : ""} · ${fmtTime(w.ts)}</span>`)}</div>`}
       ${preview?.loading && html`<p class="muted">Loading…</p>`}
       ${preview?.error && html`<p class="error">${preview.error}</p>`}

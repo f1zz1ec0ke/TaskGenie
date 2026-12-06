@@ -356,6 +356,10 @@ async def reset_team(session: Session, ceo: Agent) -> int:
     ceo.children = []
     ceo.task_assignments = {}
     ceo.task_targets = {}
+    # (Its unread results from a resumed team too: kept, the CEO's fact
+    # sheet listed the disbanded team's tasks as unread, for good.)
+    ceo._restored_results = {}
+    ceo._delivered_handles = set()
     ceo.messages.append(
         {
             "role": "user",
@@ -1181,6 +1185,14 @@ class _ExitCode(Exception):
 _T = TypeVar("_T")
 
 
+def _let_go(active: ActiveSession, session: Session) -> None:
+    """A session's thread is done: drop what holds its agents (nothing reads
+    a finished session's org -- the UI checks it's running first)."""
+    active.org = None
+    active.ceo = None
+    session.release_memory()
+
+
 @dataclass(eq=False)
 class ActiveSession:
     """A session this process is running (or just ran).
@@ -1404,6 +1416,9 @@ class SessionManager:
         histories that takes seconds, which would freeze every session,
         stream and browser in the meantime."""
         self._check_capacity(session_id)
+        old = self.sessions.get(session_id)
+        if old is not None and not old.running:
+            del self.sessions[session_id]  # (its last run: no second copy kept)
         self._resuming.add(session_id)
         load = asyncio.ensure_future(
             asyncio.to_thread(Session.lock_and_load, session_id)
@@ -1543,6 +1558,9 @@ class SessionManager:
                 # goes, and the listeners always hear "ended". (Last in,
                 # first out.)
                 async with contextlib.AsyncExitStack() as cleanup:
+                    # (Last of all: the histories it held go -- they're on
+                    # disk; a finished session kept them in memory.)
+                    cleanup.callback(_let_go, active, session)
                     cleanup.callback(self._notify, "ended", active)
                     cleanup.callback(session.release_run_lock)
                     cleanup.callback(LIVE.clear, org.agents)

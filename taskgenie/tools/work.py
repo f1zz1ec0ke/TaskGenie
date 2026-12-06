@@ -666,6 +666,20 @@ def _safe_open(p: Path, base: Path, base_flags: int, perm: int = 0o666) -> int:
 def replace_safe(
     p: Path, base: Path | str, data: bytes, mode: int | None = None
 ) -> None:
+    """`_replace_with`, with `data`."""
+
+    def write(fd: int) -> int:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+        return len(data)
+
+    _replace_with(p, base, write, mode)
+
+
+def _replace_with(
+    p: Path, base: Path | str, write: Callable[[int], int], mode: int | None = None
+) -> int:
     """Replace `p` (inside `base`) with `data` atomically: a new file beside
     it, renamed over it -- both relative to its folder's handle, opened
     never through a link (`_open_dir`), so neither can land elsewhere. A
@@ -675,8 +689,9 @@ def replace_safe(
     anchor, parts = _route(p, base)
     dir_fd = _open_dir(anchor, parts[:-1])
     # (Cut by bytes: 100 characters of a CJK name are 300 bytes, past a
-    # file name's 255.)
-    stem = parts[-1].encode("utf-8")[:100].decode("utf-8", "ignore")
+    # file name's 255 -- the file system's bytes: a name that isn't UTF-8
+    # raised.)
+    stem = os.fsdecode(os.fsencode(parts[-1])[:100])
     tmp = f".{stem}.{uuid.uuid4().hex[:12]}.tg-tmp"
     try:
         fd = os.open(
@@ -688,13 +703,12 @@ def replace_safe(
         try:
             if mode is not None:
                 os.fchmod(fd, mode)  # (not narrowed by the umask)
-            view = memoryview(data)
-            while view:
-                view = view[os.write(fd, view) :]
+            written = write(fd)
             os.fsync(fd)
         finally:
             os.close(fd)
         os.replace(tmp, parts[-1], src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        return written
     except BaseException:
         try:
             os.unlink(tmp, dir_fd=dir_fd)
@@ -710,7 +724,7 @@ def _write_text_safe(p: Path, base: Path, content: str, mode: str) -> None:
 
     `mode` chooses the open semantics:
       - 'create'    -> O_CREAT|O_EXCL  (fails if exists, atomically)
-      - 'overwrite' -> O_CREAT|O_TRUNC
+      - 'overwrite' -> replaced whole (`replace_safe`), never truncated in place
       - 'append'    -> O_CREAT|O_APPEND
     """
     if mode == "create":
@@ -722,6 +736,12 @@ def _write_text_safe(p: Path, base: Path, content: str, mode: str) -> None:
     else:
         raise ValueError(f"unknown write mode: {mode!r}")
 
+    if mode == "overwrite":
+        # Replaced whole (like an edit), never truncated in place: a snippet
+        # read half a file meanwhile, and a write that failed (a full disk)
+        # had already lost the old one. Its mode kept.
+        replace_safe(p, base, content.encode("utf-8"), _existing_mode(p, base))
+        return
     fd = _safe_open(p, base, flags)
     try:
         data = content.encode("utf-8")
@@ -729,6 +749,20 @@ def _write_text_safe(p: Path, base: Path, content: str, mode: str) -> None:
         while view:
             n = os.write(fd, view)
             view = view[n:]
+    finally:
+        os.close(fd)
+
+
+def _existing_mode(p: Path, base: Path) -> int | None:
+    """The permission bits of the file at `p`, if there's one to replace
+    (None: there's none). A link or a hardlink there raises, as an
+    overwrite in place refused it -- the agent is told what's there."""
+    try:
+        fd = _safe_open(p, base, os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    try:
+        return stat.S_IMODE(os.fstat(fd).st_mode)
     finally:
         os.close(fd)
 
@@ -1049,7 +1083,7 @@ async def _write_workspace(agent: Any, args: dict[str, Any]) -> str:
 
 
 def _stamped(
-    fn: Callable[[Any, dict[str, Any]], str], done: str
+    fn: Callable[[Any, dict[str, Any]], str], done: str, key: str = "path"
 ) -> Callable[[Any, dict[str, Any]], tuple[str, Any]]:
     """`fn`, then -- in the same call, under the file's lock -- the file's
     stamp if it went through (its reply starts with `done`)."""
@@ -1057,7 +1091,7 @@ def _stamped(
     def run(agent: Any, args: dict[str, Any]) -> tuple[str, Any]:
         result = fn(agent, args)
         ok = result.startswith(done)
-        return result, _stamp_rel(agent, args.get("path")) if ok else None
+        return result, _stamp_rel(agent, args.get(key)) if ok else None
 
     return run
 
@@ -1308,7 +1342,9 @@ def walk_files(
                 continue
             if d in skip_dirs:
                 if skipped is not None:
-                    skipped.append(f"{(here / d).relative_to(base).as_posix()}/")
+                    skipped.append(
+                        _shown_name(f"{(here / d).relative_to(base).as_posix()}/")
+                    )
                 continue
             keep.append(d)
         dirs[:] = keep
@@ -1463,13 +1499,13 @@ def zip_workspace(base: Path, limit: int, out: IO[bytes]) -> None:
             if full.name.endswith((".tg-edit-tmp", ".tg-tmp")):
                 continue
             if is_link(full):
-                skipped.append(f"{rel}  (a link)")
+                skipped.append(f"{_shown_name(rel)}  (a link)")
                 continue
             try:
                 fd = _safe_open(full, base, os.O_RDONLY)
             except OSError as e:
                 # A hardlink, a pipe -- or gone meanwhile.
-                skipped.append(f"{rel}  ({e.strerror or e})")
+                skipped.append(f"{_shown_name(rel)}  ({e.strerror or e})")
                 continue
             try:
                 st = os.fstat(fd)
@@ -1519,13 +1555,15 @@ def _stream_copy(src_fd: int, dst_fd: int) -> int:
 
 
 async def _copy_to_workspace(agent: Any, args: dict[str, Any]) -> str:
-    return await asyncio.to_thread(
+    result, stamp = await asyncio.to_thread(
         _under_file_lock,
-        _copy_to_workspace_io,
+        _stamped(_copy_to_workspace_io, "copied", "workspace_path"),
         agent,
         args,
         args.get("workspace_path"),
     )
+    _record_seen(agent, args.get("workspace_path"), stamp)
+    return result
 
 
 # Workspace writes to one file happen one at a time: two edits read, change
@@ -1575,6 +1613,10 @@ def _copy_to_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     previously_read = mode == "overwrite" and norm_dst in _agent_read_workspace_paths(
         agent
     )
+    # (As write_workspace: no warning if nobody else changed it since this
+    # agent last read or wrote it.)
+    if previously_read and _stamp(dst) == _seen_stamp(agent, norm_dst):
+        previously_read = False
 
     # Open source first; if it doesn't exist or is a symlink/hardlink we
     # want to fail before we've created the destination.
@@ -1589,10 +1631,22 @@ def _copy_to_workspace_io(agent: Any, args: dict[str, Any]) -> str:
         raise
 
     try:
-        if mode == "create":
-            dst_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        else:
-            dst_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if mode == "overwrite":
+            # Replaced whole, streamed (see _write_text_safe).
+            try:
+                total = _replace_with(
+                    dst,
+                    ws_base,
+                    lambda out: _stream_copy(src_fd, out),
+                    _existing_mode(dst, ws_base),
+                )
+            except OSError as e:
+                m = _path_safety_error(f"workspace/{workspace_rel}", e)
+                if m is not None:
+                    return m
+                raise
+            return _copied(total, scratch_rel, workspace_rel, previously_read)
+        dst_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         try:
             dst_fd = _safe_open(dst, ws_base, dst_flags)
         except FileExistsError:
@@ -1613,10 +1667,14 @@ def _copy_to_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     finally:
         os.close(src_fd)
 
+    return _copied(total, scratch_rel, workspace_rel, previously_read)
+
+
+def _copied(total: int, scratch_rel: str, workspace_rel: str, warn: bool) -> str:
     msg = (
         f"copied {total} bytes from scratch/{scratch_rel} to workspace/{workspace_rel}"
     )
-    if previously_read:
+    if warn:
         msg += (
             "\nWARNING: you previously read this workspace file and then "
             "overwrote it via copy_to_workspace. If you intended to modify "
@@ -1789,8 +1847,8 @@ def _kill_proc_tree(proc: asyncio.subprocess.Process) -> None:
 def _parses_as_python(code: str) -> ast.Module | None:
     try:
         return ast.parse(code)
-    except (SyntaxError, ValueError):
-        return None
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None  # (too deep or "too complex" to parse: not ours to run as Python)
 
 
 def _command_word(code: str) -> str | None:
@@ -1847,10 +1905,19 @@ def _resolve_argv(language: str, code: str) -> list[str] | None:
 _ARGV_CODE_LIMIT = 64 * 1024
 
 
+_RUN_FILE = (
+    "import runpy, sys; path = sys.argv[1]; sys.argv = sys.argv[1:]; "
+    "runpy.run_path(path, run_name='__main__')"
+)
+
+
 def _resolve_file_argv(language: str, path: str) -> list[str] | None:
     """`_resolve_argv` for a snippet saved to `path`."""
     if language == "python":
-        return [sys.executable, path]
+        # Like `python -c`: the working folder first on sys.path (run as a
+        # script, the scratch folder was -- `import game` failed once a
+        # snippet was over 64 KB).
+        return [sys.executable, "-c", _RUN_FILE, path]
     if language == "shell":
         return ["/bin/bash", path]
     return None

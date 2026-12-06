@@ -24,6 +24,7 @@ from taskgenie.events import Event
 from taskgenie.interaction import PromptBroker
 from taskgenie.org import current_org
 from taskgenie.runner import RunOptions, SessionManager, SessionRunner
+from taskgenie.session import Session
 from taskgenie.stats import AgentSummary, RunStats, render_panel
 from taskgenie.tools import work
 from taskgenie.viewmodel import CHAT_CAP, ViewModel
@@ -413,8 +414,10 @@ async def test_replay_shows_an_agent_at_the_scrub_point(tmp_path: Path) -> None:
             broker.reply(broker.pending_for(first.session_id).id, None)
             await asyncio.wait_for(first.wait(), 5)
             sid = first.session_id
+            # (From what's saved: a finished session lets go of its org.)
+            saved = Session.load(sid, agents=False).data.agent_index
             builder = next(
-                a.id for a in first.org.agents.values() if a.name == "Builder"
+                aid for aid, e in saved.items() if e.get("name") == "Builder"
             )
             await _sign_in(client)
             r = await client.get(f"/api/sessions/{sid}/view")

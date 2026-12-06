@@ -412,9 +412,15 @@ class WebApp:
             if active is not None and active.org is not None
             else None
         )
-        if agent is not None:
-            messages = list(agent.messages)
-        else:
+        messages: list[dict[str, Any]] | None = None
+        if active is not None and agent is not None:
+            try:
+                # (On the session's loop: AGENTS.md -- agents are reached
+                # with active.call.)
+                messages = await active.call(lambda: list(agent.messages))
+            except RuntimeError:
+                messages = None  # (it ended just now: as saved, below)
+        if messages is None:
             session = await self._session(sid)
             saved = await asyncio.to_thread(
                 lambda: session.load_agent(aid, history=True)

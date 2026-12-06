@@ -687,6 +687,108 @@ def test_a_restart_isnt_out_of_memory() -> None:
     print("[a_restart_isnt_out_of_memory] OK")
 
 
+def test_runs_get_the_images_node_commands() -> None:
+    """The daemon looks the image's Node folder up when it starts (its
+    orphan reaper killed a lookup made later: no session got the image's
+    tsc or playwright, for the daemon's life); a run's home gets them."""
+    import shutil
+
+    if shutil.which("npm") is None:
+        print("[runs_get_the_images_node_commands] skipped (no Node in this image)")
+        return
+    home = tempfile.mkdtemp()  # (this user's -- uid 1000, as the run)
+    r = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            execd.__file__,
+            "run",
+            "--socket",
+            RUNNER_SOCKET,
+            "--cwd",
+            "/tmp",
+            "--home",
+            home,
+            "--",
+            "true",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert r.returncode == 0, r
+    linked = os.listdir(os.path.join(home, ".npm-global", "bin"))
+    assert "tsc" in linked, linked
+    print("[runs_get_the_images_node_commands] OK")
+
+
+def test_kills_never_hit_a_reused_pid() -> None:
+    """The supervisor and the reaper kill by pid as root: one freed and
+    reused meanwhile -- the daemon's own thread, say -- must be left
+    alone. A kill names the process by its start time too."""
+    proc = subprocess.Popen(["sleep", "30"])
+    try:
+        start = execd._start_time(proc.pid)
+        assert start is not None
+        assert execd._kill(proc.pid, start + 1, signal.SIGKILL) is False
+        assert proc.poll() is None, "killed a process the scan didn't see"
+        assert execd._kill(proc.pid, start, signal.SIGKILL) is True
+        proc.wait(5)
+    finally:
+        proc.kill()
+    assert execd._descends_from(os.getpid(), os.getpid())
+    print("[kills_never_hit_a_reused_pid] OK")
+
+
+def test_a_restart_after_it_finished_isnt_an_interruption() -> None:
+    """A run that had finished -- in its grace for what it left -- when the
+    runner stopped was told "stopped ... run it again"."""
+    import signal as _signal
+
+    folder = Path(tempfile.mkdtemp())
+    sock = str(folder / "exec.sock")
+    daemon = subprocess.Popen(
+        [sys.executable, execd.__file__, "serve", "--socket", sock],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        for _ in range(200):
+            if os.path.exists(sock):
+                break
+            time.sleep(0.02)
+        client = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                execd.__file__,
+                "run",
+                "--socket",
+                sock,
+                "--cwd",
+                "/tmp",
+                "--",
+                "sh",
+                "-c",
+                "sleep 30 & echo done",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.8)  # (it has exited; its supervisor is in the grace)
+        daemon.send_signal(_signal.SIGTERM)
+        out, err = client.communicate(timeout=30)
+        assert "done" in out and client.returncode == 0, (out, err, client.returncode)
+        assert "run it again" not in err, err
+    finally:
+        daemon.kill()
+        daemon.wait()
+    print("[a_restart_after_it_finished_isnt_an_interruption] OK")
+
+
 def main() -> int:
     test_the_runner_runs_and_ends_everything()
     test_nothing_escapes_the_run()
@@ -697,6 +799,9 @@ def main() -> int:
     test_a_run_cant_stop_its_supervisor()
     test_a_run_starts_clean()
     test_a_restart_isnt_out_of_memory()
+    test_runs_get_the_images_node_commands()
+    test_kills_never_hit_a_reused_pid()
+    test_a_restart_after_it_finished_isnt_an_interruption()
     test_without_a_runner_nothing_runs()
     test_the_runner_refuses_bad_requests()
     test_a_snippet_runs_in_the_runner()

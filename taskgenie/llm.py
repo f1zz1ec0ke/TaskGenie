@@ -597,6 +597,21 @@ class _Endpoint:
             logger.warning("the model server is answering again")
             self._scheduler.set_outage(None)
 
+    def answering(self, caller: object) -> None:
+        """`caller`'s stream has started: the server is back -- for every
+        waiting call now (not when this reply ends). The backoff stays as it
+        was until a call finishes (`succeeded`): a server whose streams all
+        start and then fail is probed less and less often, not every 2 s."""
+        with self._lock:
+            self.last_success = time.monotonic()
+            was_down = self.down_since is not None
+            self.down_since = None
+            if self._prober is caller:
+                self._prober = None
+        if was_down:
+            logger.warning("the model server is answering again")
+            self._scheduler.set_outage(None)
+
     def failed(self, caller: object, error: BaseException) -> None:
         with self._lock:
             self._last_error = f"{type(error).__name__}: {error}"[:500]
@@ -993,7 +1008,9 @@ class LMStudioClient:
         # slot, keeping their place in line.
         deadline: float | None = None
         trouble_since = 0.0  # when this call's current run of trouble began
+        first_trouble = 0.0  # when its first began
         troubles = 0  # the runs of trouble this call has failed in
+        own_answer = 0.0  # the endpoint's last success, when it was this call's
         rate_deadline: float | None = None
         rate_limited = 0
         probe = object()
@@ -1013,22 +1030,31 @@ class LMStudioClient:
             calls that had waited out the first outage.) A call that fails
             in _MAX_TROUBLES runs of trouble gives up: a request that never
             works stops."""
-            nonlocal deadline, trouble_since, troubles
+            nonlocal deadline, trouble_since, first_trouble, troubles
             now = time.monotonic()
             recovered = progress or self.endpoint.last_success > trouble_since
             if deadline is None or recovered:
                 deadline = now + CONFIG.llm_retry_seconds
                 trouble_since = now
+                first_trouble = first_trouble or now
                 progress.clear()
                 if failed:
                     troubles += 1
-            return troubles > _MAX_TROUBLES or now >= deadline
+            # (The cap only past one whole window: a server that flaps for
+            # half a minute is ridden out -- 5 short troubles gave up in 10 s.)
+            capped = (
+                troubles > _MAX_TROUBLES
+                and now - first_trouble >= CONFIG.llm_retry_seconds
+            )
+            return capped or now >= deadline
 
         def answered() -> None:
             # The probe's stream started: the server is back -- for every
             # waiting call now, not when this reply ends (a long reply ran
             # out the others' windows while they were held back).
-            self.endpoint.succeeded(probe)
+            nonlocal own_answer
+            self.endpoint.answering(probe)
+            own_answer = self.endpoint.last_success
 
         while True:
             wait = self.endpoint.wait_for(probe)
@@ -1048,6 +1074,7 @@ class LMStudioClient:
                     queued += (
                         ticket.granted_at or ticket.enqueued_at
                     ) - ticket.enqueued_at
+                    progress.clear()  # (this attempt's own, not the last one's)
                     if stream:
                         assert on_delta is not None
                         result = await self._stream(
@@ -1114,8 +1141,10 @@ class LMStudioClient:
                 # doesn't mark the server down for everyone, and it stops
                 # after a few tries. (Not a dropped connection: a crash
                 # drops every call at once -- that's the outage below.)
+                others = self.endpoint.last_success
                 if isinstance(e, (APIStatusError, _ServerStreamError)) and (
-                    self.endpoint.last_success > (failed_at or call_started)
+                    others > (failed_at or call_started)
+                    and others != own_answer  # (its own first words aren't others')
                 ):
                     alone += 1
                     self.endpoint.release(probe)

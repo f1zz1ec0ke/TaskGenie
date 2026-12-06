@@ -722,6 +722,10 @@ class Agent:
         self._warned_unanswered: frozenset[str] = frozenset()
         # The run whose placeholder report was refused (see _placeholder_refusal).
         self._placeholder_refused_in: asyncio.Task[Any] | None = None
+        # Work assigned while answering a message, and the reply run told of
+        # it (see _reply_work_refusal).
+        self._reply_assigned: set[str] = set()
+        self._reply_work_refused_in: asyncio.Task[Any] | None = None
         # The newest mail an ending of the turn was refused for (see
         # _unread_mail_refusal).
         self._mail_refused_seq = 0
@@ -1396,6 +1400,31 @@ class Agent:
         # The message is being read now (it's the run's prompt, not mail).
         self._emit("mail_read", count=1)
 
+    def _reply_work_refusal(self) -> str | None:
+        """An error for a reply run's `complete` while work it assigned is
+        still running: a reply run doesn't wait for its team, so that work's
+        outcome was never reported -- the sender was told "I've put W on it"
+        and heard no more. Once per reply run: called again, it goes."""
+        if not self._run_answering:
+            return None
+        run = asyncio.current_task()
+        if run is not None and run is self._reply_work_refused_in:
+            return None
+        running = sorted(
+            h
+            for h in self._reply_assigned
+            if (t := self.task_assignments.get(h)) is not None and not t.done()
+        )
+        if not running:
+            return None
+        self._reply_work_refused_in = run
+        return (
+            f"[error] You assigned {', '.join(running)} while answering, and it's still "
+            "running: `await_results` it, so your answer can say how it went. (Or "
+            "`complete` again to answer now -- the work goes on, and its result "
+            "waits for your next assignment.)"
+        )
+
     def _placeholder_refusal(self, args: dict[str, Any]) -> str | None:
         """An error for a `complete` whose report says nothing -- a live
         run's two fired leads each completed with "placeholder" before their
@@ -2008,6 +2037,7 @@ class Agent:
                     refusal := self._unread_mail_refusal(name)
                     or (name != "report_blocker" and self._unanswered_refusal(name))
                     or (name == "complete" and self._placeholder_refusal(args))
+                    or (name == "complete" and self._reply_work_refusal())
                 ):
                     self.messages.append(
                         {"role": "tool", "tool_call_id": tc["id"], "content": refusal}
@@ -2454,6 +2484,8 @@ class Agent:
         child._own_run(coro_task)
         coro_task.add_done_callback(self._child_finished)
         self.task_assignments[task_handle] = coro_task
+        if self._run_answering:
+            self._reply_assigned.add(task_handle)
         self.task_targets[task_handle] = child.id
         self._emit(
             "assign",
@@ -2637,6 +2669,10 @@ class Agent:
         # outgrew the old one; stale read paths would fire lost-update
         # warnings for files the new charter never read.
         child._compaction_floor = 0
+        # (And its back-off after failed compactions: kept, a 1-message
+        # history waited for hundreds before compacting again.)
+        child._compaction_failures = 0
+        child._compaction_retry_at = 0
         child._usage_anchor = None
         child.read_workspace_paths = set()
         child._set_status("idle", reason="rehired")

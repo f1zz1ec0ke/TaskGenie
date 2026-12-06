@@ -93,8 +93,24 @@ export function fmtBytes(n) {
 // page rendered again until a reload.
 export function enc(text) {
   const s = String(text ?? "");
-  const well = typeof s.toWellFormed === "function" ? s.toWellFormed() : s.replace(/[\uD800-\uDFFF]/g, "\uFFFD");
-  return encodeURIComponent(well);
+  try {
+    return encodeURIComponent(s);
+  } catch {
+    // Only a lone surrogate throws: it becomes U+FFFD, and real pairs
+    // (an emoji) stay -- a blanket replace broke those on older browsers.
+    let out = "";
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      const next = s.charCodeAt(i + 1);
+      if (c >= 0xd800 && c <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+        out += s[i] + s[i + 1];
+        i++;
+      } else {
+        out += c >= 0xd800 && c <= 0xdfff ? "\ufffd" : s[i];
+      }
+    }
+    return encodeURIComponent(out);
+  }
 }
 
 export function clip(text, n) {
