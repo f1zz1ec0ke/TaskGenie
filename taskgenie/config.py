@@ -334,4 +334,5 @@ def setup_logging(level: str = "WARNING") -> None:
     # Quiet down noisy libraries
     logging.getLogger("openai").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpx2").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)

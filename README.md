@@ -348,9 +348,11 @@ itself. TaskGenie runs in three containers (compose.yaml), from one image:
 
 Everything there runs unprivileged (TaskGenie's uid 1000), with a
 read-only system, no capabilities and `no-new-privileges` -- except the
-runner's and mcp's own daemons: root, with only the capabilities to switch
-users and to kill, so agents' code can't signal or trace them, or replace
-the socket TaskGenie reaches them through (its folder is root's).
+runner's and mcp's own daemons and each run's supervisor: root, with only
+the capabilities to switch users and to kill, so agents' code can't signal
+or trace them, or replace the socket TaskGenie reaches them through (its
+folder is root's). The daemons answer only TaskGenie: agents' code asking
+for a run of its own is refused.
 
 What all agents' code together may use is the runner's limit
 (`TASKGENIE_RUNNER_MEMORY`, `TASKGENIE_RUNNER_PIDS`): a runaway snippet --

@@ -99,6 +99,10 @@ class ToolRegistry:
     def ceo_only_tools(self) -> list[dict[str, Any]]:
         return [t for n, t in self._api.items() if "ceo" in self._kinds[n]]
 
+    def is_work_tool(self, name: str) -> bool:
+        """Whether `name` is a worker's tool (writing files, running code)."""
+        return "work" in self._kinds.get(name, set())
+
     def get(self, name: str) -> dict[str, Any] | None:
         return self._tools.get(name)
 

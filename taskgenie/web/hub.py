@@ -565,7 +565,6 @@ class WebHub:
         self.conns.add(conn)
         conn.writer = asyncio.create_task(conn.write_loop(), name="web-writer")
         conn.send(self._snapshot_for(conn, self.snapshot_message(conn.session_id)))
-        commands: set[asyncio.Task[None]] = set()
         try:
             async for raw in ws:
                 if raw.type != web.WSMsgType.TEXT:
@@ -581,13 +580,14 @@ class WebHub:
                 else:
                     # In a task of its own: a Stop of a big session (its
                     # saves) held up everything else this tab sent meanwhile
-                    # -- an answer to another session's question, say.
+                    # -- an answer to another session's question, say. Not
+                    # cancelled when the tab goes: what the user sent is
+                    # done (a Resume cancelled mid-load kept the session's
+                    # lock until a restart).
                     task = asyncio.create_task(self._command(conn, msg))
-                    commands.add(task)
-                    task.add_done_callback(commands.discard)
+                    self._background.add(task)
+                    task.add_done_callback(self._background.discard)
         finally:
-            for task in list(commands):
-                task.cancel()
             self.conns.discard(conn)
             if conn.writer is not None:
                 conn.writer.cancel()

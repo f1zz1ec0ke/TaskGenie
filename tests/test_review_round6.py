@@ -1,0 +1,745 @@
+"""Regression tests for the sixth review round: the session lifecycle, the
+model client, agents' waits and refusals, the web view, files.
+(The runner itself: tests/test_runner_container.py.)
+
+Run: python -m tests.test_review_round6
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+import taskgenie.agent as agent_module
+from taskgenie.config import CONFIG
+from taskgenie.session import Session
+from tests.test_web_ui import isolated
+
+# -- sessions ---------------------------------------------------------------------
+
+
+async def test_a_cancelled_resume_gives_its_lock_back(tmp_path: Path) -> None:
+    """A resume cancelled while its files loaded (the tab closed) left the
+    thread to take the session's lock -- and nobody to give it back: every
+    later resume said "running in another TaskGenie process"."""
+    from taskgenie.interaction import PromptBroker
+    from taskgenie.runner import RunOptions, SessionManager
+    from tests.helpers import quiet_console
+    from tests.test_review_full1 import _TeamLLM, _wait_for
+
+    saved_narrator = CONFIG.narrator
+    object.__setattr__(CONFIG, "narrator", False)
+    saved_llm = agent_module.LLM
+    with isolated(tmp_path):
+        llm = _TeamLLM()
+        llm.release.set()
+        agent_module.LLM = llm  # type: ignore[assignment]
+        broker = PromptBroker()
+        manager = SessionManager(
+            broker=broker, console=quiet_console(), options=RunOptions(), max_sessions=2
+        )
+        real = Session.lock_and_load
+        try:
+            first = manager.start_new("resume me")
+            await _wait_for(lambda: broker.pending_for(first.session_id) is not None)
+            broker.reply(broker.pending_for(first.session_id).id, None)  # type: ignore[union-attr]
+            await asyncio.wait_for(first.wait(), 5)
+            sid = first.session_id
+
+            def slow(session_id: str) -> Session:
+                s = real(session_id)
+                time.sleep(0.5)  # (a big session: seconds)
+                return s
+
+            Session.lock_and_load = staticmethod(slow)  # type: ignore[method-assign]
+            task = asyncio.ensure_future(manager.resume_async(sid))
+            await asyncio.sleep(0.1)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.sleep(1.0)  # (the thread finishes)
+            Session.lock_and_load = staticmethod(real)  # type: ignore[method-assign]
+            assert not Session.run_lock_held(CONFIG.sessions_dir / sid), "lock kept"
+            again = await manager.resume_async(sid)
+            await _wait_for(lambda: broker.pending_for(sid) is not None)
+            broker.reply(broker.pending_for(sid).id, None)  # type: ignore[union-attr]
+            await asyncio.wait_for(again.wait(), 5)
+        finally:
+            Session.lock_and_load = staticmethod(real)  # type: ignore[method-assign]
+            await manager.shutdown()
+            agent_module.LLM = saved_llm
+            object.__setattr__(CONFIG, "narrator", saved_narrator)
+    print("[a_cancelled_resume_gives_its_lock_back] OK")
+
+
+async def test_a_stop_during_the_answers_save_keeps_it(tmp_path: Path) -> None:
+    """The user's answer was saved first and its turn staged later: a Stop
+    landing during that save resumed with neither -- a generic "you were
+    interrupted", the answer to be typed again."""
+    import os
+
+    from taskgenie.agent import Agent
+    from taskgenie.interaction import PromptBroker
+    from taskgenie.org import current_org
+    from taskgenie.prompts import CEO_ROLE_PROMPT
+    from taskgenie.runner import RunOptions, SessionRunner, plan_resume
+    from taskgenie.session import PROJECTS_ROOT_ENV
+    from tests.helpers import auto_answer, quiet_console
+    from tests.test_loop import ScriptedLLM, tc
+
+    class AskThenDone(ScriptedLLM):
+        def _respond(self, who: Any, turn: int, messages: Any) -> Any:
+            if turn == 0:
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        tc(
+                            "q1",
+                            "ask_user",
+                            question="Which colour?",
+                            options=["RED", "BLUE"],
+                            context="",
+                        )
+                    ],
+                }
+            return {"content": "", "tool_calls": [tc("c1", "complete", report="done")]}
+
+    saved = {
+        k: getattr(CONFIG, k) for k in ("data_dir", "narrator", "autosave_seconds")
+    }
+    saved_llm = agent_module.LLM
+    saved_env = os.environ.get(PROJECTS_ROOT_ENV)
+    real = Session.save_async
+    try:
+        object.__setattr__(CONFIG, "data_dir", str(tmp_path / "data"))
+        object.__setattr__(CONFIG, "narrator", False)
+        object.__setattr__(CONFIG, "autosave_seconds", 0.0)
+        os.environ[PROJECTS_ROOT_ENV] = str(tmp_path / "projects")
+        current_org().agents.clear()
+        session = Session.create("answer lost")
+        current_org().scratch_root = str(session.scratch_root)
+        current_org().workspace_root = str(session.project_dir)
+        agent_module.LLM = AskThenDone()  # type: ignore[assignment]
+        ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
+        broker = PromptBroker()
+        auto_answer(broker, ["BLUE-ANSWER"])
+        fired: list[int] = []
+
+        async def save_async(self: Session, stage: Any = None) -> Any:
+            if (
+                self.data.history
+                and self.data.history[-1]["kind"] == "answer"
+                and not fired
+            ):
+                fired.append(1)
+                asyncio.current_task().cancel()  # type: ignore[union-attr]  # (the Stop)
+            return await real(self, stage)
+
+        Session.save_async = save_async  # type: ignore[method-assign]
+        runner = SessionRunner(
+            session,
+            ceo,
+            broker=broker,
+            console=quiet_console(),
+            event_logger=None,
+            options=RunOptions(),
+        )
+        await runner.run(session.data.task)
+        Session.save_async = real  # type: ignore[method-assign]
+        assert fired, "the Stop never landed"
+        plan = plan_resume(Session.load(session.session_id))
+        assert plan.kind == "replay" and "BLUE-ANSWER" in str(plan.data), plan
+    finally:
+        Session.save_async = real  # type: ignore[method-assign]
+        agent_module.LLM = saved_llm
+        for k, v in saved.items():
+            object.__setattr__(CONFIG, k, v)
+        if saved_env is None:
+            os.environ.pop(PROJECTS_ROOT_ENV, None)
+        else:
+            os.environ[PROJECTS_ROOT_ENV] = saved_env
+    print("[a_stop_during_the_answers_save_keeps_it] OK")
+
+
+def test_old_scratch_moves_whole_or_not_at_all(tmp_path: Path) -> None:
+    """A copy cut short (a full disk) was taken for a finished one next
+    time -- "already there" -- and the original deleted: a 3 MB file ended
+    up 1 MB. Links (node_modules/.bin) were dropped, then deleted with it."""
+    import os
+
+    from taskgenie import session as session_module
+
+    old = tmp_path / "old"
+    (old / "node_modules" / ".bin").mkdir(parents=True)
+    big = os.urandom(3 * 1024 * 1024)
+    (old / "data.bin").write_bytes(big)
+    (old / "node_modules" / "tool.js").write_text("x")
+    os.symlink("../tool.js", old / "node_modules" / ".bin" / "tool")
+    new = CONFIG.work_dir / f"move-{tmp_path.name}"
+    real_fsync = os.fsync
+    calls = {"n": 0}
+
+    def full_disk(fd: int) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError(28, "No space left on device")
+        real_fsync(fd)
+
+    session_module.os.fsync = full_disk  # type: ignore[attr-defined]
+    try:
+        session_module._move_tree(old, new)
+    finally:
+        session_module.os.fsync = real_fsync  # type: ignore[attr-defined]
+    assert old.exists(), "the original went after a failed copy"
+    assert not [f for f in os.listdir(new) if "moving" in f], os.listdir(new)
+    session_module._move_tree(old, new)  # again, with room
+    assert not old.exists()
+    assert (new / "data.bin").read_bytes() == big, "a partial copy was kept"
+    link = new / "node_modules" / ".bin" / "tool"
+    assert link.is_symlink() and os.readlink(link) == "../tool.js"
+    print("[old_scratch_moves_whole_or_not_at_all] OK")
+
+
+def test_session_folders_and_their_list(tmp_path: Path) -> None:
+    """A copied folder saved into the original (its saves went by the id
+    inside); one malformed state.json hid every session from --list; a
+    delete between a lock check and the rmtree deleted a resuming one."""
+    import shutil
+
+    from taskgenie.session import delete_session_folder
+
+    with isolated(tmp_path):
+        first = Session.create("copied")
+        first.save()
+        copy = CONFIG.sessions_dir / f"{first.session_id}-copy"
+        shutil.copytree(first.root_dir, copy)
+        loaded = Session.load(copy.name)
+        assert loaded.session_id == copy.name and loaded.root_dir == copy
+        (CONFIG.sessions_dir / "broken").mkdir()
+        (CONFIG.sessions_dir / "broken" / "state.json").write_bytes(b"\xff\xfe[")
+        (CONFIG.sessions_dir / "listy").mkdir()
+        (CONFIG.sessions_dir / "listy" / "state.json").write_text("[1, 2]")
+        ids = sorted(r["session_id"] for r in Session.list_all())
+        assert ids == sorted([first.session_id, copy.name]), ids
+        held = Session.lock_and_load(first.session_id)
+        try:
+            try:
+                delete_session_folder(first.root_dir)
+                raise AssertionError("deleted a running session")
+            except RuntimeError:
+                pass
+        finally:
+            held.release_run_lock()
+        (first.root_dir / ".state-abc.tmp").write_text("left by a kill")
+        Session.lock_and_load(first.session_id).release_run_lock()
+        assert not (first.root_dir / ".state-abc.tmp").exists(), "temp file kept"
+        delete_session_folder(first.root_dir)
+        assert not first.root_dir.exists()
+    print("[session_folders_and_their_list] OK")
+
+
+async def test_a_session_that_fails_to_start_says_so(tmp_path: Path) -> None:
+    """A resume whose project folder couldn't be made published its crash
+    untagged (before the session's id was set), so the web UI dropped it
+    and showed nothing."""
+    import shutil
+
+    from taskgenie.interaction import PromptBroker
+    from taskgenie.runner import RunOptions, SessionManager
+    from tests.helpers import BusRecorder, quiet_console
+    from tests.test_review_full1 import _TeamLLM, _wait_for
+
+    saved_narrator = CONFIG.narrator
+    object.__setattr__(CONFIG, "narrator", False)
+    saved_llm = agent_module.LLM
+    with isolated(tmp_path):
+        llm = _TeamLLM()
+        llm.release.set()
+        agent_module.LLM = llm  # type: ignore[assignment]
+        broker = PromptBroker()
+        manager = SessionManager(
+            broker=broker, console=quiet_console(), options=RunOptions(), max_sessions=2
+        )
+        heard: list[str] = []
+        manager.add_listener(lambda event, active: heard.append(event))
+        try:
+            first = manager.start_new("then break its folder")
+            await _wait_for(lambda: broker.pending_for(first.session_id) is not None)
+            broker.reply(broker.pending_for(first.session_id).id, None)  # type: ignore[union-attr]
+            await asyncio.wait_for(first.wait(), 5)
+            sid = first.session_id
+            project = first.session.project_dir
+            shutil.rmtree(project)
+            project.write_text("a file where the folder goes")
+            heard.clear()
+            recorder = BusRecorder()
+            again = await manager.resume_async(sid)
+            await asyncio.wait_for(again.wait(), 5)
+            await asyncio.sleep(0.2)
+            crashed = [
+                e
+                for e in recorder.events()
+                if e.kind == "session" and (e.data or {}).get("outcome") == "crashed"
+            ]
+            recorder.close()
+            assert crashed and crashed[0].session_id == sid, crashed
+            assert heard[:1] == ["starting"] and heard[-1] == "ended", heard
+        finally:
+            await manager.shutdown()
+            agent_module.LLM = saved_llm
+            object.__setattr__(CONFIG, "narrator", saved_narrator)
+    print("[a_session_that_fails_to_start_says_so] OK")
+
+
+# -- agents ------------------------------------------------------------------------
+
+
+async def test_only_a_real_hold_wakes_the_manager() -> None:
+    """await_results returned for any wait for messages: a worker polling
+    with 1 s waits woke its lead 6 times in 5 s (a model turn each), and a
+    lead waiting for its own worker's answer was reported "holding for your
+    go-ahead". Now: a wait of _HOLD_SECONDS, with nobody it waits on still
+    working."""
+    from tests.test_review_full1 import _team
+
+    saved = agent_module._HOLD_SECONDS
+    agent_module._HOLD_SECONDS = 0.3
+    try:
+        ceo, mgr, dev = _team()
+        loop = asyncio.get_running_loop()
+        task: asyncio.Future[Any] = loop.create_future()
+        ceo.task_assignments["t-mgr"] = task  # type: ignore[assignment]
+        ceo.task_targets["t-mgr"] = mgr.id
+
+        # The manager waits for its busy worker's answer: not holding.
+        dev_busy: asyncio.Future[Any] = loop.create_future()
+        dev._run_task = dev_busy  # type: ignore[assignment]  # (busy)
+        mgr._awaiting[dev.id] = time.time()
+        awaiting = asyncio.ensure_future(ceo._tool_await_results(["t-mgr"]))
+        waiting = asyncio.ensure_future(mgr._tool_wait_for_messages(600))
+        await asyncio.sleep(0.6)
+        assert not awaiting.done(), "a lead waiting on its own worker was 'holding'"
+
+        # Its worker done: now it's waiting on nobody -- after the hold time.
+        dev._run_task = None
+        ceo._team_waiter().set()  # (what a new wait does; here, a nudge)
+        out = await asyncio.wait_for(awaiting, 2)
+        assert out["t-mgr"].get("waiting_for_messages") is True, out
+
+        # A worker polling with waits shorter than the hold never counts.
+        agent_module._HOLD_SECONDS = 1.5
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        mgr._awaiting.clear()
+        awaiting = asyncio.ensure_future(ceo._tool_await_results(["t-mgr"]))
+        for _ in range(4):
+            await asyncio.wait_for(
+                mgr._tool_wait_for_messages(1), 3
+            )  # (times out: 1 s)
+        assert not awaiting.done(), "a polling worker woke its manager"
+        awaiting.cancel()
+        await asyncio.gather(awaiting, return_exceptions=True)
+        task.cancel()
+    finally:
+        agent_module._HOLD_SECONDS = saved
+    print("[only_a_real_hold_wakes_the_manager] OK")
+
+
+def test_ending_a_turn_is_refused_only_for_its_own_team() -> None:
+    """A worker that told its lead something (the lead busy awaiting that
+    very worker) was refused `complete`: "ending your turn stops them"."""
+    from tests.test_review_full1 import _team
+
+    _ceo, mgr, dev = _team()
+    loop = asyncio.new_event_loop()
+    try:
+        busy = loop.create_future()
+        mgr._run_task = busy  # type: ignore[assignment]
+        dev._awaiting[mgr.id] = time.time()
+        assert dev._unanswered_refusal("complete") is None
+        dev_busy = loop.create_future()
+        dev._run_task = dev_busy  # type: ignore[assignment]
+        mgr._awaiting[dev.id] = time.time()
+        assert mgr._unanswered_refusal("complete") is not None, "its own team: refused"
+    finally:
+        loop.close()
+    print("[ending_a_turn_is_refused_only_for_its_own_team] OK")
+
+
+async def test_the_right_hint_for_a_tool_not_its_own() -> None:
+    from tests.test_review_full1 import _team
+
+    _ceo, mgr, _dev = _team()
+    out = await mgr._execute_tool("reply_to_user", {"text": "hi"})
+    assert "[unknown_tool]" in out and "worker's tool" not in out, out
+    out = await mgr._execute_tool("write_workspace", {"path": "a", "content": "b"})
+    assert "worker's tool" in out, out
+    print("[the_right_hint_for_a_tool_not_its_own] OK")
+
+
+async def test_a_resumed_agent_keeps_track_of_its_files() -> None:
+    """A resumed agent had no workspace_stamps (set in __init__ only): its
+    own rewrites were warned about at every version, for good."""
+    from taskgenie.agent import Agent
+    from taskgenie.org import current_org
+    from taskgenie.tools import work
+    from tests.test_review_full1 import _team
+
+    _ceo, _mgr, dev = _team()
+    ws = Path(tempfile.mkdtemp())
+    current_org().workspace_root = str(ws)
+    data = dev.to_dict()
+    for a in list(current_org().agents.values()):
+        current_org().agents.pop(a.id, None)
+    Agent.bulk_load(
+        {d["id"]: d for d in [_ceo.to_dict(), _mgr.to_dict(), data]}, current_org()
+    )
+    resumed = current_org().agents[dev.id]
+    resumed.workspace_dir = str(ws)
+    (ws / "own.md").write_text("v1", encoding="utf-8")
+    await work._read_workspace(resumed, {"path": "own.md"})
+    for version in ("v2", "v3"):
+        out = await work._write_workspace(
+            resumed, {"path": "own.md", "content": version, "mode": "overwrite"}
+        )
+        assert "WARNING" not in out, out
+    print("[a_resumed_agent_keeps_track_of_its_files] OK")
+
+
+def test_a_blocked_agent_answering_stays_blocked_in_view() -> None:
+    from taskgenie.events import Event
+    from taskgenie.viewmodel import ViewModel
+
+    vm = ViewModel("s")
+    vm.apply(Event("spawn", "w", "W", session_id="s", data={"role_type": "worker"}))
+    vm.apply(
+        Event(
+            "blocked",
+            "w",
+            "W",
+            session_id="s",
+            data={"reason": "no key", "needs": "a key"},
+        )
+    )
+    vm.apply(
+        Event(
+            "state",
+            "w",
+            "W",
+            session_id="s",
+            data={"status": "working", "task": "q?", "reply": True},
+        )
+    )
+    vm.apply(
+        Event(
+            "state",
+            "w",
+            "W",
+            session_id="s",
+            data={"status": "blocked", "task": "t", "restored": True},
+        )
+    )
+    assert (
+        vm.agents["w"].status == "blocked" and vm.agents["w"].blocker_reason == "no key"
+    )
+    print("[a_blocked_agent_answering_stays_blocked_in_view] OK")
+
+
+# -- MCP ---------------------------------------------------------------------------
+
+
+async def test_mcp_config_shapes_and_lost_calls(tmp_path: Path) -> None:
+    """A well-formed mcp.json of the wrong shape crashed TaskGenie at start
+    (a restart loop); a call whose connection died during it was made again
+    (a commit, a message: twice); closing swallowed its caller's cancel."""
+    from types import SimpleNamespace
+
+    from taskgenie import mcp_client
+    from taskgenie.mcp_client import MCPClient
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    for raw in ('{"mcpServers": []}', "[]", '"x"', '{"mcpServers": {"a": 5}}'):
+        path = tmp_path / "mcp.json"
+        path.write_text(raw, encoding="utf-8")
+        client = await MCPClient.from_config(path)
+        assert client.registered_tools == [], raw
+
+    calls = {"n": 0}
+
+    class _Session:
+        async def call_tool(self, **_kw: Any) -> Any:
+            calls["n"] += 1
+            raise RuntimeError("Connection closed")
+
+    client = MCPClient()
+    client._connections["s"] = SimpleNamespace(session=_Session())  # type: ignore[assignment]
+
+    async def reconnect(_name: str, _old: Any) -> bool:
+        return True
+
+    client._reconnect = reconnect  # type: ignore[method-assign]
+    out = await client._call_tool("s", "commit", {})
+    assert calls["n"] == 1 and "may or may not have" in out, (calls, out)
+
+    conn = mcp_client._Connection.__new__(mcp_client._Connection)
+    conn._done = asyncio.Event()
+    conn._task = asyncio.ensure_future(asyncio.sleep(30))
+    closing = asyncio.ensure_future(conn.close())
+    await asyncio.sleep(0.05)
+    closing.cancel()
+    try:
+        await closing
+        raise AssertionError("close() swallowed its caller's cancellation")
+    except asyncio.CancelledError:
+        pass
+    print("[mcp_config_shapes_and_lost_calls] OK")
+
+
+# -- the model client ------------------------------------------------------------
+
+
+def _status_error(
+    status: int, message: str, headers: dict[str, str] | None = None
+) -> Exception:
+    import httpx
+    from openai import InternalServerError, RateLimitError
+
+    request = httpx.Request("POST", "http://x/v1/chat/completions")
+    response = httpx.Response(status, request=request, headers=headers or {})
+    error = RateLimitError if status == 429 else InternalServerError
+    return error(message, response=response, body=None)
+
+
+async def test_rate_limits_wait_without_stopping_others() -> None:
+    """A 429 marked the server down for every session, then counted as "this
+    request only" and gave up after ~5 tries. It waits as long as the server
+    says (Retry-After), and others' calls go on meanwhile."""
+    from tests.test_review_round4 import _client, _ok, _restore, _setting
+
+    tries = {"x": 0}
+
+    async def create(**kw: Any) -> Any:
+        if kw["messages"][-1]["content"] == "x":
+            tries["x"] += 1
+            if tries["x"] <= 6:
+                raise _status_error(429, "Rate limit reached", {"retry-after": "0.05"})
+        return _ok()
+
+    saved = _setting(stream=False, llm_retry_seconds=30)
+    try:
+        client = _client(create)
+        others = [client.chat([{"role": "user", "content": "y"}]) for _ in range(3)]
+        result, *_ = await asyncio.gather(
+            client.chat([{"role": "user", "content": "x"}]), *others
+        )
+        assert result["content"] == "ok" and tries["x"] == 7, tries
+        assert client.endpoint.wait_for(object()) == 0, "a 429 marked the server down"
+    finally:
+        _restore(saved)
+    print("[rate_limits_wait_without_stopping_others] OK")
+
+
+async def test_trouble_after_a_recovery_is_new_trouble() -> None:
+    """The retry window ran from a call's first trouble ever: a call that
+    met an outage, then streamed for longer than the window, then lost its
+    connection, wasn't retried at all."""
+    from tests.test_review_round4 import _restore, _setting
+    from tests.test_web_ui import STREAM, _client_with, _FakeStream
+
+    calls = {"n": 0}
+
+    async def create(**kw: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _status_error(503, "loading the model")
+        if calls["n"] == 2:
+            await asyncio.sleep(1.2)  # streams past the 1 s window, then drops
+            return _FakeStream(STREAM, fail_after=3)
+        return _FakeStream(STREAM)
+
+    saved = _setting(stream=True, llm_retry_seconds=1)
+    try:
+        client = _client_with(create)
+        client.endpoint._PROBE_MAX_SECONDS = 0.05  # (probes at once, nearly)
+        result = await client.chat(
+            [{"role": "user", "content": "go"}], on_delta=lambda _d: None
+        )
+        assert calls["n"] == 3 and result["tool_calls"], calls
+    finally:
+        _restore(saved)
+    print("[trouble_after_a_recovery_is_new_trouble] OK")
+
+
+async def test_a_server_error_inside_the_stream_is_retried() -> None:
+    """vLLM, OpenRouter and LiteLLM report trouble mid-stream as an error
+    event; the SDK raises a bare APIError for it, and the run ended."""
+    import httpx
+    from openai import APIError
+
+    from tests.test_review_round4 import _restore, _setting
+    from tests.test_web_ui import STREAM, _client_with
+
+    class _ErrorStream:
+        def __aiter__(self) -> Any:
+            return self._gen()
+
+        async def _gen(self) -> Any:
+            yield STREAM[0]
+            raise APIError(
+                "the engine is overloaded",
+                httpx.Request("POST", "http://x/v1/chat/completions"),
+                body={"code": 503, "message": "overloaded"},
+            )
+
+        async def close(self) -> None:
+            pass
+
+    from tests.test_web_ui import _FakeStream
+
+    calls = {"n": 0}
+
+    async def create(**kw: Any) -> Any:
+        calls["n"] += 1
+        return _ErrorStream() if calls["n"] == 1 else _FakeStream(STREAM)
+
+    saved = _setting(stream=True, llm_retry_seconds=30)
+    try:
+        client = _client_with(create)
+        result = await client.chat(
+            [{"role": "user", "content": "go"}], on_delta=lambda _d: None
+        )
+        assert calls["n"] >= 2 and result["tool_calls"], calls
+    finally:
+        _restore(saved)
+    print("[a_server_error_inside_the_stream_is_retried] OK")
+
+
+def test_streamed_calls_go_by_their_id() -> None:
+    from taskgenie.llm import _StreamAccumulator
+    from tests.test_web_ui import _chunk
+
+    acc = _StreamAccumulator(lambda _d: None)
+    for delta in (
+        {
+            "tool_calls": [
+                {"index": 0, "id": "call_a", "name": "read", "arguments": '{"path":'}
+            ]
+        },
+        {
+            "tool_calls": [
+                {"index": 0, "id": "call_b", "name": "read", "arguments": '{"path":'}
+            ]
+        },
+        {"tool_calls": [{"index": 0, "arguments": ' "b"}'}]},
+        {"tool_calls": [{"index": None, "id": "call_a", "arguments": ' "a"}'}]},
+    ):
+        acc.feed(_chunk(delta))
+    calls = {c["id"]: c["arguments"] for c in acc.result()["tool_calls"]}
+    assert calls == {"call_a": '{"path": "a"}', "call_b": '{"path": "b"}'}, calls
+    print("[streamed_calls_go_by_their_id] OK")
+
+
+def test_the_room_newer_servers_say() -> None:
+    import httpx
+    from openai import BadRequestError
+
+    from taskgenie.llm import _room_for_reply
+
+    def refusal(text: str) -> Exception:
+        request = httpx.Request("POST", "http://x/v1/chat/completions")
+        return BadRequestError(
+            text, response=httpx.Response(400, request=request), body=None
+        )
+
+    for text in (
+        (
+            "'max_tokens' or 'max_completion_tokens' is too large: 12000. This model's "
+            "maximum context length is 32768 tokens and your request has 21000 input "
+            "tokens (12000 > 32768 - 21000)."
+        ),
+        (
+            "Requested token count exceeds the model's maximum context length of 32768 "
+            "tokens. You requested a total of 33000 tokens: 21000 tokens from the input "
+            "messages and 12000 tokens for the completion."
+        ),
+        (
+            "This model's maximum context length is 32768 tokens. However, you requested "
+            "33000 tokens (21000 in the messages, 12000 in the completion)."
+        ),
+    ):
+        assert _room_for_reply(refusal(text)) == 32768 - 21000 - 16, text
+    print("[the_room_newer_servers_say] OK")
+
+
+async def test_too_many_pictures_unnamed_is_learned() -> None:
+    """Refused for the number of pictures without a limit named, with every
+    picture fine before: a refused request, a retry and a check at every
+    turn. It's learned as one fewer."""
+    from taskgenie import images
+    from tests.test_review_round4 import (
+        _client,
+        _history,
+        _ok,
+        _restore,
+        _setting,
+        _urls,
+    )
+    from tests.test_view_image import _png, _refusal
+
+    a = images.data_url("image/png", _png(20, 20))
+    b = images.data_url("image/png", _png(21, 21))
+    sent: list[int] = []
+
+    async def create(**kw: Any) -> Any:
+        sent.append(len(_urls(kw["messages"])))
+        if len(_urls(kw["messages"])) > 1:
+            raise _refusal(400, "invalid request")
+        return _ok()
+
+    saved = _setting(stream=False)
+    try:
+        client = _client(create)
+        await client.chat(_history(a))
+        await client.chat(_history(b))  # each fine alone
+        await client.chat(_history(a, b))  # refused, retried without
+        assert client._picture_limits.get("m") == 1, client._picture_limits
+        sent.clear()
+        await client.chat(_history(a, b))
+        assert sent == [1], sent  # one request, the newest picture
+    finally:
+        _restore(saved)
+    print("[too_many_pictures_unnamed_is_learned] OK")
+
+
+async def _async_tests(root: Path) -> None:
+    await test_a_cancelled_resume_gives_its_lock_back(root / "resume")
+    await test_a_stop_during_the_answers_save_keeps_it(root / "answer")
+    await test_a_session_that_fails_to_start_says_so(root / "fails")
+    await test_only_a_real_hold_wakes_the_manager()
+    await test_the_right_hint_for_a_tool_not_its_own()
+    await test_a_resumed_agent_keeps_track_of_its_files()
+    await test_mcp_config_shapes_and_lost_calls(root / "mcp")
+    await test_rate_limits_wait_without_stopping_others()
+    await test_trouble_after_a_recovery_is_new_trouble()
+    await test_a_server_error_inside_the_stream_is_retried()
+    await test_too_many_pictures_unnamed_is_learned()
+
+
+def main() -> int:
+    root = Path(tempfile.mkdtemp(prefix="tg-round6-"))
+    asyncio.run(_async_tests(root))
+    test_streamed_calls_go_by_their_id()
+    test_ending_a_turn_is_refused_only_for_its_own_team()
+    test_a_blocked_agent_answering_stays_blocked_in_view()
+    test_old_scratch_moves_whole_or_not_at_all(root / "move")
+    test_session_folders_and_their_list(root / "folders")
+    test_the_room_newer_servers_say()
+    print("All round-six review tests passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

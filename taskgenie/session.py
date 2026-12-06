@@ -410,6 +410,15 @@ class Session:
             raise ValueError(
                 f"Session {session_id} state.json is missing required fields: {e}"
             ) from e
+        if data.session_id != session_id:
+            # The folder is the session (a copy, a rename): its saves go
+            # there -- under the id inside, they went to the original's
+            # folder, past the copy's lock, and two processes wrote it.
+            logger.warning(
+                f"session folder {session_id} says it's {data.session_id!r}: "
+                "it's taken as the folder's"
+            )
+            data.session_id = session_id
         session = cls(data)
         if unknown:
             session._unknown_fields_on_load = unknown
@@ -498,20 +507,26 @@ class Session:
                 continue
             try:
                 d = json.loads(_read_text(state))
-            except (json.JSONDecodeError, OSError):
+            except (ValueError, OSError):  # (not JSON, not UTF-8, unreadable)
                 continue
+            if not isinstance(d, dict):
+                continue  # one malformed state.json hid every session
             # Format 2 keeps a summary per agent in the index; format 1 has
             # the agents themselves.
-            agents_dict = d.get("agent_index") or d.get("agents", {})
+            agents_dict = d.get("agent_index") or d.get("agents") or {}
+            if not isinstance(agents_dict, dict):
+                agents_dict = {}
             total_prompt_tokens = 0
             total_completion_tokens = 0
             for agent_data in agents_dict.values():
                 if isinstance(agent_data, dict):
-                    total_prompt_tokens += agent_data.get("prompt_tokens", 0)
-                    total_completion_tokens += agent_data.get("completion_tokens", 0)
+                    total_prompt_tokens += _count(agent_data.get("prompt_tokens"))
+                    total_completion_tokens += _count(
+                        agent_data.get("completion_tokens")
+                    )
             rows.append(
                 {
-                    "session_id": d.get("session_id", sub.name),
+                    "session_id": sub.name,  # (the folder: see _load_once)
                     "task": d.get("task", ""),
                     "started_at": d.get("started_at", ""),
                     "last_saved_at": d.get("last_saved_at", ""),
@@ -865,6 +880,7 @@ class Session:
             raise FileNotFoundError(f"no session {session_id!r}")
         fd = _take_run_lock(root, make=False)
         try:
+            _sweep_temps(root)
             session = Session.load(session_id)
             session.move_work_dirs()
         except BaseException:
@@ -1072,6 +1088,40 @@ def _take_run_lock(root: Path, make: bool = True) -> int:
     return fd
 
 
+def _sweep_temps(root: Path) -> None:
+    """Remove the temp files of writes a kill cut short (a save's, a view
+    checkpoint's: tens of MB) -- only with the session's run lock held: no
+    one else is writing there."""
+    for folder in (root, root / AGENTS_DIR):
+        try:
+            leftovers = list(folder.glob(".*.tmp"))
+        except OSError:
+            continue
+        for f in leftovers:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
+
+def delete_session_folder(root: Path) -> None:
+    """Delete a session's folder, holding its run lock throughout
+    (RuntimeError if it's running): a resume starting between a check and
+    the delete had its files deleted under it."""
+    fd = _take_run_lock(root, make=False)
+    try:
+        shutil.rmtree(root)
+    finally:
+        _drop_run_lock(fd)
+
+
+def _count(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _drop_run_lock(fd: int) -> None:
     try:
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -1125,46 +1175,78 @@ def _move_tree(old: Path, new: Path) -> None:
     """Copy `old` (TaskGenie's own data) into `new` (the work folder, which
     agents' code can change meanwhile: written only through the work tools'
     link-proof helpers) file by file, then remove it. Not a rename: they're
-    two volumes. What isn't a regular file (a pipe, a socket, a link) is
-    left out, said in the log; a file already there is kept (a move that
-    stopped half-way is finished next time); what can't be copied keeps
-    `old` for another try, and never stops the resume."""
-    from taskgenie.tools.work import _make_dirs, _route, _safe_open
-
+    two volumes. Each file is copied under a temporary name and renamed into
+    place once whole -- a copy cut short (a full disk, a stop) was taken for
+    a finished one next time, and `old` deleted. A file already there is
+    kept (a move that stopped half-way is finished next time); a link is
+    made again as a link (node_modules/.bin); what's neither is left out,
+    said in the log; what can't be copied keeps `old` for another try, and
+    never stops the resume."""
     failed = 0
-    for root, dirs, files, _fd in os.fwalk(old, follow_symlinks=False):
+    for root, dirs, files, root_fd in os.fwalk(old, follow_symlinks=False):
         rel = Path(root).relative_to(old)
         try:
-            _make_dirs(new / rel)
+            _make_work_dirs(new / rel)
         except OSError as e:
             logger.warning(f"moving {old}: can't make {new / rel}: {e}")
             failed += 1
             dirs[:] = []
             continue
-        for name in files:
-            src = Path(root) / name
-            dst = new / rel / name
+        links = [d for d in dirs if stat.S_ISLNK(os.lstat(d, dir_fd=root_fd).st_mode)]
+        dirs[:] = [d for d in dirs if d not in links]
+        for name in [*files, *links]:
             try:
-                st = os.lstat(src)
-                if not stat.S_ISREG(st.st_mode):
-                    logger.info(f"moving {old}: left out {src} (not a regular file)")
-                    continue
-                _route(dst, new)  # (inside it)
-                try:
-                    out = _safe_open(dst, new, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-                except FileExistsError:
-                    continue
-                try:
-                    with open(src, "rb") as f:
-                        while chunk := f.read(1 << 20):
-                            view = memoryview(chunk)
-                            while view:
-                                view = view[os.write(out, view) :]
-                    os.fchmod(out, stat.S_IMODE(st.st_mode))
-                finally:
-                    os.close(out)
+                _move_entry(Path(root) / name, new / rel / name, new)
             except OSError as e:
-                logger.warning(f"moving {old}: can't copy {src}: {e}")
+                logger.warning(f"moving {old}: can't copy {Path(root) / name}: {e}")
                 failed += 1
     if not failed:
         shutil.rmtree(old, ignore_errors=True)
+
+
+def _make_work_dirs(folder: Path) -> None:
+    from taskgenie.tools.work import _make_dirs
+
+    _make_dirs(folder)
+
+
+def _move_entry(src: Path, dst: Path, base: Path) -> None:
+    """Copy one file or link of `_move_tree` into place."""
+    from taskgenie.tools.work import _open_dir, _remove_safe, _route, _safe_open
+
+    st = os.lstat(src)
+    anchor, parts = _route(dst, base)
+    folder = _open_dir(anchor, parts[:-1])
+    try:
+        try:
+            os.lstat(parts[-1], dir_fd=folder)
+            return  # there already (and whole: only ever renamed in whole)
+        except FileNotFoundError:
+            pass
+        if stat.S_ISLNK(st.st_mode):
+            os.symlink(os.readlink(src), parts[-1], dir_fd=folder)
+            return
+        if not stat.S_ISREG(st.st_mode):
+            logger.info(f"moving: left out {src} (not a regular file or a link)")
+            return
+        temp = f".{parts[-1][:200]}.taskgenie-moving"
+        _remove_safe(dst.with_name(temp), base)  # (a copy cut short before)
+        out = _safe_open(
+            dst.with_name(temp), base, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        )
+        try:
+            with open(src, "rb") as f:
+                while chunk := f.read(1 << 20):
+                    view = memoryview(chunk)
+                    while view:
+                        view = view[os.write(out, view) :]
+            os.fchmod(out, stat.S_IMODE(st.st_mode))
+            os.fsync(out)
+        except BaseException:
+            os.close(out)
+            _remove_safe(dst.with_name(temp), base)
+            raise
+        os.close(out)
+        os.rename(temp, parts[-1], src_dir_fd=folder, dst_dir_fd=folder)
+    finally:
+        os.close(folder)

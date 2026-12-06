@@ -408,14 +408,17 @@ def _delete_session(session_id: str, force: bool = False) -> int:
         if answer not in ("y", "yes"):
             console.print("[yellow]Cancelled.[/]")
             return 1
-    if Session.run_lock_held(session_dir):
-        # Deleted under it, a running session's saves fail from then on.
+    from taskgenie.session import delete_session_folder
+
+    try:
+        # (Deleted under it, a running session's saves fail from then on.)
+        delete_session_folder(session_dir)
+    except RuntimeError:
         console.print(
             f"[red]Session {escape(str(session_id))} is running[/] (here or in another TaskGenie "
             "process): stop it first."
         )
         return 1
-    shutil.rmtree(session_dir)
     # Its agents' scratch folders and home (the work folder).
     shutil.rmtree(CONFIG.work_dir / session_dir.name, ignore_errors=True)
     console.print(f"[green]Deleted session:[/] {escape(str(session_id))}")

@@ -154,6 +154,11 @@ def mail_mark() -> int:
     return next(_MAIL_SEQ)
 
 
+# How long an agent awaited by its manager must have been waiting for a
+# message before await_results tells the manager (a worker polling with
+# short waits isn't holding for anything).
+_HOLD_SECONDS = 10.0
+
 # A `complete` report that's a stand-in, not a report (see
 # Agent._placeholder_refusal): "placeholder", "placeholder2", "TODO", "...".
 _PLACEHOLDER_REPORT = re.compile(
@@ -337,10 +342,6 @@ class Agent:
         # turns so the lost-update warning in _write_workspace still fires
         # after the Archivist has compacted the original tool_call away.
         self.read_workspace_paths: set[str] = set()
-        # Workspace files as this agent last saw them (read or wrote):
-        # path -> (mtime, size). Not saved: after a resume the overwrite
-        # warning errs on the side of warning.
-        self.workspace_stamps: dict[str, tuple[int, int] | None] = {}
         # path -> "workspace" / "scratch": files this agent wrote, for the
         # fact sheet a compaction adds (the history it came from is gone).
         self.files_touched: dict[str, str] = {}
@@ -678,6 +679,12 @@ class Agent:
     def _init_runtime(self) -> None:
         """State that only lives while the process runs (not saved)."""
         self.side_tasks: set[asyncio.Task[Any]] = set()  # reply runs
+        # Workspace files as this agent last saw them (read or wrote):
+        # path -> (mtime, size). Not saved: after a resume the overwrite
+        # warning errs on the side of warning, until it reads or writes the
+        # file again. (Set here, not in __init__: a resumed agent had none,
+        # and was warned at every version of its own file.)
+        self.workspace_stamps: dict[str, tuple[int, int]] = {}
         self._mail_event: asyncio.Event | None = None
         # The one run of this agent that's scheduled or running (assigned
         # work, or an answer to a message), claimed the moment it's
@@ -698,6 +705,7 @@ class Agent:
         # by `_team_waiting` when one starts.
         self._mail_waits = 0
         self._in_mail_wait = False
+        self._mail_wait_since = 0.0
         self._team_waiting: asyncio.Event | None = None
         # Child id -> the wait of theirs await_results last reported.
         self._mail_waits_reported: dict[str, int] = {}
@@ -1010,7 +1018,9 @@ class Agent:
         self._run_compaction_base = dict(self.compaction_stats)
         self.messages.append({"role": "user", "content": task})
         self.current_task = task
-        self._set_status("working", task=task)
+        # (A reply run: tagged, so the view keeps a blocker or question it
+        # isn't answering -- it goes back to it after.)
+        self._set_status("working", task=task, **({"reply": True} if answering else {}))
         if answering:
             self._status_before_reply = before[0]
             try:
@@ -1274,23 +1284,40 @@ class Agent:
             self._team_waiting = asyncio.Event()
         return self._team_waiting
 
-    def _waiting_for_mail(self, handles: dict[str, Any]) -> list[Agent]:
-        """The agents behind `handles` if every one of them is in
-        `wait_for_messages` and one of those waits is new to this agent's
-        await_results -- then waiting for their tasks waits for nothing:
-        they're waiting for a message, likely this agent's go-ahead (a live
-        run: a lead told its tester to hold for GO, then awaited the
-        tester's task; both waited out the tester's 10 minutes). Each wait
-        is reported once, so an await right after doesn't return again."""
+    def _holding(self) -> bool:
+        """In `wait_for_messages` with nobody it's waiting on still working
+        -- no one it asked who hasn't answered, none of its own team's tasks:
+        waiting for word from outside (its manager's go-ahead, say)."""
+        if not self._in_mail_wait:
+            return False
+        for aid in self._awaiting:
+            other = self.org.agents.get(aid)
+            if other is not None and other.status != "fired" and other._busy():
+                return False
+        return all(t.done() for t in self.task_assignments.values())
+
+    def _waiting_for_mail(self, handles: dict[str, Any]) -> tuple[list[Agent], float]:
+        """(The agents behind `handles`, if every one of them has been
+        holding for a message (`_holding`) for _HOLD_SECONDS and one of
+        those waits is new to this agent's await_results; else []. And how
+        soon to look again.) Then waiting for their tasks waits for
+        nothing: they're waiting for a message, likely this agent's go-ahead
+        (a live run: a lead told its tester to hold for GO, then awaited
+        the tester's task; both waited out the tester's 10 minutes). A
+        short wait -- a worker polling -- isn't holding; each wait is
+        reported once, so an await right after doesn't return again."""
         agents = [self.org.agents.get(self.task_targets.get(h, "")) for h in handles]
         team = [a for a in agents if a is not None]
-        if len(team) != len(agents) or not all(a._in_mail_wait for a in team):
-            return []
+        if len(team) != len(agents) or not all(a._holding() for a in team):
+            return [], 0.0
         if all(self._mail_waits_reported.get(a.id) == a._mail_waits for a in team):
-            return []
+            return [], 0.0
+        held = min(time.monotonic() - a._mail_wait_since for a in team)
+        if held < _HOLD_SECONDS:
+            return [], _HOLD_SECONDS - held
         for a in team:
             self._mail_waits_reported[a.id] = a._mail_waits
-        return team
+        return team, 0.0
 
     def _start_reply_run(self, entry: dict[str, Any], sender: Agent) -> None:
         """Wake an idle agent to answer `sender`'s message: its `complete`
@@ -1416,7 +1443,11 @@ class Agent:
             ):
                 self._awaiting.pop(aid, None)
                 continue
-            pending.append(other)
+            # Ending the turn stops only this agent's own team: a manager or
+            # a peer it told something goes on (a worker's FYI to its lead
+            # -- busy awaiting that very worker -- was refused).
+            if self._is_ancestor_of(other):
+                pending.append(other)
         ids = frozenset(a.id for a in pending)
         if not ids:
             self._warned_unanswered = frozenset()  # next time warns again
@@ -1541,6 +1572,7 @@ class Agent:
         self.waiting_on = ["(messages)"]
         self._mail_waits += 1
         self._in_mail_wait = True
+        self._mail_wait_since = time.monotonic()
         if self.parent is not None:
             # (Its manager may be awaiting this agent's task: it can't finish
             # while it waits for mail -- see _tool_await_results.)
@@ -2290,7 +2322,7 @@ class Agent:
         own = {t["function"]["name"] for t in self.tools}
         if name not in own:
             hint = ""
-            if self.role_type != "worker" and REGISTRY.get(name) is not None:
+            if self.role_type != "worker" and REGISTRY.is_work_tool(name):
                 # A worker's tool (writing files, running code): a lead
                 # gets it done by a worker.
                 hint = (
@@ -2449,7 +2481,7 @@ class Agent:
             try:
                 while waiting and not mail.is_set():
                     team.clear()  # (before the check: a wait begun after it wakes us)
-                    holding = self._waiting_for_mail(waiting)
+                    holding, recheck = self._waiting_for_mail(waiting)
                     if holding:
                         break
                     self.waiting_on = [self.task_targets.get(h, h) for h in waiting]
@@ -2461,6 +2493,7 @@ class Agent:
                         await asyncio.wait(
                             {*waiting.values(), mail_wait, team_wait},
                             return_when=asyncio.FIRST_COMPLETED,
+                            timeout=recheck or None,
                         )
                     finally:
                         team_wait.cancel()

@@ -491,8 +491,13 @@ class ViewModel:
         view.status = data.get("status", view.status)
         if view.status != "working" and view.waiting_on:
             view.waiting_on = []  # stopped (fired, interrupted...) mid-wait
-        if view.status == "working" and not data.get("restored"):
-            # Working again: its blocker or question was answered.
+        if (
+            view.status == "working"
+            and not data.get("restored")
+            and not data.get("reply")
+        ):
+            # Working again: its blocker or question was answered. (Not a
+            # reply run: a blocked agent answering a message stays blocked.)
             view.blocker_reason = view.blocker_needs = view.partial_progress = ""
             view.question = view.question_context = ""
             view.question_options = []

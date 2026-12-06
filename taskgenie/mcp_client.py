@@ -29,13 +29,19 @@ logger = logging.getLogger(__name__)
 
 # How long TaskGenie waits at start for the MCP servers' runner.
 RUNNER_WAIT_SECONDS = 60.0
-# What a call raises when the server's connection is gone (anyio's and the
-# MCP library's own): then it's connected again and the call made once more.
-_CLOSED = ("ClosedResourceError", "BrokenResourceError", "EndOfStream")
+# What a call raises when the server's connection was already gone (anyio's
+# errors on sending: the request never left) -- connected again, and the call
+# made once more -- and when it went during the call (it may have run).
+_NOT_SENT = ("ClosedResourceError", "BrokenResourceError")
+_LOST = ("EndOfStream",)
 
 
-def _connection_gone(exc: BaseException) -> bool:
-    return type(exc).__name__ in _CLOSED or "connection closed" in str(exc).lower()
+def _not_sent(exc: BaseException) -> bool:
+    return type(exc).__name__ in _NOT_SENT
+
+
+def _lost_mid_call(exc: BaseException) -> bool:
+    return type(exc).__name__ in _LOST or "connection closed" in str(exc).lower()
 
 
 def _tool_name(name: str) -> str:
@@ -88,6 +94,11 @@ class _Connection:
         if self._task is not None:
             try:
                 await asyncio.wait_for(self._task, 10)
+            except asyncio.CancelledError:
+                self._task.cancel()
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise  # (our own cancellation: never swallowed)
             except BaseException:  # noqa: BLE001 -- the server may be gone already
                 self._task.cancel()
 
@@ -115,7 +126,14 @@ class MCPClient:
         except (ValueError, OSError) as e:  # bad JSON, not UTF-8, unreadable
             client._connect_errors["<config>"] = f"can't read {path}: {e}"
             return client
-        servers = raw.get("mcpServers", {})
+        servers = raw.get("mcpServers", {}) if isinstance(raw, dict) else None
+        if not isinstance(servers, dict):
+            # (`{"mcpServers": []}`, a list, a string: an AttributeError out of
+            # here crashed TaskGenie at start, and restarted it, forever.)
+            client._connect_errors["<config>"] = (
+                f'{path}: expected an object with an "mcpServers" object of servers'
+            )
+            return client
         await client._connect_all(servers)
         return client
 
@@ -288,14 +306,20 @@ class MCPClient:
                 )
             except Exception as e:  # noqa: BLE001 -- reported to the agent as [MCP_ERROR]
                 # Its connection gone (the mcp container restarted, the
-                # server crashed): connected again, and the call made again.
-                if (
-                    attempt == 0
-                    and not self._closed
-                    and _connection_gone(e)
-                    and await self._reconnect(server_name, connection)
-                ):
-                    continue
+                # server crashed): connected again. Made again only if the
+                # request never left: one lost during the call may have run
+                # (a commit, a message sent), and twice is worse than once.
+                gone, sent = _not_sent(e), _lost_mid_call(e)
+                if (gone or sent) and not self._closed:
+                    reconnected = await self._reconnect(server_name, connection)
+                    if gone and reconnected and attempt == 0:
+                        continue
+                    if sent and reconnected:
+                        return (
+                            f"[MCP_ERROR] {server_name}.{original_name}: the server's "
+                            "connection closed during the call -- it may or may not have "
+                            "done it. Reconnected: check, and call it again if it didn't."
+                        )
                 return f"[MCP_ERROR] {server_name}.{original_name}: {type(e).__name__}: {e}"
         parts: list[str] = []
         for item in result.content:

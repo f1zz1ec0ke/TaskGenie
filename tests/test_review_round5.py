@@ -352,8 +352,11 @@ async def test_a_lead_hears_its_worker_is_waiting_for_it() -> None:
     tester's task; the tester waited for messages. Each waited for the
     other until the tester's 10-minute wait ran out. await_results returns
     once every task it's waiting on is held by a wait for mail."""
+    import taskgenie.agent as agent_module
     from tests.test_review_full1 import _team
 
+    saved_hold = agent_module._HOLD_SECONDS
+    agent_module._HOLD_SECONDS = 0.05  # (a wait counts as holding after this)
     _ceo, mgr, dev = _team()
     loop = asyncio.get_running_loop()
     hold: asyncio.Future[Any] = loop.create_future()  # the tester's task
@@ -392,6 +395,7 @@ async def test_a_lead_hears_its_worker_is_waiting_for_it() -> None:
     waiting.cancel()
     await asyncio.gather(waiting, return_exceptions=True)
     hold.cancel()
+    agent_module._HOLD_SECONDS = saved_hold
     print("[a_lead_hears_its_worker_is_waiting_for_it] OK")
 
 

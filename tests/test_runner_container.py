@@ -495,7 +495,107 @@ def test_malformed_requests_dont_leak() -> None:
             reply = next(execd._replies(sock))
         assert "error" in reply, reply
     assert execd.ping(RUNNER_SOCKET) is None, "the runner still answers"
+    daemon = _daemon_pid()
+    if daemon is not None:  # (its descriptors: readable unless it's root's)
+        before = len(os.listdir(f"/proc/{daemon}/fd"))
+        for _ in range(20):
+            with execd._connect(RUNNER_SOCKET) as sock:
+                r, w = os.pipe()
+                try:
+                    import socket as _socket
+
+                    _socket.send_fds(sock, [b"{not json\n"], [r, w, w])
+                finally:
+                    os.close(r)
+                    os.close(w)
+                next(execd._replies(sock))
+        time.sleep(0.2)
+        after = len(os.listdir(f"/proc/{daemon}/fd"))
+        assert after <= before + 1, (before, after)
     print("[malformed_requests_dont_leak] OK")
+
+
+def _daemon_pid() -> int | None:
+    """The tests' runner daemon's pid, if this user may read its fds."""
+    out = subprocess.run(
+        ["pgrep", "-f", f"execd.py serve --socket {RUNNER_SOCKET}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.split()
+    for pid in map(int, out):
+        if os.access(f"/proc/{pid}/fd", os.R_OK):
+            return pid
+    return None
+
+
+def test_a_run_cant_start_runs() -> None:
+    """A run asking the daemon for a run of its own was refused nothing: it
+    wasn't the supervisor's, so it outlived the call, its timeout and the
+    concurrency cap (a review found it; passing the connection itself as
+    the new run's stdin kept it alive forever)."""
+    code = (
+        "import json, os, socket\n"
+        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+        f"s.connect({RUNNER_SOCKET!r})\n"
+        "null = os.open('/dev/null', os.O_RDWR)\n"
+        "req = {'argv': ['sleep', '4321'], 'cwd': '/tmp', 'env': {'PATH': '/usr/bin:/bin'}}\n"
+        "socket.send_fds(s, [(json.dumps(req) + '\\n').encode()], [s.fileno(), null, null])\n"
+        "print('REPLY', s.recv(300).decode())\n"
+    )
+    r = _client(sys.executable, "-c", code)
+    assert "runs can't start runs" in r.stdout, r
+    time.sleep(1)
+    assert not _running("sleep 4321"), "a run started a run"
+    assert execd.ping(RUNNER_SOCKET) is None
+    print("[a_run_cant_start_runs] OK")
+
+
+def test_a_run_cant_stop_its_supervisor() -> None:
+    """The supervisor ran as the run's user: a run could kill it (or `pkill
+    python` every session's) and then outlive it -- a chain of processes
+    replacing one another outran the daemon's reaper. As root, it can't be
+    signalled; the run's whole tree ends with the run."""
+    from tests import RUNNER_AS_ROOT
+
+    if not RUNNER_AS_ROOT:
+        print("[a_run_cant_stop_its_supervisor] skipped (the runner isn't root here)")
+        return
+    code = (
+        "import os, signal, subprocess\n"
+        "subprocess.Popen(['sleep', '4322'], start_new_session=True)\n"
+        "for sig in (signal.SIGSTOP, signal.SIGKILL):\n"
+        "    try:\n"
+        "        os.kill(os.getppid(), sig); print('SIGNALLED', sig)\n"
+        "    except PermissionError:\n"
+        "        print('refused', int(sig))\n"
+    )
+    r = _client(sys.executable, "-c", code)
+    assert "SIGNALLED" not in r.stdout and r.stdout.count("refused") == 2, r
+    assert r.returncode == 0, r
+    time.sleep(0.5)
+    assert not _running("sleep 4322"), "what the run left outlived it"
+    print("[a_run_cant_stop_its_supervisor] OK")
+
+
+def test_a_run_starts_clean() -> None:
+    """The run starts with no signal ignored (Python ignores SIGPIPE and
+    SIGXFSZ; a program it execs inherited that), in its folder, with the
+    request's environment -- and its supervisor without it (root mustn't
+    take LD_PRELOAD and the like from a request)."""
+    r = _client(
+        "sh",
+        "-c",
+        'grep SigIgn /proc/self/status; pwd; echo "MARK=$TG_MARK"; '
+        "tr '\\0' '\\n' < /proc/$PPID/environ 2>/dev/null | cut -d= -f1 | sort | tr '\\n' ' '",
+        cwd="/tmp",
+        env={**os.environ, "TG_MARK": "here", "LD_PRELOAD": ""},
+    )
+    assert "SigIgn:\t0000000000000000" in r.stdout, r
+    assert "/tmp" in r.stdout and "MARK=here" in r.stdout, r
+    supervisor_env = r.stdout.rsplit("MARK=here", 1)[1].split()
+    assert "TG_MARK" not in supervisor_env and "LD_PRELOAD" not in supervisor_env, r
+    print("[a_run_starts_clean] OK")
 
 
 def test_runs_cant_touch_the_daemon() -> None:
@@ -539,6 +639,9 @@ def main() -> int:
     test_killed_by_sigkill_says_so()
     test_malformed_requests_dont_leak()
     test_runs_cant_touch_the_daemon()
+    test_a_run_cant_start_runs()
+    test_a_run_cant_stop_its_supervisor()
+    test_a_run_starts_clean()
     test_without_a_runner_nothing_runs()
     test_the_runner_refuses_bad_requests()
     test_a_snippet_runs_in_the_runner()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import logging
 import random
 import re
@@ -11,9 +12,9 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
-import httpx
 from openai import (
     APIConnectionError,
+    APIError,
     APIStatusError,
     APITimeoutError,
     AsyncOpenAI,
@@ -41,16 +42,66 @@ from taskgenie.scheduler import Lane, SlotScheduler
 
 logger = logging.getLogger(__name__)
 
-# httpx.TransportError covers a connection dropping mid-stream: the openai
-# SDK only wraps errors raised while sending the request, not while
-# iterating a streamed response.
-_TRANSIENT = (
+
+def _transport_errors() -> tuple[type[BaseException], ...]:
+    """The HTTP library's own errors for a connection dropping mid-stream:
+    the openai SDK only wraps errors raised while sending the request, not
+    while iterating a streamed response. (Newer SDKs use httpx2: with only
+    httpx's class here, a dropped stream ended the agent's run.)"""
+    found = []
+    for name in ("httpx2", "httpx"):
+        try:
+            found.append(importlib.import_module(name).TransportError)
+        except (ImportError, AttributeError):
+            continue
+    return tuple(found)
+
+
+class _ServerStreamError(Exception):
+    """A server error sent inside a stream (`data: {"error": {...}}`: vLLM,
+    OpenRouter, LiteLLM): the SDK raises a bare APIError for it."""
+
+
+_TRANSIENT: tuple[type[BaseException], ...] = (
     APITimeoutError,
     APIConnectionError,
     InternalServerError,
     RateLimitError,
-    httpx.TransportError,
+    _ServerStreamError,
+    *_transport_errors(),
 )
+
+
+def _transient_in_stream(exc: APIError) -> bool:
+    """Whether a bare APIError raised mid-stream is the server's passing
+    trouble (a 5xx or 429 code, or such a type) -- not a refusal."""
+    if isinstance(exc, APIStatusError) or is_context_length_error(exc):
+        return False
+    body = exc.body if isinstance(exc.body, dict) else {}
+    code = getattr(exc, "code", None) or body.get("code")
+    try:
+        number = int(str(code))
+    except ValueError:
+        number = 0
+    kind = str(body.get("type") or getattr(exc, "type", "") or "").lower()
+    return (
+        number == 429
+        or number >= 500
+        or kind
+        in ("server_error", "overloaded_error", "rate_limit_error", "internal_error")
+    )
+
+
+def _retry_after(exc: BaseException) -> float | None:
+    """Seconds a 429 says to wait (its Retry-After header), if it says."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    try:
+        return max(0.0, float(headers.get("retry-after", "")))
+    except ValueError:
+        return None
 
 
 # Match real provider error wordings tightly; substring matches on
@@ -115,21 +166,38 @@ def _out_of_quota(exc: BaseException) -> bool:
     )
 
 
-# vLLM / SGLang: "This model's maximum context length is 32768 tokens.
-# However, you requested 33000 tokens (21000 in the messages, 12000 in the
-# completion)" -- the prompt's real size.
-_REQUESTED_RE = re.compile(
-    r"maximum context length is (\d+) tokens.*?\((\d+) in the messages", re.DOTALL
+# A refusal for prompt + max_tokens over the window that says the prompt's
+# real size: (window, prompt) --
+# - vLLM (older): "This model's maximum context length is 32768 tokens.
+#   However, you requested 33000 tokens (21000 in the messages, 12000 in the
+#   completion)";
+# - vLLM (0.8 on): "... This model's maximum context length is 32768 tokens
+#   and your request has 21000 input tokens (12000 > 32768 - 21000)";
+# - SGLang: "... exceeds the model's maximum context length of 32768 tokens.
+#   You requested a total of 33000 tokens: 21000 tokens from the input
+#   messages and 12000 tokens for the completion".
+_REQUESTED_RES = (
+    re.compile(
+        r"maximum context length is (\d+) tokens.*?\((\d+) in the messages", re.DOTALL
+    ),
+    re.compile(
+        r"maximum context length is (\d+) tokens and your request has (\d+) input"
+    ),
+    re.compile(
+        r"maximum context length of (\d+) tokens.*?(\d+) tokens from the input",
+        re.DOTALL,
+    ),
 )
 
 
 def _room_for_reply(exc: BaseException) -> int | None:
     """From a refusal for prompt + max_tokens over the window: the tokens
     the reply can have (None if it doesn't say)."""
-    m = _REQUESTED_RE.search(str(exc))
-    if m is None:
-        return None
-    return int(m.group(1)) - int(m.group(2)) - 16
+    for pattern in _REQUESTED_RES:
+        m = pattern.search(str(exc))
+        if m is not None:
+            return int(m.group(1)) - int(m.group(2)) - 16
+    return None
 
 
 def _refuses_temperature(exc: BaseException) -> bool:
@@ -273,6 +341,11 @@ class _StreamAccumulator:
         self.reasoning: list[str] = []
         self.reasoning_key: str | None = None
         self.calls: dict[int, dict[str, Any]] = {}
+        # Call id -> its slot, and each index's current slot: a server that
+        # sent two calls at one index (or none) merged them into one.
+        self._by_id: dict[str, int] = {}
+        self._current: dict[int, int] = {}
+        self.started = False  # (a chunk came: the server was answering)
         self.finish_reason: str | None = None
         self.prompt_tokens = 0
         self.completion_tokens = 0
@@ -288,6 +361,7 @@ class _StreamAccumulator:
                 logger.warning("live delta consumer raised", exc_info=True)
 
     def feed(self, chunk: Any) -> None:
+        self.started = True
         usage = getattr(chunk, "usage", None)
         if usage is not None:
             self.prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
@@ -316,17 +390,8 @@ class _StreamAccumulator:
             self.reasoning.append(reasoning)
             self.emit({"type": "reasoning", "text": reasoning})
         for tc in getattr(delta, "tool_calls", None) or []:
-            index = getattr(tc, "index", None)
-            call_id = getattr(tc, "id", None)
-            if index is None:
-                known = {c["id"] for c in self.calls.values() if c["id"]}
-                if (call_id and call_id not in known) or not self.calls:
-                    index = len(self.calls)
-                else:
-                    index = max(self.calls)
-            slot = self.calls.setdefault(index, {"id": None, "name": "", "args": []})
-            if call_id and not slot["id"]:
-                slot["id"] = call_id
+            index = self._slot_for(getattr(tc, "index", None), getattr(tc, "id", None))
+            slot = self.calls[index]
             fn = getattr(tc, "function", None)
             if fn is None:
                 continue
@@ -338,6 +403,31 @@ class _StreamAccumulator:
             if args:
                 slot["args"].append(args)
                 self.emit({"type": "tool_args", "index": index, "text": args})
+
+    def _slot_for(self, index: int | None, call_id: str | None) -> int:
+        """The slot a tool-call fragment belongs to: its id's, if known; else
+        the one its index (or, without one, the last) is filling -- unless
+        that one already has another id: a new call."""
+        if call_id and call_id in self._by_id:
+            key = self._by_id[call_id]
+        else:
+            if index is not None:
+                key_or_none = self._current.get(index)
+            else:
+                key_or_none = max(self.calls) if self.calls else None
+            if key_or_none is not None and not (
+                call_id and self.calls[key_or_none]["id"]
+            ):
+                key = key_or_none
+            else:
+                key = len(self.calls)
+                self.calls[key] = {"id": None, "name": "", "args": []}
+            if call_id:
+                self.calls[key]["id"] = call_id
+                self._by_id[call_id] = key
+        if index is not None:
+            self._current[index] = key
+        return key
 
     def result(self) -> dict[str, Any]:
         tool_calls = []
@@ -693,6 +783,14 @@ class LMStudioClient:
                 )
             except Exception:  # noqa: BLE001 -- any failure without the pictures: they weren't (only) it
                 raise e from None
+            if len(urls) > 1 and {picture_key(u) for u in urls} <= self._good_pictures:
+                # Every one went through before: it's how many (a limit the
+                # server didn't name). One fewer from now on -- not a refused
+                # request, a retry and a check at every turn.
+                self._picture_limits[model] = min(
+                    self._picture_limits.get(model, len(urls)), len(urls) - 1
+                )
+                return result
             await self._check_pictures(model, messages, agent_id=agent_id, label=label)
             return result
         if has_pictures(messages):
@@ -866,6 +964,8 @@ class LMStudioClient:
         # down, one call at a time probes it and the rest wait -- holding no
         # slot, keeping their place in line.
         deadline: float | None = None
+        trouble_since = 0.0  # when this call's current run of trouble began
+        rate_limited = 0
         probe = object()
         attempt = 0
         failed_at = 0.0
@@ -873,12 +973,28 @@ class LMStudioClient:
         fitted = False
         call_started = time.monotonic()
         pictures = has_pictures(messages)
+        progress: list[bool] = []
+
+        def new_trouble() -> float:
+            """The deadline, counted from this trouble -- unless the server
+            answered since this call's trouble began (others' calls went
+            through, or this one's stream had started): then that was over,
+            and this is new trouble. (Kept, a blip after a recovery gave up
+            calls that had waited out the first outage -- some without
+            sending anything.)"""
+            nonlocal deadline, trouble_since
+            now = time.monotonic()
+            recovered = progress or self.endpoint.last_success > trouble_since
+            if deadline is None or recovered:
+                deadline = now + CONFIG.llm_retry_seconds
+                trouble_since = now
+                progress.clear()
+            return deadline
+
         while True:
             wait = self.endpoint.wait_for(probe)
             if wait:
-                if deadline is None:
-                    deadline = time.monotonic() + CONFIG.llm_retry_seconds
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= new_trouble():
                     raise self.endpoint.give_up()
                 await asyncio.sleep(wait)
                 continue
@@ -895,7 +1011,7 @@ class LMStudioClient:
                     ) - ticket.enqueued_at
                     if stream:
                         assert on_delta is not None
-                        result = await self._stream(kwargs, on_delta)
+                        result = await self._stream(kwargs, on_delta, progress)
                     else:
                         client = await self._loop_client()
                         resp = await client.chat.completions.create(**kwargs)
@@ -932,14 +1048,28 @@ class LMStudioClient:
                 if _out_of_quota(e):
                     self.endpoint.release(probe)
                     raise  # no waiting makes a quota come back
-                # The server answered with an error while others' calls went
-                # through (since this one began, or last failed): it's this
-                # request ("failed to parse input"), not the server. It
+                if isinstance(e, RateLimitError):
+                    # Too many requests: this call waits (as long as the
+                    # server asks), others go on -- it's no outage, and not
+                    # this request's fault: retried for the whole window.
+                    self.endpoint.release(probe)
+                    rate_limited += 1
+                    if time.monotonic() >= new_trouble():
+                        raise
+                    delay = _retry_after(e)
+                    if delay is None:
+                        delay = min(2.0**rate_limited, 30.0)
+                    delay = min(delay, 60.0, max(0.0, deadline - time.monotonic()))
+                    logger.warning("rate limited: retrying in %.0fs", delay)
+                    await asyncio.sleep(delay)
+                    continue
+                # It failed while others' calls went through (since this one
+                # began, or last failed): it's this request ("failed to parse
+                # input", a connection only it loses), not the server. It
                 # doesn't mark the server down for everyone, and it stops
-                # after a few tries instead of the whole outage window.
-                if isinstance(e, APIStatusError) and (
-                    self.endpoint.last_success > (failed_at or call_started)
-                ):
+                # after a few tries -- the deadline starts over after a
+                # recovery, so this is what ends a request that never works.
+                if self.endpoint.last_success > (failed_at or call_started):
                     alone += 1
                     self.endpoint.release(probe)
                     if alone >= _ALONE_FAILURES:
@@ -954,9 +1084,7 @@ class LMStudioClient:
                 logger.warning(
                     "LLM call failed (attempt %d): %s: %s", attempt, type(e).__name__, e
                 )
-                if deadline is None:
-                    deadline = time.monotonic() + CONFIG.llm_retry_seconds
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= new_trouble():
                     raise
             except BaseException:
                 self.endpoint.release(probe)
@@ -967,7 +1095,10 @@ class LMStudioClient:
         return result
 
     async def _stream(
-        self, kwargs: dict[str, Any], on_delta: DeltaCallback
+        self,
+        kwargs: dict[str, Any],
+        on_delta: DeltaCallback,
+        progress: list[bool] | None = None,
     ) -> dict[str, Any]:
         acc = _StreamAccumulator(on_delta)
         # A retry after a mid-stream failure must not leave the previous
@@ -991,7 +1122,13 @@ class LMStudioClient:
             stream = await client.chat.completions.create(**request)
         try:
             async for chunk in stream:
+                if progress is not None and not progress:
+                    progress.append(True)
                 acc.feed(chunk)
+        except APIError as e:
+            if not _transient_in_stream(e):
+                raise
+            raise _ServerStreamError(f"the server's error mid-stream: {e}") from e
         finally:
             close = getattr(stream, "close", None)
             if close is not None:

@@ -24,7 +24,7 @@ import uuid
 import zipfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, TypeVar
 
 from taskgenie.config import CONFIG
 from taskgenie.images import (
@@ -37,6 +37,7 @@ from taskgenie.images import (
 from taskgenie.tools.registry import REGISTRY
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 # Env vars that always pass through to subprocesses. Everything else is stripped
 # so secrets (API keys, etc.) don't leak into untrusted-by-default exec_code.
@@ -884,7 +885,15 @@ def _normalize_workspace_path(p: str) -> str:
 
 
 async def _read_workspace(agent: Any, args: dict[str, Any]) -> str:
-    text, read = await asyncio.to_thread(_read_workspace_io, agent, args)
+    def read_and_stamp(agent: Any, args: dict[str, Any]) -> tuple[str, bool, Any]:
+        text, read = _read_workspace_io(agent, args)
+        return text, read, _stamp_rel(agent, args["path"]) if read else None
+
+    # Under the file's lock: the stamp is the version read, not one another
+    # agent's write put there in between.
+    text, read, stamp = await asyncio.to_thread(
+        _under_file_lock, read_and_stamp, agent, args, args.get("path")
+    )
     if read:
         # Record so write_workspace(mode='overwrite') can warn the agent
         # about read-then-overwrite (lost-update anti-pattern) even after a
@@ -894,7 +903,7 @@ async def _read_workspace(agent: Any, args: dict[str, Any]) -> str:
         paths = getattr(agent, "read_workspace_paths", None)
         if paths is not None:
             paths.add(_normalize_workspace_path(args["path"]))
-        await _note_seen(agent, args["path"], True)
+        _record_seen(agent, args["path"], stamp)
     return text
 
 
@@ -1028,11 +1037,29 @@ def _agent_read_workspace_paths(agent: Any) -> set[str]:
 
 
 async def _write_workspace(agent: Any, args: dict[str, Any]) -> str:
-    result = await asyncio.to_thread(
-        _under_file_lock, _write_workspace_io, agent, args, args.get("path")
+    result, stamp = await asyncio.to_thread(
+        _under_file_lock,
+        _stamped(_write_workspace_io, "wrote"),
+        agent,
+        args,
+        args.get("path"),
     )
-    await _note_seen(agent, args.get("path"), result.startswith("wrote"))
+    _record_seen(agent, args.get("path"), stamp)
     return result
+
+
+def _stamped(
+    fn: Callable[[Any, dict[str, Any]], str], done: str
+) -> Callable[[Any, dict[str, Any]], tuple[str, Any]]:
+    """`fn`, then -- in the same call, under the file's lock -- the file's
+    stamp if it went through (its reply starts with `done`)."""
+
+    def run(agent: Any, args: dict[str, Any]) -> tuple[str, Any]:
+        result = fn(agent, args)
+        ok = result.startswith(done)
+        return result, _stamp_rel(agent, args.get("path")) if ok else None
+
+    return run
 
 
 def _stamp(p: Path) -> tuple[int, int] | None:
@@ -1049,20 +1076,23 @@ def _seen_stamp(agent: Any, norm_path: str) -> tuple[int, int] | None:
     return stamps.get(norm_path) if isinstance(stamps, dict) else None
 
 
-async def _note_seen(agent: Any, rel: Any, changed: bool) -> None:
+def _stamp_rel(agent: Any, rel: Any) -> tuple[int, int] | None:
+    """The stamp of the workspace file at `rel` (in a thread)."""
+    base = getattr(agent, "workspace_dir", None)
+    if not base or not isinstance(rel, str):
+        return None
+    try:
+        return _stamp(_safe_path(str(base), rel, "workspace"))
+    except ValueError:
+        return None
+
+
+def _record_seen(agent: Any, rel: Any, stamp: tuple[int, int] | None) -> None:
     """Remember a workspace file as this agent last saw it (it read or wrote
     it). On the agent's loop: its state."""
     stamps = getattr(agent, "workspace_stamps", None)
-    if not changed or not isinstance(stamps, dict) or not isinstance(rel, str):
-        return
-    base = getattr(agent, "workspace_dir", None)
-    if not base:
-        return
-    try:
-        p = _safe_path(str(base), rel, "workspace")
-    except ValueError:
-        return
-    stamps[_normalize_workspace_path(rel)] = await asyncio.to_thread(_stamp, p)
+    if stamp is not None and isinstance(stamps, dict) and isinstance(rel, str):
+        stamps[_normalize_workspace_path(rel)] = stamp
 
 
 def _write_workspace_io(agent: Any, args: dict[str, Any]) -> str:
@@ -1141,10 +1171,14 @@ def _write_workspace_io(agent: Any, args: dict[str, Any]) -> str:
 
 
 async def _edit_workspace(agent: Any, args: dict[str, Any]) -> str:
-    result = await asyncio.to_thread(
-        _under_file_lock, _edit_workspace_io, agent, args, args.get("path")
+    result, stamp = await asyncio.to_thread(
+        _under_file_lock,
+        _stamped(_edit_workspace_io, "edited"),
+        agent,
+        args,
+        args.get("path"),
     )
-    await _note_seen(agent, args.get("path"), result.startswith("edited"))
+    _record_seen(agent, args.get("path"), stamp)
     return result
 
 
@@ -1488,11 +1522,11 @@ _FILE_LOCKS = tuple(threading.Lock() for _ in range(64))
 
 
 def _under_file_lock(
-    fn: Callable[[Any, dict[str, Any]], str],
+    fn: Callable[[Any, dict[str, Any]], _T],
     agent: Any,
     args: dict[str, Any],
     rel: Any,
-) -> str:
+) -> _T:
     base = str(getattr(agent, "workspace_dir", "") or "")
     # Case folded: the projects folder is often a case-insensitive disk
     # (Windows, macOS) mounted in, where App.py and app.py are one file --

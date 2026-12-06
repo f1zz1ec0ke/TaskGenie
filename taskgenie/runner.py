@@ -410,9 +410,12 @@ def activate(session: Session) -> Org:
         workspace_root=str(session.project_dir),
     )
     org.retired_tokens = session.data.retired_tokens
-    session.project_dir.mkdir(parents=True, exist_ok=True)
+    # Tagged first: if what follows fails (the project folder can't be
+    # made), the crash it reports reaches the UI -- untagged, the hub
+    # dropped it, and the tab showed nothing.
     CURRENT_ORG.set(org)
     SESSION_ID.set(session.session_id)
+    session.project_dir.mkdir(parents=True, exist_ok=True)
     return org
 
 
@@ -719,8 +722,9 @@ class SessionRunner:
                     return 0
                 last_followup = nxt
                 self.session.mark_followup(nxt)
-                await self._save()
                 message = build_followup_message(nxt)
+                self._stage_turn(message)
+                await self._save()
                 continue
 
             if result.kind == "standby":
@@ -736,8 +740,9 @@ class SessionRunner:
                     return 0
                 last_followup = nxt
                 self.session.mark_followup(nxt)
-                await self._save()
                 message = build_followup_message(nxt)
+                self._stage_turn(message)
+                await self._save()
                 continue
 
             if result.kind == "question":
@@ -770,8 +775,9 @@ class SessionRunner:
                 if answer is None:
                     return await self._abandon(result.partial_progress)
                 self.session.mark_answer(answer)
-                await self._save()
                 message = build_answer_message(answer)
+                self._stage_turn(message)
+                await self._save()
                 continue
 
             if result.kind == "blocked":
@@ -802,10 +808,11 @@ class SessionRunner:
                 if guidance is None:
                     return await self._abandon(result.partial_progress)
                 self.session.mark_unblock(guidance)
-                await self._save()
                 message = build_unblock_message(
                     guidance, current_tool_diff(self.session)
                 )
+                self._stage_turn(message)
+                await self._save()
                 continue
 
             # exhausted / error
@@ -831,21 +838,26 @@ class SessionRunner:
                 return 1
             last_followup = nxt
             self.session.mark_followup(nxt)
-            await self._save()
             message = build_followup_message(nxt)
+            self._stage_turn(message)
+            await self._save()
 
-    async def _run_ceo(self, message: str) -> RunResult:
-        self.phase("running")
-        # Saved before the turn starts (the first save of a new session),
-        # with the turn's message: a crash during the turn then resumes
-        # with it instead of losing what the user asked for.
+    def _stage_turn(self, message: str) -> None:
+        """Record the CEO's next turn -- its message, where in the CEO's
+        history it will be (a resume looks there, not anywhere: a second
+        "yes" was found in the first), and the compactions so far -- for the
+        next save: a crash or a Stop before the turn's end then resumes with
+        it, instead of losing what the user said."""
         self.session.data.pending_turn = message
-        # Where in the CEO's history its message will be: a resume looks
-        # there, not anywhere (a second "yes" was found in the first).
         self.session.data.pending_turn_at = len(self.ceo.messages)
         self.session.data.pending_turn_compactions = int(
             self.ceo.compaction_stats["count"]
         )
+
+    async def _run_ceo(self, message: str) -> RunResult:
+        self.phase("running")
+        # Saved before the turn starts (the first save of a new session).
+        self._stage_turn(message)
         await self._save()
         ceo_task = asyncio.create_task(self.ceo.run(message), name="ceo")
         try:
@@ -1069,7 +1081,6 @@ class SessionRunner:
                 self.console.print("[yellow]Resume cancelled.[/]")
                 return None
             self.session.mark_answer(answer)
-            await self._save()
             message = build_answer_message(answer)
         elif plan.kind == "followup":
             followup = await self._followup_loop(
@@ -1081,7 +1092,6 @@ class SessionRunner:
                 self.console.print("[dim]Nothing changed.[/]")
                 return None
             self.session.mark_followup(followup)
-            await self._save()
             message = build_followup_message(followup)
         else:
             self.phase("blocked")
@@ -1090,12 +1100,15 @@ class SessionRunner:
                 self.console.print("[yellow]Resume cancelled.[/]")
                 return None
             self.session.mark_unblock(guidance)
-            await self._save()
             message = build_unblock_message(guidance, plan.tool_diff)
 
         note = interrupted_resume_note(self.ceo)
         if note:
             message = f"{message}\n\n{note}"
+        # Saved with the turn it leads to: a Stop or a kill during this save
+        # resumed with neither the answer nor its turn -- just "interrupted".
+        self._stage_turn(message)
+        await self._save()
         return message
 
     # -- endings -------------------------------------------------------------
@@ -1387,10 +1400,23 @@ class SessionManager:
         stream and browser in the meantime."""
         self._check_capacity(session_id)
         self._resuming.add(session_id)
+        load = asyncio.ensure_future(
+            asyncio.to_thread(Session.lock_and_load, session_id)
+        )
         try:
-            session = await asyncio.to_thread(Session.lock_and_load, session_id)
-        finally:
-            self._resuming.discard(session_id)
+            session = await asyncio.shield(load)
+        except asyncio.CancelledError:
+            # (Shutting down.) The thread goes on and takes the session's
+            # lock: it gives it back when it's done, or no resume could take
+            # it until a restart.
+            def unlock(done: asyncio.Future[Session]) -> None:
+                self._resuming.discard(session_id)
+                if not done.cancelled() and done.exception() is None:
+                    done.result().release_run_lock()
+
+            load.add_done_callback(unlock)
+            raise
+        self._resuming.discard(session_id)
         return self._resume_loaded(session)
 
     def _resume_loaded(self, session: Session) -> ActiveSession:
@@ -1439,6 +1465,7 @@ class SessionManager:
         async def main() -> int:
             # Fresh org, and every event from this task (and the tasks it
             # creates) tagged with this session's id.
+            announced = False
             try:
                 org = active.org = activate(session)
                 active.context = contextvars.copy_context()
@@ -1450,6 +1477,7 @@ class SessionManager:
                 except FileNotFoundError:
                     active.log_offset = 0
                 self._notify("starting", active)
+                announced = True
                 event_logger = JSONLEventLogger(
                     session.events_path, session_id=session.session_id
                 )
@@ -1459,6 +1487,10 @@ class SessionManager:
                 # lock goes now, or every later resume finds it "running in
                 # another process" until a restart.
                 session.release_run_lock()
+                if not announced:
+                    # The UI opens a session's view when it starts: without
+                    # this, the crash below was shown nowhere.
+                    self._notify("starting", active)
                 self._crashed(session, exc)
                 self._notify("ended", active)
                 return 1
@@ -1537,7 +1569,17 @@ class SessionManager:
         )
 
         def publish(**data: Any) -> None:
-            BUS.publish(Event("session", "session", "Session", data=data))  # type: ignore[arg-type]
+            # (Its id said outright: this may run outside the session's
+            # context -- a session that failed as it started.)
+            BUS.publish(
+                Event(
+                    "session",
+                    "session",
+                    "Session",
+                    data=data,
+                    session_id=session.session_id,
+                )  # type: ignore[arg-type]
+            )
 
         publish(
             phase="ended",

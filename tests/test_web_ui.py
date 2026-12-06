@@ -137,9 +137,16 @@ class _FakeStream:
     async def _gen(self):
         for i, c in enumerate(self.chunks):
             if self.fail_after is not None and i == self.fail_after:
-                import httpx
+                # The HTTP library the installed SDK uses (httpx2 for newer
+                # ones: with only httpx's error in the list, this passed
+                # while a real drop ended the agent's run).
+                import importlib
 
-                raise httpx.ReadError("connection dropped mid-stream")
+                try:
+                    http = importlib.import_module("httpx2")
+                except ImportError:
+                    http = importlib.import_module("httpx")
+                raise http.ReadError("connection dropped mid-stream")
             yield c
 
     async def close(self) -> None:
