@@ -324,9 +324,8 @@ async def test_only_a_real_hold_wakes_the_manager() -> None:
         assert not awaiting.done(), "a lead waiting on its own worker was 'holding'"
 
         # Its worker done: now it's waiting on nobody -- after the hold time.
-        dev._run_task = None
-        ceo._team_waiter().set()  # (what a new wait does; here, a nudge)
-        out = await asyncio.wait_for(awaiting, 2)
+        dev._run_task = None  # (nothing else said: it looks again)
+        out = await asyncio.wait_for(awaiting, 4)
         assert out["t-mgr"].get("waiting_for_messages") is True, out
 
         # A worker polling with waits shorter than the hold never counts.
@@ -346,6 +345,34 @@ async def test_only_a_real_hold_wakes_the_manager() -> None:
     finally:
         agent_module._HOLD_SECONDS = saved
     print("[only_a_real_hold_wakes_the_manager] OK")
+
+
+async def test_a_worker_holding_for_its_leads_go_is_reported() -> None:
+    """The worker messaged its lead "ready, waiting for GO" and waited; the
+    lead -- busy, awaiting that very worker -- counted as someone the worker
+    waited on: never reported, both waited out the worker's wait."""
+    from tests.test_review_full1 import _team
+
+    saved = agent_module._HOLD_SECONDS
+    agent_module._HOLD_SECONDS = 0.2
+    try:
+        _ceo, mgr, dev = _team()
+        loop = asyncio.get_running_loop()
+        task: asyncio.Future[Any] = loop.create_future()
+        mgr.task_assignments["t-dev"] = task  # type: ignore[assignment]
+        mgr.task_targets["t-dev"] = dev.id
+        dev._awaiting[mgr.id] = time.time()  # (it told its lead)
+        awaiting = asyncio.ensure_future(mgr._tool_await_results(["t-dev"]))
+        mgr._run_task = awaiting  # type: ignore[assignment]  # (busy: awaiting)
+        waiting = asyncio.ensure_future(dev._tool_wait_for_messages(600))
+        out = await asyncio.wait_for(awaiting, 3)
+        assert out["t-dev"].get("waiting_for_messages") is True, out
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        task.cancel()
+    finally:
+        agent_module._HOLD_SECONDS = saved
+    print("[a_worker_holding_for_its_leads_go_is_reported] OK")
 
 
 def test_ending_a_turn_is_refused_only_for_its_own_team() -> None:
@@ -714,14 +741,279 @@ async def test_too_many_pictures_unnamed_is_learned() -> None:
     print("[too_many_pictures_unnamed_is_learned] OK")
 
 
+# -- pass 2 --------------------------------------------------------------------------
+
+
+async def _fails(call: Any, timeout: float = 10) -> BaseException:
+    """The exception `call` ends with (TimeoutError: it didn't end)."""
+    try:
+        await asyncio.wait_for(call, timeout)
+    except Exception as e:  # noqa: BLE001 -- returned for the test to look at
+        return e
+    raise AssertionError("it went through")
+
+
+async def test_a_request_that_never_works_stops() -> None:
+    """Pass 1 let a call's window start over after every recovery: a stream
+    that always started, then dropped, was retried forever (27 tries in 8 s
+    with a 1 s window) -- and an always-429 request too."""
+    from tests.test_review_round4 import _client, _ok, _restore, _setting
+    from tests.test_web_ui import STREAM, _client_with, _FakeStream
+
+    calls = {"n": 0}
+
+    async def dropping(**kw: Any) -> Any:
+        calls["n"] += 1
+        return _FakeStream(STREAM, fail_after=2)
+
+    saved = _setting(stream=True, llm_retry_seconds=1)
+    try:
+        client = _client_with(dropping)
+        client.endpoint._PROBE_MAX_SECONDS = 0.05
+        error = await _fails(
+            client.chat([{"role": "user", "content": "go"}], on_delta=lambda _d: None)
+        )
+        assert not isinstance(error, TimeoutError), (
+            f"still retrying after 10 s: {calls}"
+        )
+        assert calls["n"] <= 6, calls
+    finally:
+        _restore(saved)
+
+    tries = {"x": 0}
+
+    async def limited(**kw: Any) -> Any:
+        if kw["messages"][-1]["content"] == "x":
+            tries["x"] += 1
+            raise _status_error(429, "Rate limit reached", {"retry-after": "0"})
+        return _ok()
+
+    saved = _setting(stream=False, llm_retry_seconds=2)
+    try:
+        client = _client(limited)
+
+        async def others() -> None:
+            while True:
+                await client.chat([{"role": "user", "content": "y"}])
+                await asyncio.sleep(0.05)
+
+        background = asyncio.ensure_future(others())
+        started = time.monotonic()
+        error = await _fails(client.chat([{"role": "user", "content": "x"}]))
+        assert not isinstance(error, TimeoutError), (
+            "an always-429 call retried past its window"
+        )
+        assert time.monotonic() - started < 5 and tries["x"] <= 4, tries  # (1 s floor)
+        background.cancel()
+        await asyncio.gather(background, return_exceptions=True)
+
+        too_big = {"n": 0}
+
+        async def huge(**kw: Any) -> Any:
+            too_big["n"] += 1
+            raise _status_error(
+                429,
+                "Request too large for gpt-x: tokens per min. Limit 30000, Requested 50000. The input or output tokens must be reduced",
+            )
+
+        client = _client(huge)
+        await _fails(client.chat([{"role": "user", "content": "z"}]))
+        assert too_big["n"] == 1, too_big
+    finally:
+        _restore(saved)
+    print("[a_request_that_never_works_stops] OK")
+
+
+async def test_the_server_is_back_at_the_probes_first_words() -> None:
+    """After an outage the probe call held every other call back until its
+    whole reply was done -- a long one ran out their windows: the server
+    was answering all along."""
+    from tests.test_review_round4 import _restore, _setting
+    from tests.test_web_ui import STREAM, _client_with
+
+    class _SlowStream:
+        def __aiter__(self) -> Any:
+            return self._gen()
+
+        async def _gen(self) -> Any:
+            yield STREAM[0]
+            await asyncio.sleep(3)  # a long reply
+            for c in STREAM[1:]:
+                yield c
+
+        async def close(self) -> None:
+            pass
+
+    from tests.test_web_ui import _FakeStream
+
+    calls = {"n": 0}
+
+    async def create(**kw: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise _status_error(503, "restarting")
+        if kw["messages"][-1]["content"] == "long":
+            return _SlowStream()
+        return _FakeStream(STREAM)
+
+    saved = _setting(stream=True, llm_retry_seconds=2)
+    try:
+        client = _client_with(create)
+        client.endpoint._PROBE_MAX_SECONDS = 0.05
+        long = asyncio.ensure_future(
+            client.chat([{"role": "user", "content": "long"}], on_delta=lambda _d: None)
+        )
+        short = asyncio.ensure_future(
+            client.chat(
+                [{"role": "user", "content": "short"}], on_delta=lambda _d: None
+            )
+        )
+        result = await asyncio.wait_for(short, 10)  # raised ModelServerDown before
+        assert result["tool_calls"], result
+        await asyncio.wait_for(long, 10)
+    finally:
+        _restore(saved)
+    print("[the_server_is_back_at_the_probes_first_words] OK")
+
+
+def test_stream_errors_as_openrouter_sends_them() -> None:
+    import httpx
+    from openai import APIError
+
+    from taskgenie.llm import _rate_limited_in_stream, _transient_in_stream
+
+    request = httpx.Request("POST", "http://x/v1/chat/completions")
+    for body, transient, rate in (
+        (
+            {"code": "server_error", "message": "Provider disconnected unexpectedly"},
+            True,
+            False,
+        ),
+        ({"code": 429, "message": "slow down"}, True, True),
+        ({"code": "invalid_request", "message": "bad"}, False, False),
+    ):
+        e = APIError(body["message"], request, body=body)
+        assert _transient_in_stream(e) is transient, body
+        assert _rate_limited_in_stream(e) is rate, body
+    print("[stream_errors_as_openrouter_sends_them] OK")
+
+
+async def test_a_failed_resume_can_be_tried_again(tmp_path: Path) -> None:
+    """Pass 1 cleared "being resumed" only on success or cancellation: a
+    resume that failed (locked elsewhere, a corrupt file) blocked every
+    later one until a restart."""
+    from taskgenie.runner import RunOptions, SessionManager
+    from tests.helpers import quiet_console
+
+    with isolated(tmp_path):
+        session = Session.create("locked elsewhere")
+        session.save()
+        manager = SessionManager(
+            broker=None, console=quiet_console(), options=RunOptions()
+        )
+        held = Session.lock_and_load(session.session_id)
+        try:
+            try:
+                await manager.resume_async(session.session_id)
+                raise AssertionError("resumed a locked session")
+            except RuntimeError as e:
+                assert "another TaskGenie process" in str(e), e
+        finally:
+            held.release_run_lock()
+        assert session.session_id not in manager._resuming
+    print("[a_failed_resume_can_be_tried_again] OK")
+
+
+def test_names_that_arent_utf8(tmp_path: Path) -> None:
+    """A file name that isn't UTF-8 (an unzipped latin-1 archive) froze the
+    web UI (encodeURIComponent threw in a render) and failed the export as
+    "413 Request Entity Too Large"."""
+    import io
+    import os
+    import zipfile
+
+    from taskgenie.tools.work import ExportTooLarge, zip_workspace
+    from taskgenie.web.server import _list_files
+
+    base = tmp_path / "proj"
+    base.mkdir(parents=True)
+    os.close(
+        os.open(os.fsencode(base) + b"/caf\xe9.txt", os.O_CREAT | os.O_WRONLY, 0o644)
+    )
+    (base / "ok.txt").write_text("x")
+    files, _cap, _skipped = _list_files(base)
+    names = {f["path"]: f.get("bad_name", False) for f in files}
+    assert names == {"caf\ufffd.txt": True, "ok.txt": False}, names
+    out = io.BytesIO()
+    zip_workspace(base, 10_000_000, out)
+    assert (
+        f"{base.name}/caf\ufffd.txt"
+        in zipfile.ZipFile(io.BytesIO(out.getvalue())).namelist()
+    )
+    (base / "big.bin").write_bytes(b"x" * 5000)
+    try:
+        zip_workspace(base, 1000, io.BytesIO())
+        raise AssertionError("no size limit")
+    except ExportTooLarge:
+        pass
+    print("[names_that_arent_utf8] OK")
+
+
+async def test_a_tab_reply_names_its_prompt() -> None:
+    from tests.test_web_ui import _FakeManager, _origin, _sign_in, web_client
+
+    with isolated(Path(tempfile.mkdtemp())):
+        async with web_client(_FakeManager()) as (client, _hub, _broker):
+            await _sign_in(client)
+            ws = await client.ws_connect("/ws", headers={"Origin": _origin(client)})
+            await ws.receive_json(timeout=5)
+            await ws.send_json({"t": "reply", "text": "yes", "id": 7})
+            while True:
+                reply = await ws.receive_json(timeout=5)
+                if reply.get("t") == "ack":
+                    break
+            assert reply["ok"] is False and "prompt_id" in reply["error"], reply
+            await ws.close()
+    print("[a_tab_reply_names_its_prompt] OK")
+
+
+def test_session_files_kept_and_long_names_moved(tmp_path: Path) -> None:
+    import os
+
+    from taskgenie import session as session_module
+
+    with isolated(tmp_path):
+        session = Session.create("view temps")
+        session.save()
+        (session.root_dir / ".view-abc.tmp").write_text("being written by the UI")
+        (session.root_dir / ".state-abc.tmp").write_text("left by a kill")
+        Session.lock_and_load(session.session_id).release_run_lock()
+        assert (session.root_dir / ".view-abc.tmp").exists(), "the UI's checkpoint went"
+        assert not (session.root_dir / ".state-abc.tmp").exists()
+    old = tmp_path / "old"
+    old.mkdir()
+    name = "\u6587" * 80 + ".txt"  # 243 bytes
+    (old / name).write_text("kept")
+    new = CONFIG.work_dir / f"long-{tmp_path.name}"
+    session_module._move_tree(old, new)
+    assert (new / name).read_text() == "kept" and not old.exists()
+    assert len(os.fsencode(name)) < 255
+    print("[session_files_kept_and_long_names_moved] OK")
+
+
 async def _async_tests(root: Path) -> None:
     await test_a_cancelled_resume_gives_its_lock_back(root / "resume")
     await test_a_stop_during_the_answers_save_keeps_it(root / "answer")
     await test_a_session_that_fails_to_start_says_so(root / "fails")
     await test_only_a_real_hold_wakes_the_manager()
+    await test_a_worker_holding_for_its_leads_go_is_reported()
     await test_the_right_hint_for_a_tool_not_its_own()
     await test_a_resumed_agent_keeps_track_of_its_files()
     await test_mcp_config_shapes_and_lost_calls(root / "mcp")
+    await test_a_request_that_never_works_stops()
+    await test_the_server_is_back_at_the_probes_first_words()
+    await test_a_failed_resume_can_be_tried_again(root / "failed-resume")
+    await test_a_tab_reply_names_its_prompt()
     await test_rate_limits_wait_without_stopping_others()
     await test_trouble_after_a_recovery_is_new_trouble()
     await test_a_server_error_inside_the_stream_is_retried()
@@ -737,6 +1029,9 @@ def main() -> int:
     test_old_scratch_moves_whole_or_not_at_all(root / "move")
     test_session_folders_and_their_list(root / "folders")
     test_the_room_newer_servers_say()
+    test_stream_errors_as_openrouter_sends_them()
+    test_names_that_arent_utf8(root / "names")
+    test_session_files_kept_and_long_names_moved(root / "temps")
     print("All round-six review tests passed.")
     return 0
 

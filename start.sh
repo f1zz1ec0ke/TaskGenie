@@ -310,6 +310,22 @@ projects_dir() {
   case "$dir" in /*) echo "$dir" ;; *) echo "$PWD/${dir#./}" ;; esac
 }
 
+# On Linux the containers' user (uid 1000) writes the projects folder as is:
+# made by another uid, TaskGenie can't start a session in it (Docker Desktop
+# maps users; Linux doesn't).
+check_projects_owner() {
+  local dir owner
+  dir=$(projects_dir)
+  [ "$(uname -s)" = Linux ] || return 0
+  owner=$(stat -c %u "$dir" 2>/dev/null) || return 0
+  [ "$owner" = 1000 ] && return 0
+  [ -w "$dir" ] && [ "$(stat -c %a "$dir")" = 777 ] && return 0
+  echo
+  echo "Note: TaskGenie runs as uid 1000 in its containers, and $dir is uid $owner's:"
+  echo "  it can't write there. Give it the folder:  sudo chown 1000:1000 \"$dir\""
+  echo "  (or set TASKGENIE_PROJECTS_HOST_DIR to a folder uid 1000 owns)."
+}
+
 start_taskgenie() {
   start_docker
   setup
@@ -322,6 +338,7 @@ start_taskgenie() {
     # Made here, as you: one Docker made for the mount would be root's, and
     # TaskGenie (uid 1000) couldn't start a session in it.
     mkdir -p "$(projects_dir)"
+    check_projects_owner
     docker compose up -d --build || fail "docker compose couldn't start TaskGenie (see above)."
   fi
   open_ui

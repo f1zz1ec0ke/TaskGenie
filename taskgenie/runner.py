@@ -856,9 +856,14 @@ class SessionRunner:
 
     async def _run_ceo(self, message: str) -> RunResult:
         self.phase("running")
-        # Saved before the turn starts (the first save of a new session).
-        self._stage_turn(message)
-        await self._save()
+        # Saved before the turn starts (the first save of a new session) --
+        # unless it was, with the input it answers (_stage_turn's callers).
+        data = self.session.data
+        if data.pending_turn != message or data.pending_turn_at != len(
+            self.ceo.messages
+        ):
+            self._stage_turn(message)
+            await self._save()
         ceo_task = asyncio.create_task(self.ceo.run(message), name="ceo")
         try:
             result = await ceo_task
@@ -1415,6 +1420,12 @@ class SessionManager:
                     done.result().release_run_lock()
 
             load.add_done_callback(unlock)
+            raise
+        except BaseException:
+            # (Locked by another process, a corrupt file...) Not being
+            # resumed any more: left in, every later resume of it said
+            # "already being resumed" until a restart.
+            self._resuming.discard(session_id)
             raise
         self._resuming.discard(session_id)
         return self._resume_loaded(session)

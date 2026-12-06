@@ -663,7 +663,12 @@ class WebHub:
                 raise CommandError(
                     f"Replies are limited to {MAX_MESSAGE_CHARS:,} characters."
                 )
-            if not self.broker.reply(msg.get("prompt_id"), text):
+            prompt_id = msg.get("prompt_id")
+            if not isinstance(prompt_id, str) or not prompt_id:
+                # (Without one, the broker answers the newest prompt of any
+                # session -- the terminal's way, not a tab's.)
+                raise CommandError("Which prompt? (prompt_id is missing)")
+            if not self.broker.reply(prompt_id, text):
                 raise CommandError("That prompt is no longer open.")
             return None
         if kind == "command":

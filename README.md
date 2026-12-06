@@ -321,6 +321,15 @@ full list with comments. Key vars:
 | `TASKGENIE_WEB_ALLOWED_NETWORKS` | `private` | Who may connect: `private` and/or CIDRs. (In Docker every client arrives through Docker's network: what you publish the port on decides who can reach it) |
 | `TASKGENIE_PUBLIC_URL` | (none) | Where your phone reaches TaskGenie (comma-separated), for the pairing QR code: the address you published the port on (README: On your phone) |
 | `TASKGENIE_WEB_CERT` / `_KEY` | (none) | Serve over HTTPS |
+| `TASKGENIE_TEMPERATURE` | `0.1` | Sampling temperature for every model call (dropped for a model that refuses one) |
+| `TASKGENIE_COMPACT_KEEP_RECENT` | `3` | How many of an agent's latest turns a compaction keeps word for word |
+| `TASKGENIE_DUMP_OVER_BYTES` | `131072` | A tool's reply bigger than this goes to the agent's scratch, with a pointer in its history |
+| `TASKGENIE_MCP_CONFIG` | `./mcp.json` | The MCP servers' configuration (compose mounts it at `/config/mcp.json`) |
+| `TASKGENIE_MCP_CALL_TIMEOUT` | `60` | Seconds an MCP tool call may take |
+| `TASKGENIE_TOKEN_COST_PER_MILLION` | `0` | Price per million tokens, for the cost line in `--stats` (0: not shown) |
+| `TASKGENIE_DATA_DIR` | `.taskgenie` | Sessions, logs and the web token (compose: the `taskgenie-data` volume) |
+| `TASKGENIE_LOG_LEVEL` | `WARNING` | Python logging level |
+| `TASKGENIE_HEADLESS` | `false` | Run without prompts (also `--headless`): questions and blockers end the run |
 
 ## Safety
 
@@ -436,6 +445,19 @@ docker run --rm --user 0 --cap-drop ALL --cap-add SETUID --cap-add SETGID \
 
 CI runs them on Linux (`.github/workflows/ci.yml`), with ruff, mypy and
 pylint.
+
+The image's Python packages are pinned (`docker/constraints.txt`, used while
+building only: agents' own installs aren't held to it). To upgrade them, build
+without it (`--build-arg PIP_CONSTRAINT=`), run the tests, then write the
+tested versions back:
+
+```bash
+docker run --rm --entrypoint pip taskgenie freeze --all \
+  | grep -viE '^(pip|setuptools|wheel|playwright|uv|taskgenie)==' | grep '=='
+```
+
+(An `EXTRA_PIP` package that needs another version of a pinned one fails the
+build: pick a version that fits, or upgrade as above.)
 
 ## Status
 

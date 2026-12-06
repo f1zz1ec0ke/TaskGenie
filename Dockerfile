@@ -62,6 +62,13 @@ RUN if [ "$WITH_NODE" = "true" ]; then \
       && node --version; \
     fi
 
+# The Python packages' versions, as tested: the image builds the same every
+# time (an unpinned rebuild once brought a new HTTP library under the model
+# client). While building only -- an ARG, not an ENV: agents' own installs in
+# a session aren't held to it.
+COPY docker/constraints.txt /usr/local/share/taskgenie/constraints.txt
+ARG PIP_CONSTRAINT=/usr/local/share/taskgenie/constraints.txt
+
 # A real browser for testing web deliverables: Python Playwright (and its
 # pytest plugin) and Chromium (with the system libraries it needs), where
 # every user can run it. Snippets get PLAYWRIGHT_BROWSERS_PATH, so they find

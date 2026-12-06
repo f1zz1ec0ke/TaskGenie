@@ -357,45 +357,49 @@ async def test_a_lead_hears_its_worker_is_waiting_for_it() -> None:
 
     saved_hold = agent_module._HOLD_SECONDS
     agent_module._HOLD_SECONDS = 0.05  # (a wait counts as holding after this)
-    _ceo, mgr, dev = _team()
-    loop = asyncio.get_running_loop()
-    hold: asyncio.Future[Any] = loop.create_future()  # the tester's task
-    busy: asyncio.Future[Any] = loop.create_future()  # another worker's
-    mgr.task_assignments.update({"t-tester": hold, "t-other": busy})  # type: ignore[dict-item]
-    mgr.task_targets.update({"t-tester": dev.id, "t-other": "nobody"})
+    try:
+        _ceo, mgr, dev = _team()
+        loop = asyncio.get_running_loop()
+        hold: asyncio.Future[Any] = loop.create_future()  # the tester's task
+        busy: asyncio.Future[Any] = loop.create_future()  # another worker's
+        mgr.task_assignments.update({"t-tester": hold, "t-other": busy})  # type: ignore[dict-item]
+        mgr.task_targets.update({"t-tester": dev.id, "t-other": "nobody"})
 
-    # While another task is still working, the tester's wait doesn't end it.
-    awaiting = asyncio.ensure_future(mgr._tool_await_results(["t-tester", "t-other"]))
-    waiting = asyncio.ensure_future(dev._tool_wait_for_messages(600))
-    await asyncio.sleep(0.05)
-    assert not awaiting.done(), "returned while another worker was working"
-    from taskgenie.result import RunResult
+        # While another task is still working, the tester's wait doesn't end it.
+        awaiting = asyncio.ensure_future(
+            mgr._tool_await_results(["t-tester", "t-other"])
+        )
+        waiting = asyncio.ensure_future(dev._tool_wait_for_messages(600))
+        await asyncio.sleep(0.05)
+        assert not awaiting.done(), "returned while another worker was working"
+        from taskgenie.result import RunResult
 
-    busy.set_result(RunResult(kind="done", report="fixed"))
-    out = await asyncio.wait_for(awaiting, 2)
-    assert out["t-other"]["status"] == "done", out
-    assert out["t-tester"].get("waiting_for_messages") is True, out
-    assert "message" in out["_note"]["message"] and "Dev" in out["_note"]["message"], (
-        out
-    )
+        busy.set_result(RunResult(kind="done", report="fixed"))
+        out = await asyncio.wait_for(awaiting, 2)
+        assert out["t-other"]["status"] == "done", out
+        assert out["t-tester"].get("waiting_for_messages") is True, out
+        assert (
+            "message" in out["_note"]["message"] and "Dev" in out["_note"]["message"]
+        ), out
 
-    # Told once per wait: awaiting again blocks (no loop of model calls).
-    again = asyncio.ensure_future(mgr._tool_await_results(["t-tester"]))
-    await asyncio.sleep(0.05)
-    assert not again.done(), "the same wait was reported twice"
-    # The tester gets its GO, then waits again: that's news.
-    dev.inbox.append({"from_id": mgr.id, "from_name": mgr.name, "text": "GO"})
-    dev._mail_waiter().set()
-    await asyncio.wait_for(waiting, 2)
-    dev._mail_waiter().clear()
-    dev.inbox.clear()
-    waiting = asyncio.ensure_future(dev._tool_wait_for_messages(600))
-    out = await asyncio.wait_for(again, 2)
-    assert out["t-tester"].get("waiting_for_messages") is True, out
-    waiting.cancel()
-    await asyncio.gather(waiting, return_exceptions=True)
-    hold.cancel()
-    agent_module._HOLD_SECONDS = saved_hold
+        # Told once per wait: awaiting again blocks (no loop of model calls).
+        again = asyncio.ensure_future(mgr._tool_await_results(["t-tester"]))
+        await asyncio.sleep(0.05)
+        assert not again.done(), "the same wait was reported twice"
+        # The tester gets its GO, then waits again: that's news.
+        dev.inbox.append({"from_id": mgr.id, "from_name": mgr.name, "text": "GO"})
+        dev._mail_waiter().set()
+        await asyncio.wait_for(waiting, 2)
+        dev._mail_waiter().clear()
+        dev.inbox.clear()
+        waiting = asyncio.ensure_future(dev._tool_wait_for_messages(600))
+        out = await asyncio.wait_for(again, 2)
+        assert out["t-tester"].get("waiting_for_messages") is True, out
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        hold.cancel()
+    finally:
+        agent_module._HOLD_SECONDS = saved_hold
     print("[a_lead_hears_its_worker_is_waiting_for_it] OK")
 
 

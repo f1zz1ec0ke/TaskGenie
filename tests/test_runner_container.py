@@ -594,7 +594,13 @@ def test_a_run_starts_clean() -> None:
     assert "SigIgn:\t0000000000000000" in r.stdout, r
     assert "/tmp" in r.stdout and "MARK=here" in r.stdout, r
     supervisor_env = r.stdout.rsplit("MARK=here", 1)[1].split()
-    assert "TG_MARK" not in supervisor_env and "LD_PRELOAD" not in supervisor_env, r
+    from tests import RUNNER_AS_ROOT
+
+    if (
+        not RUNNER_AS_ROOT
+    ):  # (a root supervisor's environ isn't readable: checked there)
+        assert "PATH" in supervisor_env, r  # (the read worked)
+        assert "TG_MARK" not in supervisor_env and "LD_PRELOAD" not in supervisor_env, r
     print("[a_run_starts_clean] OK")
 
 
@@ -633,6 +639,54 @@ def test_runs_cant_touch_the_daemon() -> None:
     print("[runs_cant_touch_the_daemon] OK")
 
 
+def test_a_restart_isnt_out_of_memory() -> None:
+    """A runner stopped (or restarted) while snippets ran told every one of
+    them "killed -- most likely out of memory". (A daemon of its own: the
+    tests' one keeps serving.)"""
+    import signal as _signal
+
+    folder = Path(tempfile.mkdtemp())  # (this user's: the daemon runs as it)
+    sock = str(folder / "exec.sock")
+    daemon = subprocess.Popen(
+        [sys.executable, execd.__file__, "serve", "--socket", sock],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        for _ in range(200):
+            if os.path.exists(sock):
+                break
+            time.sleep(0.02)
+        client = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                execd.__file__,
+                "run",
+                "--socket",
+                sock,
+                "--cwd",
+                "/tmp",
+                "--",
+                "sleep",
+                "30",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(1)
+        daemon.send_signal(_signal.SIGTERM)
+        _out, err = client.communicate(timeout=30)
+        assert "the runner was stopped or restarted" in err, err
+        assert "out of memory" not in err, err
+    finally:
+        daemon.kill()
+        daemon.wait()
+    print("[a_restart_isnt_out_of_memory] OK")
+
+
 def main() -> int:
     test_the_runner_runs_and_ends_everything()
     test_nothing_escapes_the_run()
@@ -642,6 +696,7 @@ def main() -> int:
     test_a_run_cant_start_runs()
     test_a_run_cant_stop_its_supervisor()
     test_a_run_starts_clean()
+    test_a_restart_isnt_out_of_memory()
     test_without_a_runner_nothing_runs()
     test_the_runner_refuses_bad_requests()
     test_a_snippet_runs_in_the_runner()

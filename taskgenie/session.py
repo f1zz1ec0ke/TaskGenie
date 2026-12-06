@@ -1089,12 +1089,16 @@ def _take_run_lock(root: Path, make: bool = True) -> int:
 
 
 def _sweep_temps(root: Path) -> None:
-    """Remove the temp files of writes a kill cut short (a save's, a view
-    checkpoint's: tens of MB) -- only with the session's run lock held: no
-    one else is writing there."""
-    for folder in (root, root / AGENTS_DIR):
+    """Remove the temp files of saves a kill cut short -- only with the
+    session's run lock held: no one else is saving. (Not a view
+    checkpoint's: the web UI writes those without the lock, when a session
+    ends -- a Resume right after deleted one being written.)"""
+    for folder, pattern in (
+        (root, f".{Path(STATE_FILE).stem}-*.tmp"),
+        (root / AGENTS_DIR, ".*.tmp"),
+    ):
         try:
-            leftovers = list(folder.glob(".*.tmp"))
+            leftovers = list(folder.glob(pattern))
         except OSError:
             continue
         for f in leftovers:
@@ -1229,7 +1233,9 @@ def _move_entry(src: Path, dst: Path, base: Path) -> None:
         if not stat.S_ISREG(st.st_mode):
             logger.info(f"moving: left out {src} (not a regular file or a link)")
             return
-        temp = f".{parts[-1][:200]}.taskgenie-moving"
+        # (Cut by bytes: 80 CJK characters made a name over 255 bytes.)
+        stem = parts[-1].encode("utf-8")[:180].decode("utf-8", "ignore")
+        temp = f".{stem}.taskgenie-moving"
         _remove_safe(dst.with_name(temp), base)  # (a copy cut short before)
         out = _safe_open(
             dst.with_name(temp), base, os.O_WRONLY | os.O_CREAT | os.O_EXCL

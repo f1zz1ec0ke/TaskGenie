@@ -61,6 +61,17 @@ class _ServerStreamError(Exception):
     """A server error sent inside a stream (`data: {"error": {...}}`: vLLM,
     OpenRouter, LiteLLM): the SDK raises a bare APIError for it."""
 
+    def __init__(self, message: str, *, rate_limited: bool = False) -> None:
+        super().__init__(message)
+        self.rate_limited = rate_limited
+
+
+# Server errors' kinds, as a stream's error event says them (in `type`, or
+# -- OpenRouter -- in `code`).
+_PASSING_KINDS = frozenset(
+    {"server_error", "overloaded_error", "rate_limit_error", "internal_error"}
+)
+
 
 _TRANSIENT: tuple[type[BaseException], ...] = (
     APITimeoutError,
@@ -87,9 +98,23 @@ def _transient_in_stream(exc: APIError) -> bool:
     return (
         number == 429
         or number >= 500
-        or kind
-        in ("server_error", "overloaded_error", "rate_limit_error", "internal_error")
+        or kind in _PASSING_KINDS
+        or str(code).lower() in _PASSING_KINDS
     )
+
+
+def _rate_limited_in_stream(exc: APIError) -> bool:
+    body = exc.body if isinstance(exc.body, dict) else {}
+    code = str(getattr(exc, "code", None) or body.get("code") or "").lower()
+    kind = str(body.get("type") or getattr(exc, "type", "") or "").lower()
+    return code in ("429", "rate_limit_error") or kind == "rate_limit_error"
+
+
+def _too_large(exc: BaseException) -> bool:
+    """A 429 no wait cures: the request alone is over the per-minute limit
+    (OpenAI: "Request too large ... must be reduced")."""
+    text = str(exc).lower()
+    return "request too large" in text or "must be reduced" in text
 
 
 def _retry_after(exc: BaseException) -> float | None:
@@ -154,8 +179,13 @@ def _picture_limit(exc: BaseException) -> int | None:
     return int(m.group(1) or m.group(2)) if m else None
 
 
-# A call that keeps failing while others go through stops after this many.
+# A call the server keeps answering with an error while others go through
+# stops after this many.
 _ALONE_FAILURES = 3
+# How many times a call's retry window may start over after a recovery
+# (each time it fails again): a request that never works -- the server
+# crashing on it, its stream dropping -- still stops.
+_MAX_TROUBLES = 4
 
 
 def _out_of_quota(exc: BaseException) -> bool:
@@ -345,7 +375,6 @@ class _StreamAccumulator:
         # sent two calls at one index (or none) merged them into one.
         self._by_id: dict[str, int] = {}
         self._current: dict[int, int] = {}
-        self.started = False  # (a chunk came: the server was answering)
         self.finish_reason: str | None = None
         self.prompt_tokens = 0
         self.completion_tokens = 0
@@ -361,7 +390,6 @@ class _StreamAccumulator:
                 logger.warning("live delta consumer raised", exc_info=True)
 
     def feed(self, chunk: Any) -> None:
-        self.started = True
         usage = getattr(chunk, "usage", None)
         if usage is not None:
             self.prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
@@ -965,6 +993,8 @@ class LMStudioClient:
         # slot, keeping their place in line.
         deadline: float | None = None
         trouble_since = 0.0  # when this call's current run of trouble began
+        troubles = 0  # the runs of trouble this call has failed in
+        rate_deadline: float | None = None
         rate_limited = 0
         probe = object()
         attempt = 0
@@ -973,28 +1003,37 @@ class LMStudioClient:
         fitted = False
         call_started = time.monotonic()
         pictures = has_pictures(messages)
-        progress: list[bool] = []
+        progress: list[bool] = []  # (this call's stream had started)
 
-        def new_trouble() -> float:
-            """The deadline, counted from this trouble -- unless the server
-            answered since this call's trouble began (others' calls went
-            through, or this one's stream had started): then that was over,
-            and this is new trouble. (Kept, a blip after a recovery gave up
-            calls that had waited out the first outage -- some without
-            sending anything.)"""
-            nonlocal deadline, trouble_since
+        def out_of_time(failed: bool) -> bool:
+            """Whether this call gives up: past its deadline, counted from
+            this trouble -- unless the server answered since this call's
+            trouble began (others' calls went through, or this one's stream
+            had started): then that was over, and this is new trouble. (Kept, a blip after a recovery gave up
+            calls that had waited out the first outage.) A call that fails
+            in _MAX_TROUBLES runs of trouble gives up: a request that never
+            works stops."""
+            nonlocal deadline, trouble_since, troubles
             now = time.monotonic()
             recovered = progress or self.endpoint.last_success > trouble_since
             if deadline is None or recovered:
                 deadline = now + CONFIG.llm_retry_seconds
                 trouble_since = now
                 progress.clear()
-            return deadline
+                if failed:
+                    troubles += 1
+            return troubles > _MAX_TROUBLES or now >= deadline
+
+        def answered() -> None:
+            # The probe's stream started: the server is back -- for every
+            # waiting call now, not when this reply ends (a long reply ran
+            # out the others' windows while they were held back).
+            self.endpoint.succeeded(probe)
 
         while True:
             wait = self.endpoint.wait_for(probe)
             if wait:
-                if time.monotonic() >= new_trouble():
+                if out_of_time(failed=False):
                     raise self.endpoint.give_up()
                 await asyncio.sleep(wait)
                 continue
@@ -1011,7 +1050,9 @@ class LMStudioClient:
                     ) - ticket.enqueued_at
                     if stream:
                         assert on_delta is not None
-                        result = await self._stream(kwargs, on_delta, progress)
+                        result = await self._stream(
+                            kwargs, on_delta, progress, answered
+                        )
                     else:
                         client = await self._loop_client()
                         resp = await client.chat.completions.create(**kwargs)
@@ -1045,31 +1086,37 @@ class LMStudioClient:
                     # being down (chat() goes again without it).
                     self.endpoint.release(probe)
                     raise
-                if _out_of_quota(e):
+                if _out_of_quota(e) or _too_large(e):
                     self.endpoint.release(probe)
-                    raise  # no waiting makes a quota come back
-                if isinstance(e, RateLimitError):
+                    raise  # no waiting makes a quota come back, or a request smaller
+                if isinstance(e, RateLimitError) or getattr(e, "rate_limited", False):
                     # Too many requests: this call waits (as long as the
-                    # server asks), others go on -- it's no outage, and not
-                    # this request's fault: retried for the whole window.
+                    # server asks), others go on -- it's no outage. Its own
+                    # window, from its first 429: others' calls going
+                    # through mustn't keep it waiting forever.
                     self.endpoint.release(probe)
                     rate_limited += 1
-                    if time.monotonic() >= new_trouble():
+                    now = time.monotonic()
+                    if rate_deadline is None:
+                        rate_deadline = now + CONFIG.llm_retry_seconds
+                    if now >= rate_deadline:
                         raise
                     delay = _retry_after(e)
                     if delay is None:
-                        delay = min(2.0**rate_limited, 30.0)
-                    delay = min(delay, 60.0, max(0.0, deadline - time.monotonic()))
+                        delay = 2.0 ** min(rate_limited, 5)
+                    delay = min(max(delay, 1.0), 60.0, max(0.0, rate_deadline - now))
                     logger.warning("rate limited: retrying in %.0fs", delay)
                     await asyncio.sleep(delay)
                     continue
-                # It failed while others' calls went through (since this one
-                # began, or last failed): it's this request ("failed to parse
-                # input", a connection only it loses), not the server. It
+                # The server answered with an error while others' calls went
+                # through (since this one began, or last failed): it's this
+                # request ("failed to parse input"), not the server. It
                 # doesn't mark the server down for everyone, and it stops
-                # after a few tries -- the deadline starts over after a
-                # recovery, so this is what ends a request that never works.
-                if self.endpoint.last_success > (failed_at or call_started):
+                # after a few tries. (Not a dropped connection: a crash
+                # drops every call at once -- that's the outage below.)
+                if isinstance(e, (APIStatusError, _ServerStreamError)) and (
+                    self.endpoint.last_success > (failed_at or call_started)
+                ):
                     alone += 1
                     self.endpoint.release(probe)
                     if alone >= _ALONE_FAILURES:
@@ -1084,7 +1131,7 @@ class LMStudioClient:
                 logger.warning(
                     "LLM call failed (attempt %d): %s: %s", attempt, type(e).__name__, e
                 )
-                if time.monotonic() >= new_trouble():
+                if out_of_time(failed=True):
                     raise
             except BaseException:
                 self.endpoint.release(probe)
@@ -1099,6 +1146,7 @@ class LMStudioClient:
         kwargs: dict[str, Any],
         on_delta: DeltaCallback,
         progress: list[bool] | None = None,
+        on_first: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         acc = _StreamAccumulator(on_delta)
         # A retry after a mid-stream failure must not leave the previous
@@ -1124,11 +1172,16 @@ class LMStudioClient:
             async for chunk in stream:
                 if progress is not None and not progress:
                     progress.append(True)
+                    if on_first is not None:
+                        on_first()
                 acc.feed(chunk)
         except APIError as e:
             if not _transient_in_stream(e):
                 raise
-            raise _ServerStreamError(f"the server's error mid-stream: {e}") from e
+            raise _ServerStreamError(
+                f"the server's error mid-stream: {e}",
+                rate_limited=_rate_limited_in_stream(e),
+            ) from e
         finally:
             close = getattr(stream, "close", None)
             if close is not None:

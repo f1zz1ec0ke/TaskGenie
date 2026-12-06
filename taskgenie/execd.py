@@ -110,8 +110,8 @@ def _become_subreaper() -> None:
         raise OSError(err, f"prctl(PR_SET_CHILD_SUBREAPER): {os.strerror(err)}")
 
 
-def _processes() -> dict[int, tuple[int, str]]:
-    """Every process: pid -> (parent pid, state)."""
+def _processes() -> dict[int, tuple[int, str, int]]:
+    """Every process: pid -> (parent pid, state, start time)."""
     out = {}
     for entry in os.scandir("/proc"):
         if not entry.name.isdigit():
@@ -119,19 +119,47 @@ def _processes() -> dict[int, tuple[int, str]]:
         try:
             with open(f"/proc/{entry.name}/stat", "rb") as f:
                 fields = f.read().rsplit(b")", 1)[1].split()
-            out[int(entry.name)] = (int(fields[1]), fields[0].decode())
+            out[int(entry.name)] = (int(fields[1]), fields[0].decode(), int(fields[19]))
         except (OSError, IndexError, ValueError):
             continue  # gone meanwhile
     return out
 
 
+def _start_time(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            return int(f.read().rsplit(b")", 1)[1].split()[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _kill(pid: int, start: int | None, sig: int) -> bool:
+    """Signal `pid` if it's still the process a scan saw (same start time):
+    a pid freed and reused meanwhile -- by anything here, the daemon's own
+    threads included: this runs as root -- is left alone. (Through a pidfd:
+    checked, then signalled, it can't change in between.)"""
+    try:
+        fd = os.pidfd_open(pid)
+    except OSError:
+        return False  # gone (or a thread, not a process)
+    try:
+        if start is not None and _start_time(pid) != start:
+            return False
+        signal.pidfd_send_signal(fd, sig)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def _descendants(
-    root: int, table: dict[int, tuple[int, str]] | None = None
+    root: int, table: dict[int, tuple[int, str, int]] | None = None
 ) -> set[int]:
     """The live (not yet exited) processes descended from `root`."""
     table = _processes() if table is None else table
     children: dict[int, list[int]] = {}
-    for pid, (ppid, _state) in table.items():
+    for pid, (ppid, _state, _start) in table.items():
         children.setdefault(ppid, []).append(pid)
     found: set[int] = set()
     todo = list(children.get(root, []))
@@ -141,7 +169,7 @@ def _descendants(
             continue
         found.add(pid)
         todo.extend(children.get(pid, []))
-    return {p for p in found if table.get(p, (0, "Z"))[1] != "Z"}
+    return {p for p in found if table.get(p, (0, "Z", 0))[1] != "Z"}
 
 
 def _parent(pid: int) -> int | None:
@@ -156,17 +184,17 @@ def _descends_from(pid: int, ancestor: int) -> bool:
     """Whether `pid` is `ancestor` or below it. A pid that's gone counts as
     below (a caller that vanished: refused rather than trusted)."""
     seen = 0
-    while pid > 1 and seen < 4096:
+    while pid > 1:
         if pid == ancestor:
             return True
         parent = _parent(pid)
-        if parent is None:
-            return True
+        if parent is None or seen > 65536:
+            return True  # (gone; or deeper than any real chain: refused)
         pid, seen = parent, seen + 1
     return pid == ancestor
 
 
-def _kill_trees(roots: list[int], table: dict[int, tuple[int, str]]) -> None:
+def _kill_trees(roots: list[int], table: dict[int, tuple[int, str, int]]) -> None:
     """SIGKILL every process in the trees under `roots`, stopped first so
     none of them can start another meanwhile."""
     tree: set[int] = set()
@@ -174,10 +202,7 @@ def _kill_trees(roots: list[int], table: dict[int, tuple[int, str]]) -> None:
         tree |= {root} | _descendants(root, table)
     for sig in (signal.SIGSTOP, signal.SIGKILL):
         for pid in tree:
-            try:
-                os.kill(pid, sig)
-            except OSError:
-                pass
+            _kill(pid, table.get(pid, (0, "", None))[2], sig)
 
 
 def _reap() -> list[tuple[int, int]]:
@@ -207,28 +232,37 @@ def _package_of(target: str) -> str | None:
 
 
 @functools.cache
-def _global_node_packages() -> tuple[Path, tuple[tuple[str, str, str], ...]]:
-    """The global Node packages' folder (`npm root -g`), and their commands:
-    (name, link target relative to the bin folder, package) -- looked up
-    once."""
-    # The image's global folder -- not the session's: the run's environment
-    # (this runs in its supervisor) points npm's prefix at the session.
+def _node_root() -> str | None:
+    """The image's global Node packages' folder (`npm root -g`), looked up
+    once by the daemon and handed to each run's `start` (a Node start-up per
+    run otherwise: ~120 ms). None without npm."""
+    # The image's global folder -- not a session's: a run's environment points
+    # npm's prefix at the session.
     env = {
         k: v for k, v in os.environ.items() if not k.lower().startswith("npm_config_")
     }
     try:
-        root = Path(
-            subprocess.run(
-                ["npm", "root", "-g"],
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=True,
-                env=env,
-            ).stdout.strip()
-        )
+        root = subprocess.run(
+            ["npm", "root", "-g"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+            env=env,
+        ).stdout.strip()
     except (OSError, subprocess.SubprocessError):
+        return None
+    return root or None
+
+
+def _global_node_packages(
+    node_root: str | None,
+) -> tuple[Path, tuple[tuple[str, str, str], ...]]:
+    """The global Node packages' folder and their commands: (name, link
+    target relative to the bin folder, package)."""
+    if not node_root:
         return Path(), ()
+    root = Path(node_root)
     bin_dir = root.parent.parent / "bin"
     commands = []
     if bin_dir.is_dir():
@@ -243,7 +277,7 @@ def _global_node_packages() -> tuple[Path, tuple[tuple[str, str, str], ...]]:
     return root, tuple(commands)
 
 
-def _link_node_globals(prefix: Path) -> None:
+def _link_node_globals(prefix: Path, node_root: str | None) -> None:
     """Make the image's global Node packages a session's own global ones, as
     links: its npm folder (`npm_config_prefix`: what `npm -g` installs into)
     gets lib/node_modules/<package> -> the image's package, and bin/<command>
@@ -252,7 +286,7 @@ def _link_node_globals(prefix: Path) -> None:
     PATH: without these, `npx tsc` runs whatever registry package is called
     "tsc"), and `npm -g` can replace them -- a command linked from outside
     a package (a link straight to the image's) made npm refuse (EEXIST)."""
-    root, commands = _global_node_packages()
+    root, commands = _global_node_packages(node_root)
     if not commands:
         return
     modules = prefix / "lib" / "node_modules"
@@ -270,16 +304,18 @@ def _link_node_globals(prefix: Path) -> None:
             continue
 
 
-def _prepare_home(home: str) -> None:
+def _prepare_home(home: str, node_root: str | None) -> None:
     for sub in HOME_DIRS:
         Path(home, sub).mkdir(parents=True, exist_ok=True)
-    _link_node_globals(Path(home, ".npm-global"))
+    _link_node_globals(Path(home, ".npm-global"), node_root)
 
 
 # -- the run's first step (as the run's user) ----------------------------------------
 
 
-def start(cwd: str, home: str | None, argv: list[str]) -> int:
+def start(
+    cwd: str, home: str | None, argv: list[str], node_root: str | None = None
+) -> int:
     """Prepare the home, go to `cwd` and become `argv` -- as the run's user
     (the supervisor, root, never touches a folder agents' code can change)."""
     try:
@@ -291,7 +327,7 @@ def start(cwd: str, home: str | None, argv: list[str]) -> int:
         pass
     try:
         if home:
-            _prepare_home(home)
+            _prepare_home(home, node_root)
         os.makedirs(cwd, exist_ok=True)
         os.chdir(cwd)
         # Python ignores these; a program it execs would inherit that (`yes |
@@ -321,7 +357,12 @@ def _read_env(env_fd: int) -> dict[str, str]:
 
 
 def supervise(
-    status_fd: int, env_fd: int, cwd: str, home: str | None, argv: list[str]
+    status_fd: int,
+    env_fd: int,
+    cwd: str,
+    home: str | None,
+    argv: list[str],
+    node_root: str | None = None,
 ) -> int:
     """Run `argv` and end everything it starts; report on `status_fd`."""
     _become_subreaper()
@@ -332,6 +373,8 @@ def supervise(
     stage = [sys.executable, "-I", os.path.abspath(__file__), "start", "--cwd", cwd]
     if home:
         stage += ["--home", home]
+        if node_root:
+            stage += ["--node-root", node_root]
     user: dict[str, Any] = (
         {"user": RUN_AS_UID, "group": RUN_AS_GID, "extra_groups": []}
         if os.geteuid() == 0
@@ -364,15 +407,13 @@ def supervise(
         time.sleep(0.05)
     stopped: set[int] = set()
     for _ in range(200):  # until a pass finds nothing (a fork loop races us)
-        live = _descendants(me)
+        table = _processes()
+        live = _descendants(me, table)
         if not live:
             break
         for pid in live:
-            try:
-                os.kill(pid, signal.SIGKILL)
+            if _kill(pid, table[pid][2], signal.SIGKILL):
                 stopped.add(pid)
-            except OSError:
-                pass
         time.sleep(0.01)
         _reap()
     if proc is not None and code is None:
@@ -384,6 +425,9 @@ def supervise(
     report = {
         "exit": code if code is not None else -signal.SIGKILL,
         "stopped": len(stopped),
+        # Ended by the runner (it was stopped or restarted, or the call
+        # went), not by the kernel: not "out of memory".
+        "interrupted": stop.is_set(),
     }
     try:
         os.write(status_fd, (json.dumps(report) + "\n").encode())
@@ -517,7 +561,7 @@ class _Daemon:
                     table = _processes()
                     strays = [
                         pid
-                        for pid, (ppid, _state) in table.items()
+                        for pid, (ppid, _state, _start) in table.items()
                         if ppid == me and pid not in mine
                     ]
                     _kill_trees(strays, table)
@@ -598,6 +642,8 @@ class _Daemon:
         ]
         if request.get("home"):
             argv += ["--home", request["home"]]
+            if node_root := _node_root():
+                argv += ["--node-root", node_root]
         argv += ["--", *request["argv"]]
         try:
             try:
@@ -670,6 +716,7 @@ class _Daemon:
             {
                 "exit": int(result.get("exit", -signal.SIGKILL)),
                 "stopped": int(result.get("stopped", 0)),
+                "interrupted": bool(result.get("interrupted", False)),
             },
         )
 
@@ -740,6 +787,10 @@ _STOPPED_NOTE = (
     "they were stopped -- whatever a snippet starts ends with it (a server for a "
     "test goes in the same snippet as the test)]\n"
 )
+_INTERRUPTED_NOTE = (
+    "[taskgenie: stopped -- the runner was stopped or restarted while it ran; run "
+    "it again]\n"
+)
 _KILLED_NOTE = (
     "[taskgenie: killed (SIGKILL) -- most likely out of memory: all agents' code "
     "together has the runner's memory limit. Use less at once (smaller batches, "
@@ -773,7 +824,9 @@ def run(path: str, cwd: str, argv: list[str], home: str | None = None) -> int:
                 if reply.get("stopped"):
                     print(_STOPPED_NOTE.format(n=reply["stopped"]), file=sys.stderr)
                 code = int(reply["exit"])
-                if code == -signal.SIGKILL:
+                if reply.get("interrupted"):
+                    print(_INTERRUPTED_NOTE, file=sys.stderr)
+                elif code == -signal.SIGKILL:
                     print(_KILLED_NOTE, file=sys.stderr)
                 if code < 0:  # killed by a signal: so is this
                     sys.stderr.flush()
@@ -802,10 +855,12 @@ def main(args: list[str] | None = None) -> int:
     sup.add_argument("--env-fd", type=int, required=True)
     sup.add_argument("--cwd", required=True)
     sup.add_argument("--home")
+    sup.add_argument("--node-root")
     sup.add_argument("argv", nargs=argparse.REMAINDER)
     first = sub.add_parser("start", help="(the supervisor's: become the run)")
     first.add_argument("--cwd", required=True)
     first.add_argument("--home")
+    first.add_argument("--node-root")
     first.add_argument("argv", nargs=argparse.REMAINDER)
     client = sub.add_parser("run", help="run a command in the runner")
     client.add_argument("--socket", required=True)
@@ -825,9 +880,9 @@ def main(args: list[str] | None = None) -> int:
     if not argv:
         parser.error(f"{ns.mode}: nothing to run (... -- argv)")
     if ns.mode == "supervise":
-        return supervise(ns.status_fd, ns.env_fd, ns.cwd, ns.home, argv)
+        return supervise(ns.status_fd, ns.env_fd, ns.cwd, ns.home, argv, ns.node_root)
     if ns.mode == "start":
-        return start(ns.cwd, ns.home, argv)
+        return start(ns.cwd, ns.home, argv, ns.node_root)
     return run(ns.socket, ns.cwd, argv, ns.home)
 
 

@@ -1292,7 +1292,15 @@ class Agent:
             return False
         for aid in self._awaiting:
             other = self.org.agents.get(aid)
-            if other is not None and other.status != "fired" and other._busy():
+            # Its own team only: its manager is busy too -- awaiting this
+            # very agent -- and a worker that told it "waiting for GO" was
+            # never reported.
+            if (
+                other is not None
+                and self._is_ancestor_of(other)
+                and other.status != "fired"
+                and other._busy()
+            ):
                 return False
         return all(t.done() for t in self.task_assignments.values())
 
@@ -1308,8 +1316,12 @@ class Agent:
         reported once, so an await right after doesn't return again."""
         agents = [self.org.agents.get(self.task_targets.get(h, "")) for h in handles]
         team = [a for a in agents if a is not None]
-        if len(team) != len(agents) or not all(a._holding() for a in team):
+        if len(team) != len(agents) or not all(a._in_mail_wait for a in team):
             return [], 0.0
+        if not all(a._holding() for a in team):
+            # Waiting on their own team: nothing wakes this agent when that
+            # ends -- it looks again.
+            return [], 2.0
         if all(self._mail_waits_reported.get(a.id) == a._mail_waits for a in team):
             return [], 0.0
         held = min(time.monotonic() - a._mail_wait_since for a in team)

@@ -1432,6 +1432,18 @@ _NOT_EXPORTED_DIRS = _UNLISTED_DIRS - {".git", ".hg", ".svn"}
 SKIPPED_NOTE = "TASKGENIE_SKIPPED.txt"
 
 
+class ExportTooLarge(ValueError):
+    """An export past its size limit (the web UI's 413: nothing else is)."""
+
+
+def _shown_name(name: str) -> str:
+    """A file name as text that can be written anywhere: one that isn't
+    UTF-8 (agents' code made it -- an unzipped latin-1 archive) has its bad
+    bytes as U+FFFD. (As it was, a zip couldn't hold it -- the whole export
+    failed -- and the web UI froze on it.)"""
+    return name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
 def zip_workspace(base: Path, limit: int, out: IO[bytes]) -> None:
     """The project dir as a zip, written to `out`, without following links
     out of it. Each file is opened like an agent's read (`_safe_open`): a
@@ -1439,7 +1451,7 @@ def zip_workspace(base: Path, limit: int, out: IO[bytes]) -> None:
     saw it -- is left out, never followed or waited on; so are dependency
     and cache folders (node_modules, .venv...). What was left out is listed
     in the zip (TASKGENIE_SKIPPED.txt). Raises FileNotFoundError if it
-    doesn't exist, ValueError past `limit` bytes of files."""
+    doesn't exist, ExportTooLarge past `limit` bytes of files."""
     if not base.exists():
         raise FileNotFoundError("the project directory doesn't exist yet")
     total = 0
@@ -1463,9 +1475,11 @@ def zip_workspace(base: Path, limit: int, out: IO[bytes]) -> None:
                 st = os.fstat(fd)
                 total += st.st_size
                 if total > limit:
-                    raise ValueError(f"the project is over {limit // (1024 * 1024)} MB")
+                    raise ExportTooLarge(
+                        f"the project is over {limit // (1024 * 1024)} MB"
+                    )
                 info = zipfile.ZipInfo(
-                    (Path(base.name) / full.relative_to(base)).as_posix(),
+                    _shown_name((Path(base.name) / full.relative_to(base)).as_posix()),
                     date_time=_zip_time(st.st_mtime),
                 )
                 info.compress_type = zipfile.ZIP_DEFLATED

@@ -522,12 +522,12 @@ def test_npx_finds_the_global_commands() -> None:
     )
     assert execd._package_of("../lib/python3/x") is None
     saved = execd._global_node_packages
-    execd._global_node_packages = lambda: (root, commands)  # type: ignore[assignment]
+    execd._global_node_packages = lambda _root: (root, commands)  # type: ignore[assignment]
     try:
         prefix = Path(tempfile.mkdtemp()) / ".npm-global"
         (prefix / "bin").mkdir(parents=True)
         (prefix / "bin" / "own").write_text("installed by the session")
-        execd._link_node_globals(prefix)
+        execd._link_node_globals(prefix, str(root))
         assert (prefix / "lib" / "node_modules" / "typescript").resolve() == (
             root / "typescript"
         ).resolve()

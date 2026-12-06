@@ -4,7 +4,7 @@
 // messages; this module folds them into `store`. Components re-render on
 // `store.version` changes (batched per animation frame).
 
-import { storageGet, storageSet } from "./util.js";
+import { storageGet, storageSet, enc } from "./util.js";
 
 const LOG_CAP = 2000;
 const CHAT_CAP = 500;
@@ -106,7 +106,7 @@ export function sessionRunning() {
 /** `session=<id>` for REST calls: the replayed session, or the one shown. */
 export function sessionQuery() {
   const sid = store.replay?.sid || store.session?.session_id;
-  return sid ? `session=${encodeURIComponent(sid)}` : "";
+  return sid ? `session=${enc(sid)}` : "";
 }
 
 // The agent whose details and live tokens this tab receives: only one the
@@ -185,7 +185,7 @@ class Socket {
     const proto = location.protocol === "https:" ? "wss" : "ws";
     // A tab pinned to a session reconnects straight to it (not via the
     // newest session, which would reset the tab and replay its alerts).
-    const pin = store.pinned ? `?session=${encodeURIComponent(store.pinned)}` : "";
+    const pin = store.pinned ? `?session=${enc(store.pinned)}` : "";
     const ws = new WebSocket(`${proto}://${location.host}/ws${pin}`);
     this.ws = ws;
     ws.onopen = () => {
@@ -496,7 +496,7 @@ async function loadReplayDetail(id) {
   const { sid, until } = store.replay;
   try {
     // fields=detail: not its saved history (History fetches that once).
-    const detail = await api(`/api/agents/${encodeURIComponent(id)}?session=${encodeURIComponent(sid)}&until=${until}&fields=detail`);
+    const detail = await api(`/api/agents/${enc(id)}?session=${enc(sid)}&until=${until}&fields=detail`);
     update((s) => {
       if (s.selected === id && s.replay?.sid === sid && s.replay.until === until) s.detail = detail;
     });
@@ -535,7 +535,7 @@ export async function openReplay(sid, until) {
   const seq = ++replaySeq;
   try {
     const q = until === undefined ? "" : `?until=${until}`;
-    const data = await api(`/api/sessions/${encodeURIComponent(sid)}/view${q}`);
+    const data = await api(`/api/sessions/${enc(sid)}/view${q}`);
     if (seq !== replaySeq) return false;
     // Stop the live inspector stream: the replay has its own agent details.
     update((s) => {

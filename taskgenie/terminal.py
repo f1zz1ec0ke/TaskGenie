@@ -338,6 +338,13 @@ def print_artifacts(
 
 
 def print_status_tree(console: Console, ceo: Any) -> None:
+    console.print(status_tree(ceo))
+
+
+def status_tree(ceo: Any) -> Panel:
+    """The team as a tree (built where the agents live: their session's
+    loop)."""
+
     def label(agent: Any) -> Text:
         text = Text(clean(agent.name), style="bold")
         text.append(f"  {agent.role_type}/{agent.status}", style="dim")
@@ -350,4 +357,4 @@ def print_status_tree(console: Console, ceo: Any) -> None:
             walk(node.add(label(child)), child)
 
     walk(tree, ceo)
-    console.print(Panel(tree, title="Current hierarchy", border_style="cyan"))
+    return Panel(tree, title="Current hierarchy", border_style="cyan")

@@ -88,6 +88,15 @@ export function fmtBytes(n) {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
+// encodeURIComponent, but never throwing: it throws on a lone surrogate
+// (a file name that isn't UTF-8), and thrown during a render, nothing on the
+// page rendered again until a reload.
+export function enc(text) {
+  const s = String(text ?? "");
+  const well = typeof s.toWellFormed === "function" ? s.toWellFormed() : s.replace(/[\uD800-\uDFFF]/g, "\uFFFD");
+  return encodeURIComponent(well);
+}
+
 export function clip(text, n) {
   text = String(text ?? "");
   return text.length <= n ? text : text.slice(0, n - 1) + "…";

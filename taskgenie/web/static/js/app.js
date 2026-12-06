@@ -10,8 +10,21 @@ import {
   watchSession,
 } from "./store.js";
 import {
-  PHASE, ROLE_LABEL, STATUS, ago, clip, fmtBytes, fmtCount, fmtDateTime, fmtDuration, fmtTime,
-  isTyping, prettyArgs, statusLabel, storageSet,
+  PHASE,
+  ROLE_LABEL,
+  STATUS,
+  ago,
+  clip,
+  fmtBytes,
+  fmtCount,
+  fmtDateTime,
+  fmtDuration,
+  fmtTime,
+  isTyping,
+  prettyArgs,
+  statusLabel,
+  storageSet,
+  enc,
 } from "./util.js";
 
 // Re-render on store changes. Subscribing happens after the first render, so
@@ -737,7 +750,7 @@ function useAgentFull(agent, fields = "") {
       return;
     }
     const q = [sq, fields ? `fields=${fields}` : ""].filter(Boolean).join("&");
-    api(`/api/agents/${encodeURIComponent(id)}${q ? `?${q}` : ""}`).then((d) => {
+    api(`/api/agents/${enc(id)}${q ? `?${q}` : ""}`).then((d) => {
       agentCache.set(key, { at: Date.now(), data: d });
       while (agentCache.size > 20) agentCache.delete(agentCache.keys().next().value);
       // Another agent selected meanwhile: this one's data mustn't show.
@@ -784,8 +797,8 @@ function Picture({ aid, part }) {
   const [url, setUrl] = useState(null);
   const [err, setErr] = useState(null);
   const show = () => {
-    const q = [sessionQuery(), `id=${encodeURIComponent(part.id || "")}`].filter(Boolean).join("&");
-    api(`/api/agents/${encodeURIComponent(aid)}/picture?${q}`).then(
+    const q = [sessionQuery(), `id=${enc(part.id || "")}`].filter(Boolean).join("&");
+    api(`/api/agents/${enc(aid)}/picture?${q}`).then(
       (d) => (PICTURE_URL.test(d.url || "") ? setUrl(d.url) : setErr("not a picture")),
       (e) => setErr(e.message),
     );
@@ -1259,7 +1272,7 @@ function FilesView() {
     if (!sel) return setPreview(null);
     // Refreshing the same file (it was written): keep showing it meanwhile.
     setPreview((p) => (p && p.path === sel ? p : { loading: true }));
-    api(`/api/workspace/file?path=${encodeURIComponent(sel)}&${q}`).then(
+    api(`/api/workspace/file?path=${enc(sel)}&${q}`).then(
       (d) => selected.current === sel && setPreview(d),
       (e) => selected.current === sel && setPreview({ error: e.message }),
     );
@@ -1286,7 +1299,7 @@ function FilesView() {
       ${!sel && html`<${Empty} title="Pick a file">Every file shows which agent wrote it. Files written by running code (exec_workspace) have no writer recorded.</${Empty}>`}
       ${sel && html`<div class="row between preview-head"><button class="icon-btn only-sm" aria-label="Back" onClick=${() => setSel(null)}><${Icon} name="back" /></button>
         <span class="mono small">${sel}</span>
-        <a class="btn small" href=${`/api/workspace/download?path=${encodeURIComponent(sel)}&${q}`} download><${Icon} name="download" />Download</a></div>`}
+        <a class="btn small" href=${`/api/workspace/download?path=${enc(sel)}&${q}`} download><${Icon} name="download" />Download</a></div>`}
       ${file?.writes?.length > 0 && html`<div class="writes small">${file.writes.map((w) => html`<span class="write"><a href="#" onClick=${(e) => { e.preventDefault(); selectAgent(w.agent_id); }}>${w.agent_name}</a> ${w.tool}${w.mode ? ` (${w.mode})` : ""} · ${fmtTime(w.ts)}</span>`)}</div>`}
       ${preview?.loading && html`<p class="muted">Loading…</p>`}
       ${preview?.error && html`<p class="error">${preview.error}</p>`}
@@ -1394,7 +1407,7 @@ function StatsView() {
   usePoll(async (stopped) => {
     if (!sid) return;
     try {
-      const d = await api(`/api/stats?session=${encodeURIComponent(sid)}`);
+      const d = await api(`/api/stats?session=${enc(sid)}`);
       if (!stopped()) { setStats(d); setErr(null); }
     } catch (e) {
       if (!stopped()) setErr(e.message);

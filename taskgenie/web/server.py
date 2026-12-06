@@ -29,6 +29,7 @@ import socket
 import ssl
 import stat
 import tempfile
+import time
 import webbrowser
 from pathlib import Path
 from typing import Any
@@ -45,8 +46,10 @@ from taskgenie.runner import ActiveSession
 from taskgenie.session import Session
 from taskgenie.tools.work import (
     _UNLISTED_DIRS,
+    ExportTooLarge,
     _safe_open,
     _safe_path,
+    _shown_name,
     walk_files,
     zip_workspace,
 )
@@ -348,19 +351,27 @@ class WebApp:
         if active is not None and agent is not None:
             vm = self.hub.view(active.session_id)
             detail = (vm.agent_detail(aid) if vm is not None else None) or {}
-            # Copies: the agent works on its session's thread meanwhile.
-            detail.update(
-                live=True,
-                system_prompt=agent.system_prompt,
-                messages=_picture_placeholders(list(agent.messages))
-                if with_history
-                else [],
-                compaction_stats=dict(agent.compaction_stats),
-                inbox=list(agent.inbox),
-                model=agent._model_override() or CONFIG.model or "(auto)",
-                status=agent.status,
-            )
-            return web.json_response(detail, dumps=_dumps)
+
+            def snapshot() -> dict[str, Any]:
+                # On the session's loop (AGENTS.md: agents are reached with
+                # active.call): copies, taken between its steps.
+                return {
+                    "system_prompt": agent.system_prompt,
+                    "messages": list(agent.messages) if with_history else [],
+                    "compaction_stats": dict(agent.compaction_stats),
+                    "inbox": list(agent.inbox),
+                    "model": agent._model_override() or CONFIG.model or "(auto)",
+                    "status": agent.status,
+                }
+
+            try:
+                live = await active.call(snapshot)
+            except RuntimeError:
+                live = None  # (it ended just now: as saved, below)
+            if live is not None:
+                live["messages"] = _picture_placeholders(live["messages"])
+                detail.update(live=True, **live)
+                return web.json_response(detail, dumps=_dumps)
         session = await self._session(sid)
         saved = await asyncio.to_thread(
             lambda: session.load_agent(aid, history=with_history)
@@ -524,7 +535,14 @@ class WebApp:
         base = await self._project_dir(request)
         # Written to a file and streamed: built in memory, an export held
         # up to EXPORT_LIMIT per request in the process every session uses.
-        path = await asyncio.to_thread(_zip_dir, base)
+        build = asyncio.ensure_future(asyncio.to_thread(_zip_dir, base))
+        try:
+            path = await asyncio.shield(build)
+        except asyncio.CancelledError:
+            # (The browser went.) The thread finishes the zip: it's deleted
+            # then, not left in the data dir (up to EXPORT_LIMIT each).
+            build.add_done_callback(_drop_export)
+            raise
         try:
             response = web.StreamResponse(
                 headers={
@@ -613,9 +631,14 @@ def _list_files(base: Path) -> tuple[list[dict[str, Any]], bool, list[str]]:
             st = full.lstat()
         except OSError:
             continue
+        rel = full.relative_to(base).as_posix()
+        shown = _shown_name(rel)
         out.append(
             {
-                "path": full.relative_to(base).as_posix(),
+                # (Not UTF-8: listed with U+FFFD; it can't be opened by that
+                # name -- said so, rather than the page failing on it.)
+                "path": shown,
+                **({"bad_name": True} if shown != rel else {}),
                 "size": st.st_size,
                 "mtime": st.st_mtime,
                 "symlink": stat.S_ISLNK(st.st_mode),
@@ -677,11 +700,24 @@ def _picture_placeholders(messages: list[dict[str, Any]]) -> list[dict[str, Any]
     return out
 
 
+def _drop_export(done: asyncio.Future[Path]) -> None:
+    if not done.cancelled() and done.exception() is None:
+        done.result().unlink(missing_ok=True)
+
+
 def _zip_dir(base: Path) -> Path:
     """The export, in a file under the data dir (its caller streams and
     deletes it). Not the system temp: in the container that's memory."""
     folder = Path(CONFIG.data_dir).resolve() / "exports"
     folder.mkdir(parents=True, exist_ok=True)
+    # Exports a crash (or a kill) left behind: an hour old is no one's.
+    cutoff = time.time() - 3600
+    for old in folder.glob("*.zip"):
+        try:
+            if old.stat().st_mtime < cutoff:
+                old.unlink()
+        except OSError:
+            pass
     fd, name = tempfile.mkstemp(dir=folder, suffix=".zip")
     path = Path(name)
     try:
@@ -691,7 +727,7 @@ def _zip_dir(base: Path) -> Path:
     except FileNotFoundError as e:
         path.unlink(missing_ok=True)
         raise web.HTTPNotFound(text=str(e)) from e
-    except ValueError as e:
+    except ExportTooLarge as e:
         path.unlink(missing_ok=True)
         raise web.HTTPRequestEntityTooLarge(
             max_size=EXPORT_LIMIT, actual_size=EXPORT_LIMIT + 1, text=str(e)

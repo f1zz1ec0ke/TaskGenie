@@ -242,6 +242,8 @@ def _wire_terminal(
         if action == "open":
             terminal.print_prompt(console, prompt, url, session_label=label(prompt))
 
+    status_tasks: set[asyncio.Task[None]] = set()
+
     def on_line(line: str | None) -> None:
         prompts = broker.prompts()
         if not prompts:
@@ -249,7 +251,23 @@ def _wire_terminal(
                 return
             latest = manager.latest
             if line.strip() == "/status" and latest is not None and latest.ceo:
-                terminal.print_status_tree(console, latest.ceo)
+                # Drawn on the session's loop (agents are reached with
+                # active.call), printed here.
+                ceo, session = latest.ceo, latest
+
+                async def show() -> None:
+                    try:
+                        tree = await session.call(lambda: terminal.status_tree(ceo))
+                    except RuntimeError:  # (it ended meanwhile)
+                        console.print(
+                            Text("That session isn't running.", style="yellow")
+                        )
+                        return
+                    console.print(tree)
+
+                task = asyncio.ensure_future(show())  # (this runs on the UI's loop)
+                status_tasks.add(task)
+                task.add_done_callback(status_tasks.discard)
                 return
             console.print(
                 Text(
