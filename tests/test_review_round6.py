@@ -408,6 +408,28 @@ async def test_the_right_hint_for_a_tool_not_its_own() -> None:
     print("[the_right_hint_for_a_tool_not_its_own] OK")
 
 
+async def test_an_extra_argument_doesnt_stop_a_message() -> None:
+    """A live run: a lead's `message` also carried `task_handles: []` -- a
+    TypeError (the management tools take their arguments as keywords), and
+    the message never went. It's ignored, as the other tools ignore one."""
+    from tests.test_review_full1 import _team
+
+    _ceo, mgr, dev = _team()
+    busy = asyncio.get_running_loop().create_future()
+    dev._run_task = busy  # type: ignore[assignment]
+    try:
+        out = await mgr._execute_tool(
+            "message", {"to": dev.id, "text": "heads-up", "task_handles": []}
+        )
+        assert "Sent to" in out, out
+        assert [m["text"] for m in dev.inbox] == ["heads-up"], dev.inbox
+        out = await mgr._execute_tool("check_status", {"verbose": True})
+        assert "TypeError" not in str(out), out
+    finally:
+        busy.cancel()
+    print("[an_extra_argument_doesnt_stop_a_message] OK")
+
+
 async def test_a_resumed_agent_keeps_track_of_its_files() -> None:
     """A resumed agent had no workspace_stamps (set in __init__ only): its
     own rewrites were warned about at every version, for good."""
@@ -1202,6 +1224,7 @@ async def _async_tests(root: Path) -> None:
     await test_only_a_real_hold_wakes_the_manager()
     await test_a_worker_holding_for_its_leads_go_is_reported()
     await test_the_right_hint_for_a_tool_not_its_own()
+    await test_an_extra_argument_doesnt_stop_a_message()
     await test_a_resumed_agent_keeps_track_of_its_files()
     await test_mcp_config_shapes_and_lost_calls(root / "mcp")
     await test_a_request_that_never_works_stops()

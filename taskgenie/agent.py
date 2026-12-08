@@ -2375,6 +2375,16 @@ class Agent:
                 f"[unknown_tool] {name} is not one of your tools.{hint} "
                 f"Yours: {', '.join(sorted(own))}."
             )
+        if REGISTRY.dispatcher(name) is None:
+            # Called below with its arguments as keywords: one the schema
+            # doesn't have (a `message` with `task_handles: []`) was a
+            # TypeError, and the message never went. Ignored, as the other
+            # tools' dispatchers ignore it.
+            props = (
+                ((REGISTRY.get(name) or {}).get("function") or {}).get("parameters")
+                or {}
+            ).get("properties") or {}
+            args = {k: v for k, v in args.items() if k in props}
         if name == "hire":
             return self._tool_hire(**args)
         if name == "assign":
