@@ -391,6 +391,12 @@ input:focus, textarea:focus, button:focus-visible, a:focus-visible { outline: 2p
 .preview { overflow: auto; padding: 12px var(--gutter); display: flex; flex-direction: column; min-width: 0; }
 .preview-head { margin-bottom: 8px; }
 .writes { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 8px; color: var(--muted); }
+.file-image-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; flex: none; }
+.file-image-wrap p { margin: 0; }
+.file-image { display: block; max-width: 100%; padding: 0; background: var(--code-bg); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; cursor: zoom-in; }
+.file-image img { display: block; max-width: 100%; height: auto; }
+.file-image.full, .file-image.full img { max-width: none; }
+.file-image.full { cursor: zoom-out; }
 pre.code { background: var(--code-bg); padding: 12px; border-radius: 8px; overflow: auto; font-size: 13px; margin: 0; flex: none; }
 
 /* story, stats, report, sessions */

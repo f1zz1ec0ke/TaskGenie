@@ -1251,6 +1251,27 @@ function usePoll(load, ms, active, deps) {
   }, deps);
 }
 
+// A picture in the workspace (an agent's screenshot), fitted to the pane; a
+// click shows it at its actual size. The server sends it only if its bytes
+// are a PNG, JPEG, GIF or WebP (never SVG: it can hold script). `src` changes
+// when the file is written again (?v=mtime), and the picture reloads.
+function FileImage({ src, kind, size }) {
+  const [full, setFull] = useState(false);
+  const [dims, setDims] = useState(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => setFailed(false), [src]);
+  if (failed) return html`<${Empty} title="Can't show this picture">${fmtBytes(size)}: download it to open.</${Empty}>`;
+  return html`<div class="file-image-wrap">
+    <p class="small muted">${kind.toUpperCase()}${dims ? ` · ${dims[0]} × ${dims[1]}` : ""} · ${fmtBytes(size)} · click for ${full ? "fit to pane" : "actual size"}</p>
+    <button class=${`file-image ${full ? "full" : ""}`} onClick=${() => setFull(!full)}
+      aria-label=${full ? "Fit the picture to the pane" : "Show the picture at its actual size"}>
+      <img src=${src} alt="Picture preview"
+        onLoad=${(e) => setDims([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight])}
+        onError=${() => setFailed(true)} />
+    </button>
+  </div>`;
+}
+
 function FilesView() {
   const s = useStore();
   const [data, setData] = useState(null);
@@ -1308,7 +1329,10 @@ function FilesView() {
       ${file?.writes?.length > 0 && html`<div class="writes small">${file.writes.map((w) => html`<span class="write"><a href="#" onClick=${(e) => { e.preventDefault(); selectAgent(w.agent_id); }}>${w.agent_name}</a> ${w.tool}${w.mode ? ` (${w.mode})` : ""} · ${fmtTime(w.ts)}</span>`)}</div>`}
       ${preview?.loading && html`<p class="muted">Loading…</p>`}
       ${preview?.error && html`<p class="error">${preview.error}</p>`}
-      ${preview && !preview.loading && !preview.error && (preview.binary
+      ${preview && !preview.loading && !preview.error && (preview.image
+        ? html`<${FileImage} key=${sel} kind=${preview.image} size=${preview.size}
+            src=${`/api/workspace/image?path=${enc(sel)}&${q}&v=${file?.mtime ?? ""}`} />`
+        : preview.binary
         ? html`<${Empty} title="Binary file">${fmtBytes(preview.size)}: download it to open.</${Empty}>`
         : html`<pre class="code">${preview.text}</pre>${preview.truncated && html`<p class="small muted">Preview truncated; download for the full file.</p>`}`)}
     </div>

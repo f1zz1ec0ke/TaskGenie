@@ -1125,6 +1125,71 @@ async def test_workspace_endpoints_are_safe(tmp_path: Path) -> None:
     print("[workspace_endpoints_are_safe] OK")
 
 
+async def test_workspace_pictures_are_shown_safely(tmp_path: Path) -> None:
+    """The Files tab shows the screenshots agents take: a picture is sent for
+    an <img> only if its bytes are a PNG, JPEG, GIF or WebP -- not by its
+    name, never an SVG (script) -- with the downloads' sandbox and nosniff."""
+    import base64
+
+    from taskgenie.web import server as server_module
+
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    )
+    with isolated(tmp_path):
+        session = Session.create("pictures task")
+        shots = session.project_dir / "shots"
+        shots.mkdir(parents=True, exist_ok=True)
+        (shots / "title.png").write_bytes(png)
+        (shots / "photo.jpg").write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 64)
+        (shots / "fake.png").write_text("<script>alert(1)</script>", encoding="utf-8")
+        (shots / "logo.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+            encoding="utf-8",
+        )
+        session.save()
+        sid = session.session_id
+        async with web_client(_FakeManager()) as (client, _hub, _broker):
+
+            async def kind(path: str) -> Any:
+                r = await client.get(f"/api/workspace/file?session={sid}&path={path}")
+                return (await r.json())["image"]
+
+            await _sign_in(client)
+            assert await kind("shots/title.png") == "png"
+            assert await kind("shots/photo.jpg") == "jpeg"
+            assert await kind("shots/fake.png") is None
+            assert await kind("shots/logo.svg") is None
+            r = await client.get(
+                f"/api/workspace/image?session={sid}&path=shots/title.png"
+            )
+            assert r.status == 200 and await r.read() == png
+            assert r.headers["Content-Type"] == "image/png"
+            assert "Content-Disposition" not in r.headers
+            assert "sandbox" in r.headers["Content-Security-Policy"]
+            assert r.headers["X-Content-Type-Options"] == "nosniff"
+            assert r.headers["Cache-Control"] == "no-store"
+            for path in ("shots/fake.png", "shots/logo.svg"):
+                r = await client.get(f"/api/workspace/image?session={sid}&path={path}")
+                assert r.status == 415, (path, r.status)
+            for escape in ("../secret.png", "/etc/passwd"):
+                r = await client.get(
+                    f"/api/workspace/image?session={sid}&path={escape}"
+                )
+                assert r.status == 404, (escape, r.status)
+            saved = server_module.IMAGE_PREVIEW_LIMIT
+            server_module.IMAGE_PREVIEW_LIMIT = 10
+            try:
+                assert await kind("shots/title.png") is None
+                r = await client.get(
+                    f"/api/workspace/image?session={sid}&path=shots/title.png"
+                )
+                assert r.status == 413, r.status
+            finally:
+                server_module.IMAGE_PREVIEW_LIMIT = saved
+    print("[workspace_pictures_are_shown_safely] OK")
+
+
 # ---------------------------------------------------------------------------
 # End to end: a session driven entirely from a WebSocket client
 # ---------------------------------------------------------------------------
@@ -1387,6 +1452,7 @@ async def _async_tests(root: Path) -> None:
     await test_websocket_origin_and_commands(root / "ws")
     await test_run_mode_refuses_session_management(root / "runmode")
     await test_workspace_endpoints_are_safe(root / "files")
+    await test_workspace_pictures_are_shown_safely(root / "pictures")
     await test_session_driven_from_a_websocket_client(root / "e2e")
     await test_session_manager_runs_one_session_at_a_time(root / "one")
     await test_error_turn_offers_a_follow_up(root / "error")

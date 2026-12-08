@@ -31,6 +31,25 @@ TOKEN = "smoke-test-token-0123456789abcdef"
 _AGENT_COUNT_JS = "() => window.__tgGraph?.cy.nodes('[kind = \"agent\"]').length || 0"
 
 
+def _png(width: int, height: int) -> bytes:
+    """A plain one-colour PNG (a screenshot an agent took, for the Files tab)."""
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(kind + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
+
+    rows = b"".join(b"\x00" + b"\x7c\x5c\xff" * width for _ in range(height))
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(rows))
+        + chunk(b"IEND", b"")
+    )
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -220,6 +239,22 @@ class Smoke:
             expect(page.locator(".files").get_by_text("physics.py")).to_be_visible(
                 timeout=15_000
             )
+            # A screenshot in the workspace is shown, not "download it to open".
+            root = page.locator(".files-head span").first.get_attribute("title")
+            assert root, "the Files tab doesn't say where the workspace is"
+            Path(root, "shot.png").write_bytes(_png(64, 48))
+            page.locator("button.tab", has_text="Stats").click()
+            page.locator("button.tab", has_text="Files").click()
+            page.locator(".files button.file", has_text="shot.png").click()
+            expect(page.locator(".preview .file-image img")).to_be_visible(
+                timeout=15_000
+            )
+            page.wait_for_function(
+                "() => document.querySelector('.preview .file-image img')"
+                "?.naturalWidth === 64"
+            )
+            page.locator(".preview .file-image").click()
+            expect(page.locator(".preview .file-image.full")).to_be_visible()
             page.locator("button.tab", has_text="Report").click()
             expect(page.locator(".report table")).to_be_visible()
 

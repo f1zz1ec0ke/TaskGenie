@@ -72,6 +72,8 @@ logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).parent / "static"
 PREVIEW_LIMIT = 512 * 1024
+# The biggest picture the Files tab shows (a 4K screenshot is a few MB).
+IMAGE_PREVIEW_LIMIT = 25 * 1024 * 1024
 DOWNLOAD_LIMIT = 200 * 1024 * 1024
 EXPORT_LIMIT = 500 * 1024 * 1024
 WORKSPACE_LIST_LIMIT = 5000
@@ -130,6 +132,7 @@ class WebApp:
         r.add_get("/api/workspace", self._workspace)
         r.add_get("/api/workspace/file", self._workspace_file)
         r.add_get("/api/workspace/download", self._workspace_download)
+        r.add_get("/api/workspace/image", self._workspace_image)
         r.add_get("/api/export", self._export)
         r.add_get("/api/stats", self._stats)
         r.add_static("/static/", STATIC_DIR, show_index=False, follow_symlinks=False)
@@ -495,6 +498,9 @@ class WebApp:
                     text = data.decode("utf-8", errors="ignore")
                 else:
                     binary = True
+        # A picture the Files tab can show (/api/workspace/image): by what the
+        # file holds, not its name.
+        image = _image_kind(data) if size <= IMAGE_PREVIEW_LIMIT else None
         return web.json_response(
             {
                 "path": request.query.get("path"),
@@ -502,12 +508,11 @@ class WebApp:
                 "binary": binary,
                 "truncated": truncated,
                 "text": text,
+                "image": image,
             }
         )
 
     async def _workspace_download(self, request: web.Request) -> web.StreamResponse:
-        """Streamed in 1 MB pieces, each read in a thread: a big file read
-        (or buffered whole) on the event loop would stall every session."""
         target, fd = await self._open_workspace_file(request)
         try:
             size = os.fstat(fd).st_size
@@ -515,25 +520,34 @@ class WebApp:
                 raise web.HTTPRequestEntityTooLarge(
                     max_size=DOWNLOAD_LIMIT, actual_size=size
                 )
-            response = web.StreamResponse(
-                headers={
-                    "Content-Disposition": _attachment(target.name),
-                    **DOWNLOAD_HEADERS,
-                }
+            return await _send_file(
+                request,
+                fd,
+                size,
+                "application/octet-stream",
+                {"Content-Disposition": _attachment(target.name)},
             )
-            response.content_type = "application/octet-stream"
-            response.content_length = size
-            _harden(response, request)  # sent with prepare(), before the middleware
-            await response.prepare(request)
-            remaining = size
-            while remaining > 0:
-                chunk = await asyncio.to_thread(os.read, fd, min(remaining, 1 << 20))
-                if not chunk:
-                    break  # the file shrank meanwhile: the client sees it short
-                remaining -= len(chunk)
-                await response.write(chunk)
-            await response.write_eof()
-            return response
+        finally:
+            os.close(fd)
+
+    async def _workspace_image(self, request: web.Request) -> web.StreamResponse:
+        """A workspace picture for the Files tab's <img>: only a PNG, JPEG,
+        GIF or WebP by its first bytes (never SVG, which can hold script),
+        sent as that type with the downloads' sandbox and nosniff -- opened
+        on its own, it's a picture, never a page on the UI's origin."""
+        _target, fd = await self._open_workspace_file(request)
+        try:
+            size = os.fstat(fd).st_size
+            if size > IMAGE_PREVIEW_LIMIT:
+                raise web.HTTPRequestEntityTooLarge(
+                    max_size=IMAGE_PREVIEW_LIMIT, actual_size=size
+                )
+            kind = _image_kind(await asyncio.to_thread(os.pread, fd, 16, 0))
+            if kind is None:
+                raise web.HTTPUnsupportedMediaType(
+                    text="not a PNG, JPEG, GIF or WebP picture: download it to open"
+                )
+            return await _send_file(request, fd, size, f"image/{kind}", {})
         finally:
             os.close(fd)
 
@@ -614,6 +628,46 @@ def _harden(response: web.StreamResponse, request: web.Request) -> None:
         response.headers["Content-Security-Policy"] = response.headers[
             "Content-Security-Policy"
         ].replace("connect-src 'self' ws: wss:", csp_connect_src(request.host))
+
+
+async def _send_file(
+    request: web.Request,
+    fd: int,
+    size: int,
+    content_type: str,
+    headers: dict[str, str],
+) -> web.StreamResponse:
+    """A workspace file sent from `fd` with the downloads' headers, in 1 MB
+    pieces each read in a thread: a big file read (or buffered whole) on the
+    event loop would stall every session."""
+    response = web.StreamResponse(headers={**headers, **DOWNLOAD_HEADERS})
+    response.content_type = content_type
+    response.content_length = size
+    _harden(response, request)  # sent with prepare(), before the middleware
+    await response.prepare(request)
+    remaining = size
+    while remaining > 0:
+        chunk = await asyncio.to_thread(os.read, fd, min(remaining, 1 << 20))
+        if not chunk:
+            break  # the file shrank meanwhile: the client sees it short
+        remaining -= len(chunk)
+        await response.write(chunk)
+    await response.write_eof()
+    return response
+
+
+def _image_kind(head: bytes) -> str | None:
+    """The kind of picture a file's first bytes say it is: the bitmaps a
+    browser shows (and view_image takes), or None."""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    return None
 
 
 def _attachment(name: str) -> str:
