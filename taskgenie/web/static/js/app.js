@@ -940,18 +940,46 @@ function ChatEntry({ e, openQuestion, onOption, busy }) {
   }
 }
 
+// Pause a running session (every agent finishes the turn it's in, then
+// holds), or end its pause.
+async function setHold(sid, on) {
+  try {
+    await socket.request({ t: on ? "pause_session" : "unpause_session", session_id: sid }, 60_000);
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+// A session's pause, as the server last said (pushed with the sessions).
+function holdOf(sid) {
+  return runningSessions().find((r) => r.session_id === sid) || null;
+}
+
+function holdText(live) {
+  if (live.hold === "paused") return "Paused: every agent is holding at a turn boundary. Stopping now loses nothing.";
+  const n = live.finishing;
+  return `Pausing: ${n ? `${n} agent${n === 1 ? " is" : "s are"}` : "agents are"} finishing the turn they're in…`;
+}
+
 // What the CEO is up to while you're not being asked anything.
 function ChatStatus({ ceo, prompt }) {
   const v = view();
-  if (prompt) return html`<div class="chat-status you"><span class="queued-dot"></span>Waiting for you</div>`;
+  const sid = store.session?.session_id;
+  const live = sid && sessionRunning() ? holdOf(sid) : null;
+  if (live?.hold) {
+    return html`<div class="chat-status you"><span class="queued-dot"></span>${holdText(live)}
+      <button class="link small" onClick=${() => setHold(sid, false)}>Resume</button></div>`;
+  }
+  const pause = live && html` <button class="link small" title="Every agent finishes the turn it's in, then holds: a safe stop" onClick=${() => setHold(sid, true)}>Pause</button>`;
+  if (prompt) return html`<div class="chat-status you"><span class="queued-dot"></span>Waiting for you${pause}</div>`;
   if (!ceo || !sessionRunning()) return null;
   const queued = queuePositions().get(ceo.id);
-  if (v.live.has(ceo.id) && !queued) return html`<div class="chat-status"><span class="pulse-dot"></span>The CEO is thinking…</div>`;
-  if (queued) return html`<div class="chat-status"><span class="queued-dot"></span>The CEO is waiting for a model slot (#${queued.position})</div>`;
+  if (v.live.has(ceo.id) && !queued) return html`<div class="chat-status"><span class="pulse-dot"></span>The CEO is thinking…${pause}</div>`;
+  if (queued) return html`<div class="chat-status"><span class="queued-dot"></span>The CEO is waiting for a model slot (#${queued.position})${pause}</div>`;
   const waits = (ceo.waiting_on || []).map((id) => v.agents.get(id)?.name).filter(Boolean);
   const working = [...v.agents.values()].filter((a) => a.status === "working").length;
   return html`<div class="chat-status"><span class="pulse-dot calm"></span>
-    ${waits.length ? `The CEO is waiting on ${waits.join(", ")}` : "The team is working"}${working ? ` · ${working} working` : ""}</div>`;
+    ${waits.length ? `The CEO is waiting on ${waits.join(", ")}` : "The team is working"}${working ? ` · ${working} working` : ""}${pause}</div>`;
 }
 
 // Unsent chat text, per session: a tab that switches session (following the
@@ -1552,7 +1580,10 @@ function SessionsView() {
     }
   };
   const stop = async (sid) => {
-    if (!(await confirmDialog({ title: "Stop this session?", body: "Work in progress is interrupted and saved; resume it later.", confirm: "Stop", danger: true }))) return;
+    const body = holdOf(sid)?.hold === "paused"
+      ? "Every agent is holding at a turn boundary: nothing in progress is lost. Resume it later."
+      : "Work in progress is cut off (replies being written, code running) and the rest saved; resume it later. Pause first to let every agent finish its turn.";
+    if (!(await confirmDialog({ title: "Stop this session?", body, confirm: "Stop", danger: true }))) return;
     try {
       await socket.request({ t: "stop_session", session_id: sid }, 120_000);
     } catch (e) {
@@ -1577,22 +1608,33 @@ function SessionsView() {
     ${!s.sessions && html`<p class="muted">Loading…</p>`}
     ${s.sessions?.length === 0 && html`<${Empty} title="No sessions yet" />`}
     <div class="session-list">
-      ${s.sessions?.map((r) => html`<div class=${`session ${r.active ? "active" : ""}`}>
+      ${s.sessions?.map((r) => {
+        // Paused (or pausing): as the server last said, for a live one.
+        const live = r.active ? holdOf(r.session_id) : null;
+        const held = live?.hold ? live : null;
+        return html`<div class=${`session ${r.active ? "active" : ""}`}>
         <div class="session-main">
           <div class="session-task">${r.task}</div>
           <div class="small muted">${fmtDateTime(r.started_at)} · ${r.agent_count || 0} agents · ${fmtCount(r.total_tokens)} tokens · <span class="mono">${r.session_id}</span></div>
         </div>
         <div class="session-side">
-          ${r.active ? html`<span class="chip tone-working">Live</span>` : html`<${PhaseChip} phase=${r.status} />`}
+          ${!r.active
+            ? html`<${PhaseChip} phase=${r.status} />`
+            : held
+              ? html`<span class="chip warn" title=${holdText(held)}>${held.hold === "paused" ? "Paused" : `Pausing${held.finishing ? ` · ${held.finishing} finishing` : "…"}`}</span>`
+              : html`<span class="chip tone-working">Live</span>`}
           <div class="row gap">
             ${r.active
               ? html`<button class="btn small primary" onClick=${() => open(r.session_id)}>Open</button>
+                <button class="btn small" title=${held ? "Every agent goes on" : "Every agent finishes the turn it's in, then holds: a safe stop"}
+                  onClick=${() => setHold(r.session_id, !held)}><${Icon} name=${held ? "play" : "pause"} />${held ? "Resume" : "Pause"}</button>
                 ${serve && html`<button class="btn small danger-ghost" onClick=${() => stop(r.session_id)}>Stop</button>`}`
               : html`<button class="btn small" onClick=${() => openReplay(r.session_id)}>Replay</button>`}
             ${serve && !full && !r.active && html`<button class="btn small" onClick=${() => resume(r.session_id)}>Resume</button>`}
           </div>
         </div>
-      </div>`)}
+      </div>`;
+      })}
     </div>
   </div>`;
 }

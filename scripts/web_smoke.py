@@ -226,6 +226,13 @@ class Smoke:
                 timeout=120_000
             )
             expect(page.locator(".chat-status.you")).to_be_visible(timeout=120_000)
+
+            step("pause and resume the session")
+            status = page.locator(".chat-status")
+            status.get_by_role("button", name="Pause").click()
+            expect(status).to_contain_text("Paused", timeout=15_000)
+            status.get_by_role("button", name="Resume").click()
+            expect(status).to_contain_text("Waiting for you", timeout=15_000)
             page.locator("button.tab", has_text="Org chart").click()
             agents = self.agent_count()
             assert agents >= 9, f"expected the whole company in the chart, got {agents}"

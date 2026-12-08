@@ -249,7 +249,7 @@ class WebHub:
                     conn.session_id = sid
                     conn.watching = None
                     conn.needs_resync = True
-        else:
+        elif event == "ended":
             self._prune_views()
             # Next time this session is opened (resumed, replayed), its view
             # starts from here instead of the top of the log.
@@ -498,6 +498,10 @@ class WebHub:
                     "started_at": active.session.data.started_at,
                     "phase": vm.phase if vm is not None else "starting",
                     "needs_you": vm is not None and vm.prompt is not None,
+                    # Paused: "pausing" (`finishing` agents still in a turn)
+                    # or "paused".
+                    "hold": active.hold,
+                    "finishing": active.finishing,
                 }
             )
         return {
@@ -724,6 +728,18 @@ class WebHub:
             if not isinstance(sid, str) or not self.manager.is_running(sid):
                 raise CommandError("That session isn't running.")
             await self.manager.stop(sid)
+            return None
+        if kind in ("pause_session", "unpause_session"):
+            sid = msg.get("session_id") or conn.session_id
+            if not isinstance(sid, str) or not self.manager.is_running(sid):
+                raise CommandError("That session isn't running.")
+            try:
+                if kind == "pause_session":
+                    await self.manager.pause(sid)
+                else:
+                    await self.manager.unpause(sid)
+            except RuntimeError as e:
+                raise CommandError(str(e)) from e
             return None
         raise CommandError(f"Unknown request {kind!r}.")
 

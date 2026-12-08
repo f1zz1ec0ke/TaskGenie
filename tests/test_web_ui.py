@@ -884,6 +884,8 @@ class _FakeActive:
     def __init__(self, session_id: str) -> None:
         self.session_id = session_id
         self.running = True
+        self.hold: str | None = None  # (not paused)
+        self.finishing = 0
         self.org = Org(session_id)
         self.session = SimpleNamespace(
             session_id=session_id,

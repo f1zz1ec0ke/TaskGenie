@@ -1218,6 +1218,13 @@ class ActiveSession:
     # The size of its log before this run wrote to it (the web view
     # rebuilds from up to here, and takes the rest live).
     log_offset: int = 0
+    runner: SessionRunner | None = None  # once it has started
+    # Paused (SessionManager.pause): None, "pausing" (agents are finishing
+    # the turn they're in: `finishing` of them) or "paused" (all holding,
+    # saved). Set on the session's thread, read anywhere.
+    hold: str | None = None
+    finishing: int = 0
+    _hold_task: asyncio.Task[None] | None = None
     _cancel_requested: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -1290,7 +1297,7 @@ class ActiveSession:
         raise RuntimeError("This session isn't running.")
 
 
-# (event, active): "starting" / "ended"
+# (event, active): "starting" / "ended", or "hold" (its pause changed)
 SessionListener = Callable[[str, ActiveSession], None]
 
 
@@ -1544,6 +1551,7 @@ class SessionManager:
                     event_logger=event_logger,
                     options=self.options,
                 )
+                active.runner = runner
                 try:
                     return await runner.run(message, plan)
                 except _ExitCode as e:
@@ -1625,6 +1633,95 @@ class SessionManager:
             self.console.print(Text(text, style="red"))
         if self.options.json_output:
             emit_json_result("error", error=text)
+
+    # -- pausing -----------------------------------------------------------------
+
+    async def pause(self, session_id: str) -> None:
+        """Pause a session safely. Every agent finishes the turn it's in --
+        the reply it's writing, the tool calls it made -- and holds at its
+        next turn boundary; agents hired meanwhile start held. When nobody
+        is mid-turn the session is saved and "paused": `unpause` goes on
+        from there, and a Stop loses nothing in progress (a Stop mid-turn
+        cuts replies and runs off)."""
+        active = self._live_session(session_id)
+        await active.call(lambda: self._hold(active))
+
+    async def unpause(self, session_id: str) -> None:
+        """End a session's pause: every agent goes on from its turn boundary
+        (except one paused on its own, from its own controls)."""
+        active = self._live_session(session_id)
+        await active.call(lambda: self._release(active))
+
+    def _live_session(self, session_id: str) -> ActiveSession:
+        active = self.get(session_id)
+        if active is None or not active.running:
+            raise RuntimeError("That session isn't running.")
+        return active
+
+    def _hold(self, active: ActiveSession) -> None:
+        # (On the session's loop.)
+        org, runner = active.org, active.runner
+        if org is None or runner is None:
+            raise RuntimeError("The session is still starting: try again in a moment.")
+        if org.holding:
+            return
+        org.holding = True
+        active.hold, active.finishing = "pausing", 0
+        runner.notice(
+            "Pausing: every agent finishes the turn it's in, then holds. Resume to "
+            "go on; once it's paused, stopping loses nothing in progress."
+        )
+        self._notify("hold", active)
+        active._hold_task = asyncio.get_running_loop().create_task(
+            self._watch_hold(active, org, runner), name="hold"
+        )
+
+    def _release(self, active: ActiveSession) -> None:
+        # (On the session's loop.)
+        org, runner = active.org, active.runner
+        if org is None or runner is None or not org.holding:
+            return
+        org.holding = False
+        for agent in list(org.agents.values()):
+            agent.release_hold()
+        active.hold, active.finishing = None, 0
+        if active._hold_task is not None:
+            active._hold_task.cancel()
+            active._hold_task = None
+        runner.notice("Resumed: the team goes on.")
+        self._notify("hold", active)
+
+    async def _watch_hold(
+        self, active: ActiveSession, org: Org, runner: SessionRunner
+    ) -> None:
+        """While the session is paused: how many agents are still finishing
+        their turn, told to the UI (at most every 2 s); when none, a save,
+        and "paused". Watches on: one can start again (an answer to a
+        question starts the CEO's turn, which holds at once)."""
+        told_at = 0.0
+        # (A Stop ends the watch: what it cancels isn't "settled".)
+        while org.holding and not active._cancel_requested:
+            finishing = sum(1 for a in list(org.agents.values()) if not a.settled())
+            if finishing == 0 and active.hold != "paused":
+                # Saved before it says so: a Stop or a restart from here on
+                # has every agent's history up to its last turn.
+                await runner._save()
+                if not org.holding or active._cancel_requested:
+                    return
+                active.hold, active.finishing = "paused", 0
+                runner.notice(
+                    "Paused: every agent has finished its turn and is holding. "
+                    "Resume to go on, or stop the session: nothing is lost."
+                )
+                self._notify("hold", active)
+            elif finishing and (
+                active.hold == "paused"
+                or (finishing != active.finishing and time.monotonic() - told_at >= 2)
+            ):
+                active.hold, active.finishing = "pausing", finishing
+                told_at = time.monotonic()
+                self._notify("hold", active)
+            await asyncio.sleep(0.5)
 
     # -- stopping ----------------------------------------------------------------
 

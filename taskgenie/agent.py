@@ -686,6 +686,9 @@ class Agent:
     def _init_runtime(self) -> None:
         """State that only lives while the process runs (not saved)."""
         self.side_tasks: set[asyncio.Task[Any]] = set()  # reply runs
+        # Holding at a turn boundary now (paused, or its session is: see
+        # settled()).
+        self._held = False
         # Workspace files as this agent last saw them (read or wrote):
         # path -> (mtime, size). Not saved: after a resume the overwrite
         # warning errs on the side of warning, until it reads or writes the
@@ -1788,15 +1791,38 @@ class Agent:
             self._resume_event.set()
         self._emit("control", action="resume")
 
+    def _holding_here(self) -> bool:
+        return self.paused or self.org.holding
+
     async def _checkpoint(self) -> None:
-        while self.paused:
+        """The turn boundary: hold here while this agent, or its whole
+        session, is paused (the turn it was in has finished: its reply, its
+        tool calls), then deliver the mail that came meanwhile."""
+        while self._holding_here():
             if self._resume_event is None:
                 self._resume_event = asyncio.Event()
             self._resume_event.clear()
-            if not self.paused:  # resumed between the check and the clear
+            if not self._holding_here():  # resumed between the check and the clear
                 break
-            await self._resume_event.wait()
+            self._held = True
+            try:
+                await self._resume_event.wait()
+            finally:
+                self._held = False
         self._deliver_mail()
+
+    def release_hold(self) -> None:
+        """Its session's pause has ended: go on, unless it's paused itself."""
+        if self._resume_event is not None:
+            self._resume_event.set()
+
+    def settled(self) -> bool:
+        """Nothing a session's pause must wait for: holding at a turn
+        boundary, waiting on others (await_results / wait_for_messages --
+        it holds when the wait ends), or not running at all."""
+        if self._held or self.waiting_on:
+            return True
+        return not self._busy() and all(t.done() for t in self.side_tasks)
 
     def fire_by_user(self, reason: str) -> str:
         """Fire this agent on the user's behalf, through its parent (the

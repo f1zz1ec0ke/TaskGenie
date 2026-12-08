@@ -36,6 +36,9 @@ class Org:
         # data dir). Deliverables go to the shared workspace.
         self.scratch_root = scratch_root
         self.workspace_root = workspace_root
+        # The session is paused (SessionManager.pause): every agent holds at
+        # its next turn boundary, those hired meanwhile included.
+        self.holding = False
 
     def __repr__(self) -> str:
         return f"Org(session_id={self.session_id!r}, agents={len(self.agents)})"

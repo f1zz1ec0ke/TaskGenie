@@ -41,7 +41,7 @@ Two storage zones per session:
 | `taskgenie/mcp_client.py` | MCP server subprocess management; per-call `wait_for` timeout. |
 | `taskgenie/artifacts.py` | `final.{md,html,json}` writer; project-dir `README.md` copy. |
 | `taskgenie/__main__.py` | CLI entry: argument parsing, `--list/--stats/--tree/--delete`, and `_main` wiring the session manager, prompt broker, web server and terminal together. |
-| `taskgenie/runner.py` | `SessionRunner` (one session's turn loop: CEO turn -> prompt -> artifacts -> snapshot), `SessionManager` (one session in run mode, up to `TASKGENIE_MAX_SESSIONS` in `--serve`, each on its own thread and loop: `ActiveSession.call` / `wait` / `cancel`; `resume_async` reads a session's files in a thread), resume planning, `/reset`. |
+| `taskgenie/runner.py` | `SessionRunner` (one session's turn loop: CEO turn -> prompt -> artifacts -> snapshot), `SessionManager` (one session in run mode, up to `TASKGENIE_MAX_SESSIONS` in `--serve`, each on its own thread and loop: `ActiveSession.call` / `wait` / `cancel`; `resume_async` reads a session's files in a thread; `pause` / `unpause`: `Org.holding`, every agent holds at its next turn boundary (`Agent._checkpoint`), saved once all are `settled()`), resume planning, `/reset`. |
 | `taskgenie/interaction.py` | `PromptBroker` (the single open question/blocker/follow-up prompt, answered by browser or terminal) and `TerminalInput` (stdin reader thread). |
 | `taskgenie/terminal.py` | Terminal output: event lines, prompt panels, end-of-turn panels. Agent text is printed as plain `Text`, never Rich markup. |
 | `taskgenie/live.py` | `LIVE`: each agent's in-progress streamed reply (tokens never go on the bus). |

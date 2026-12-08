@@ -34,6 +34,7 @@ the hood.
 - **Built for big orgs** -- Several sessions at once in `--serve`, each on its own thread and event loop, apart from the web UI's: a busy session never freezes the others or your phone. A save appends only what each agent added since the last one, so it stays cheap with hundreds of agents and long histories. Saved while it works (every 30 s, not just between turns), so even a crash mid-run resumes; `--resume` picks up where you left off.
 - **Web UI** -- Chat, live org chart, per-agent live generation (including the model's "thinking"), activity, history, files with who-wrote-what, stats, a Story Mode narrator in ten voices (or two taking turns, as a commentary duo), replay of past sessions. Works on a phone.
 - **Steer any agent** -- Message an agent, pause it, or fire it (its manager is told).
+- **Pause a whole session** -- Every agent finishes the turn it's in (the reply it's writing, the code it's running), then holds; it's saved once they all have. Resume goes on from there, and a Stop then loses nothing in progress.
 - **Blockers + questions** -- Agents `report_blocker` up the chain; only the CEO asks you (`ask_user`).
 - **MCP tools** -- Drop a `mcp.json` and workers get external tools automatically.
 
@@ -128,10 +129,13 @@ Prompts can be answered in the browser **or** typed in the terminal.
   report, follow-ups, tokens, memory compactions). Message / Pause / Fire
   from here.
 - **Log** (search; problems / you / milestones; one agent or a lead's
-  whole team), **Files** (every file with the agent that wrote it, preview,
-  download, zip export), **Story**, **Stats** (including time each agent
-  spent generating vs. waiting for a slot), **Report**, **Sessions**
-  (start / resume / stop / replay with a timeline scrubber).
+  whole team), **Files** (every file with the agent that wrote it, a
+  preview of text and of the pictures agents save, download, zip export),
+  **Story**,
+  **Stats** (including time each agent spent generating vs. waiting for a
+  slot), **Report**, **Sessions** (start / pause / resume / stop / replay
+  with a timeline scrubber). Pause (also under the chat) lets every agent
+  finish its turn, then holds the session: the safe way to stop one.
 - With several sessions running, the header switches between them and
   flags any that needs you.
 - When the CEO asks a question, gets blocked, or finishes a turn, the
