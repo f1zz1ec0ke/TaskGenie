@@ -430,6 +430,62 @@ async def test_an_extra_argument_doesnt_stop_a_message() -> None:
     print("[an_extra_argument_doesnt_stop_a_message] OK")
 
 
+async def _cut_off_once(prompt_tokens: int) -> tuple[Any, list[int], list[list]]:
+    """A worker whose first reply is cut off at the output limit with
+    `prompt_tokens` of history: its result, the compactions (history
+    lengths), and what each of its calls was sent."""
+    from tests.test_review_full1 import _team
+    from tests.test_review_rt4 import ScriptLLM, _install, reply, tc
+
+    compacted: list[int] = []
+    sent: list[list] = []
+
+    async def fake_compact(_name: str, messages: list, **_kw: Any) -> list:
+        compacted.append(len(messages))
+        return [messages[0], {"role": "user", "content": "the summary"}, messages[-1]]
+
+    def dev(n: int, messages: list) -> dict[str, Any]:
+        sent.append(list(messages))
+        if n == 0:
+            return {
+                "content": "",
+                "tool_calls": [],
+                "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 32768},
+                "finish_reason": "length",
+                "reasoning": "Actually, wait. Let me reconsider. " * 40,
+            }
+        return reply(tc("c", "complete", report="spec assembled"))
+
+    restore = _install(ScriptLLM({"Dev": dev}))
+    saved = agent_module.compact_messages
+    agent_module.compact_messages = fake_compact
+    try:
+        _boss, _mgr, worker = _team()
+        result = await worker.run("assemble the spec")
+    finally:
+        agent_module.compact_messages = saved
+        restore()
+    return result, compacted, sent
+
+
+async def test_a_long_history_cut_off_is_compacted_first() -> None:
+    """A live run: a worker cut off at the output limit with its history at
+    90K, 101K and 104K tokens (well under the compaction mark) ended its
+    task with an error and was fired. Thinking runs in circles more the
+    longer the history: a long one is compacted before it tries again."""
+    window = CONFIG.ctx_window_tokens
+    result, compacted, sent = await _cut_off_once(int(window * 0.5))
+    assert result.kind == "done", result
+    assert len(compacted) == 1, compacted
+    assert len(sent) == 2 and "the summary" in str(sent[1]), sent
+    # A short history: not worth a compaction -- just the nudge, as before.
+    result, compacted, sent = await _cut_off_once(int(window * 0.1))
+    assert result.kind == "done", result
+    assert compacted == [], compacted
+    assert "the summary" not in str(sent[1])
+    print("[a_long_history_cut_off_is_compacted_first] OK")
+
+
 async def test_a_resumed_agent_keeps_track_of_its_files() -> None:
     """A resumed agent had no workspace_stamps (set in __init__ only): its
     own rewrites were warned about at every version, for good."""
@@ -1225,6 +1281,7 @@ async def _async_tests(root: Path) -> None:
     await test_a_worker_holding_for_its_leads_go_is_reported()
     await test_the_right_hint_for_a_tool_not_its_own()
     await test_an_extra_argument_doesnt_stop_a_message()
+    await test_a_long_history_cut_off_is_compacted_first()
     await test_a_resumed_agent_keeps_track_of_its_files()
     await test_mcp_config_shapes_and_lost_calls(root / "mcp")
     await test_a_request_that_never_works_stops()

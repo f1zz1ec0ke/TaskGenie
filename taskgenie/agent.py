@@ -231,6 +231,13 @@ def _fit_args(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | No
     return out, None
 
 
+# A reply cut off at the output limit with a history over this share of the
+# context window: the history is compacted before the agent tries again. In
+# a live run cut-offs grew with the history (0.14% of calls under 25K
+# tokens, 0.5% at 150-200K, 6% past 200K), and a worker cut off at 90K,
+# 101K and 104K tokens was fired -- a fresh start is its best chance.
+_CUT_OFF_COMPACT_AT_PCT = 0.25
+
 # A reply's reasoning cut off at the output limit keeps this much of its
 # start and end in the history.
 _RUNAWAY_HEAD_CHARS = 6000
@@ -770,7 +777,9 @@ class Agent:
             return 0
         return prompt_tokens + count_tokens(self.messages[sent_len:])
 
-    async def _maybe_compact(self, force: bool = False) -> bool:
+    async def _maybe_compact(
+        self, force: bool = False, *, after_cut_off: bool = False
+    ) -> bool:
         """If the message history is approaching the context window,
         compact it: the agent summarises itself in its own conversation
         (cache-friendly; see archivist.compact_messages) and the summary
@@ -779,6 +788,11 @@ class Agent:
         `force=True` runs compaction unconditionally (used for reactive
         recovery after a context-length error from the API). The agent's
         own request doesn't fit then, so the Archivist writes the summary.
+
+        `after_cut_off=True`: its last reply was cut off at the output
+        limit (thinking in circles, likelier the longer the history), so a
+        history over _CUT_OFF_COMPACT_AT_PCT of the window is compacted
+        before it tries again.
 
         Returns True if compaction actually shrank the history.
 
@@ -798,10 +812,14 @@ class Agent:
           - Success         -> advance floor to new len.
         """
         if not force:
+            at_pct = CONFIG.compact_at_pct
+            if after_cut_off:
+                # (Never above the usual mark; 0 still turns compaction off.)
+                at_pct = min(at_pct, _CUT_OFF_COMPACT_AT_PCT)
             if not should_compact(
                 self.messages,
                 CONFIG.ctx_window_tokens,
-                CONFIG.compact_at_pct,
+                at_pct,
                 tools=self.tools,
                 known_tokens=self._known_prompt_tokens(),
             ):
@@ -821,18 +839,22 @@ class Agent:
         before = len(self.messages)
         before_tokens = count_tokens(self.messages)
         mode = "archivist" if force else "self"
+        # (Tagged, to tell in the log whether these compactions helped.)
+        why = {"after_cut_off": True} if after_cut_off else {}
         self._emit(
             "compaction_start",
             before_messages=before,
             before_tokens=before_tokens,
             keep_recent=CONFIG.compact_keep_recent,
             mode=mode,
+            **why,
         )
         start = time.perf_counter()
         end_payload: dict[str, Any] = {
             "before_messages": before,
             "before_tokens": before_tokens,
             "by": mode,
+            **why,
         }
         outcome_info: dict[str, Any] = {}
         # Tracks which compaction_stats bucket to bump in the finally
@@ -1819,6 +1841,8 @@ class Agent:
         waiting_turn = False
         tools_started = 0.0
         news_then = 0
+        # The last reply was cut off at the output limit (see _maybe_compact).
+        cut_off_last = False
         while True:
             waited = (
                 waiting_turn
@@ -1838,8 +1862,11 @@ class Agent:
             # Pre-call compaction: if we're approaching the context
             # window, summarise older messages via the Archivist BEFORE
             # the API call, so we don't blow the limit and so we burn
-            # fewer prompt tokens on this turn.
-            await self._maybe_compact()
+            # fewer prompt tokens on this turn. (After a reply cut off at the
+            # output limit, a long history is compacted sooner: a fresh
+            # start before it tries again.)
+            await self._maybe_compact(after_cut_off=cut_off_last)
+            cut_off_last = False
 
             try:
                 response = await self._call_llm(model_override)
@@ -1986,6 +2013,7 @@ class Agent:
                         "content": CUT_OFF_NUDGE if cut_off else NO_TOOL_CALL_NUDGE,
                     }
                 )
+                cut_off_last = cut_off
                 continue
             empty_turn_count = 0
 
