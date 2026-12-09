@@ -77,6 +77,8 @@ IMAGE_PREVIEW_LIMIT = 25 * 1024 * 1024
 DOWNLOAD_LIMIT = 200 * 1024 * 1024
 EXPORT_LIMIT = 500 * 1024 * 1024
 WORKSPACE_LIST_LIMIT = 5000
+# The shortest a workspace listing is reused for (seconds): see _listing.
+LISTING_MIN_AGE = 2.0
 
 _LOCKED_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -119,6 +121,10 @@ class WebApp:
         # log has changed (the Stats view polls while a session runs).
         self._stats_cache: dict[str, stats_module.StatsAccumulator] = {}
         self._stats_locks: dict[str, asyncio.Lock] = {}
+        # Workspace listings (see _listing): project dir -> (when, how long
+        # the walk took, the listing), and one walk at a time per project.
+        self._listings: dict[str, tuple[float, float, Any]] = {}
+        self._listing_locks: dict[str, asyncio.Lock] = {}
         self.app = web.Application(middlewares=[self._guard], client_max_size=1024**2)
         r = self.app.router
         r.add_get("/", self._index)
@@ -456,18 +462,49 @@ class WebApp:
             attribution = (
                 await asyncio.to_thread(self._replay, await self._session(sid))
             ).file_attribution()
-        files, truncated, skipped = await asyncio.to_thread(_list_files, base)
-        for entry in files:
-            entry["writes"] = attribution.get(entry["path"], [])
-        return web.json_response(
-            {
-                "root": str(base),
-                "files": files,
-                "truncated": truncated,
-                "skipped_dirs": skipped[:50],
-            },
-            dumps=_dumps,
-        )
+        files, truncated, skipped = await self._listing(base)
+        body = {
+            "root": str(base),
+            "files": [
+                {**entry, "writes": attribution.get(entry["path"], [])}
+                for entry in files
+            ],
+            "truncated": truncated,
+            "skipped_dirs": skipped[:50],
+        }
+        text = _dumps(body)
+        # The same as the browser has (it polls every few seconds): said in a
+        # few bytes, instead of megabytes it would draw again for nothing.
+        version = hashlib.sha1(text.encode(), usedforsecurity=False).hexdigest()[:16]
+        if request.query.get("since") == version:
+            return web.json_response({"unchanged": True, "version": version})
+        return web.json_response(text=text[:-1] + f', "version": "{version}"}}')
+
+    async def _listing(
+        self, base: Path
+    ) -> tuple[list[dict[str, Any]], bool, list[str]]:
+        """The workspace's files, walked again only when the last walk is
+        older than five times what it took (at least LISTING_MIN_AGE): on a
+        shared folder (Docker Desktop's) a stat costs a millisecond or two,
+        and a big project's walk took seconds -- every 4 s, per browser. One
+        walk at a time per project; browsers asking meanwhile share it."""
+        key = str(base)
+        lock = self._listing_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            hit = self._listings.get(key)
+            if hit is not None and time.monotonic() - hit[0] < max(
+                LISTING_MIN_AGE, 5 * hit[1]
+            ):
+                return hit[2]
+            start = time.monotonic()
+            result = await asyncio.to_thread(_list_files, base)
+            self._listings.pop(key, None)
+            self._listings[key] = (time.monotonic(), time.monotonic() - start, result)
+            while len(self._listings) > 8:
+                gone = next(iter(self._listings))
+                self._listings.pop(gone)
+                self._listing_locks.pop(gone, None)
+            return result
 
     async def _open_workspace_file(self, request: web.Request) -> tuple[Path, int]:
         base = await self._project_dir(request)

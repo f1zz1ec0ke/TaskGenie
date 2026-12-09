@@ -10,6 +10,8 @@
 import cytoscape from "../vendor/cytoscape-3.34.4.esm.min.js";
 import { STATUS_HEX, clip } from "./util.js";
 
+// The chart is brought up to date at most this often (ms): see sync().
+const SYNC_MS = 250;
 const SIZE = { ceo: 62, manager: 48, worker: 34 };
 const SHAPE = { ceo: "round-hexagon", manager: "round-rectangle", worker: "ellipse" };
 const CELL_W = 124; // horizontal room per leaf agent (node + label)
@@ -75,8 +77,9 @@ function stylesheet() {
         "underlay-opacity": 0,
         "underlay-padding": 7,
         "underlay-shape": "ellipse",
-        "transition-property": "underlay-opacity, underlay-padding",
-        "transition-duration": "0.55s",
+        // No transitions: while one runs, the whole chart is redrawn every
+        // frame -- with hundreds of agents starting and stopping, that was
+        // nearly always, and half a phone's time. The pulse below switches.
       },
     },
     { selector: 'node[role = "ceo"]', style: { "font-size": 13, "font-weight": 600 } },
@@ -100,8 +103,10 @@ function stylesheet() {
         "corner-radius": 14,
       },
     },
-    { selector: "node.live", style: { "underlay-opacity": 0.18 } },
-    { selector: "node.live.pulse", style: { "underlay-opacity": 0.5, "underlay-padding": 11 } },
+    // (The same padding pulsing or not: a change of size made every team box
+    // around the node be measured again.)
+    { selector: "node.live", style: { "underlay-opacity": 0.22, "underlay-padding": 11 } },
+    { selector: "node.live.pulse", style: { "underlay-opacity": 0.42 } },
     { selector: "node.fresh", style: { "underlay-color": p.fresh, "underlay-opacity": 0.55, "underlay-padding": 12 } },
     { selector: "node.paused", style: { "border-style": "dashed", "border-width": 3, "border-color": p.muted } },
     {
@@ -183,6 +188,9 @@ export class OrgGraph {
       boxSelectionEnabled: false,
       autoungrabify: true,
       selectionType: "single",
+      // Every change repaints the whole canvas: at a phone's 3x that's 2.25
+      // times the pixels of 2x, for no difference you can see at this size.
+      pixelRatio: Math.min(window.devicePixelRatio || 1, 2),
     });
     const cy = this.cy;
     cy.on("tap", 'node[kind = "agent"]', (ev) => this.onSelect(ev.target.data("agentId")));
@@ -202,6 +210,7 @@ export class OrgGraph {
     container.addEventListener("wheel", () => (this.autoFit = false), { passive: true });
     this.pulseOn = false;
     this.pulseTimer = setInterval(() => {
+      if (document.hidden) return; // (a repaint nobody sees)
       this.pulseOn = !this.pulseOn;
       cy.batch(() => cy.nodes(".live").toggleClass("pulse", this.pulseOn));
     }, 650);
@@ -247,6 +256,7 @@ export class OrgGraph {
     this.destroyed = true;
     clearInterval(this.pulseTimer);
     clearTimeout(this.fitTimer);
+    clearTimeout(this.syncTimer);
     this.resizeObserver.disconnect();
     this.themeQuery.removeEventListener?.("change", this.onTheme);
     this.cy.destroy();
@@ -378,9 +388,28 @@ export class OrgGraph {
    * opts: {rootId, live: Set, queued: Map (id -> place in the model queue),
    *        selected, showFired, showWaits, collapsed: Set}
    */
+  /** Bring the chart up to date -- at most every SYNC_MS: with hundreds of
+   *  agents updates come 10 times a second, and each one repainted the
+   *  whole canvas (a third of a phone's time). The first after a quiet spell
+   *  is drawn at once (a tap shows at once), the rest catch up together. */
   sync(agents, opts) {
     if (this.destroyed) return;
     this.lastSync = [agents, opts];
+    const wait = (this.syncedAt || 0) + SYNC_MS - performance.now();
+    if (wait <= 0 && !this.syncTimer) {
+      this._syncNow(agents, opts);
+      return;
+    }
+    if (!this.syncTimer) {
+      this.syncTimer = setTimeout(() => {
+        this.syncTimer = null;
+        if (!this.destroyed && this.lastSync) this._syncNow(...this.lastSync);
+      }, Math.max(wait, 0));
+    }
+  }
+
+  _syncNow(agents, opts) {
+    this.syncedAt = performance.now();
     const cy = this.cy;
     const colors = palette().status;
     if (opts.rootId !== this.rootId) {

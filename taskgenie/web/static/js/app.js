@@ -1307,10 +1307,18 @@ function FilesView() {
   const [sel, setSel] = useState(null);
   const [preview, setPreview] = useState(null);
   const q = sessionQuery();
+  // The listing this tab has: the server says "unchanged" instead of
+  // sending (and this drawing) thousands of rows again.
+  const version = useRef(null);
   usePoll(async (stopped) => {
     try {
-      const d = await api(`/api/workspace?${q}`);
-      if (!stopped()) { setData(d); setErr(null); }
+      const since = version.current ? `&since=${enc(version.current)}` : "";
+      const d = await api(`/api/workspace?${q}${since}`);
+      if (stopped()) return;
+      setErr(null);
+      if (d.unchanged) return;
+      version.current = d.version || null;
+      setData(d);
     } catch (e) {
       if (!stopped()) setErr(e.message);
     }

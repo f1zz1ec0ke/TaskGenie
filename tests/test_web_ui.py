@@ -1127,6 +1127,44 @@ async def test_workspace_endpoints_are_safe(tmp_path: Path) -> None:
     print("[workspace_endpoints_are_safe] OK")
 
 
+async def test_a_big_workspace_isnt_walked_and_sent_every_poll(tmp_path: Path) -> None:
+    """A 380-agent run's project: 7,855 files on Docker Desktop's shared
+    folder took 4 s to list, every 4 s per open Files tab, and 1.7 MB went
+    to the phone each time. The listing is reused for a while (5x what the
+    walk took), and a browser that has it is told "unchanged"."""
+    from taskgenie.web import server as server_module
+
+    with isolated(tmp_path):
+        session = Session.create("listing task")
+        session.project_dir.mkdir(parents=True, exist_ok=True)
+        (session.project_dir / "a.txt").write_text("a", encoding="utf-8")
+        session.save()
+        sid = session.session_id
+        saved = server_module.LISTING_MIN_AGE
+        server_module.LISTING_MIN_AGE = 0.3
+        try:
+            async with web_client(_FakeManager()) as (client, _hub, _broker):
+                await _sign_in(client)
+                url = f"/api/workspace?session={sid}"
+                first = await (await client.get(url)).json()
+                assert [f["path"] for f in first["files"]] == ["a.txt"]
+                version = first["version"]
+                same = await (await client.get(f"{url}&since={version}")).json()
+                assert same == {"unchanged": True, "version": version}, same
+                # Written just now: the listing in hand is reused a moment...
+                (session.project_dir / "b.txt").write_text("b", encoding="utf-8")
+                again = await (await client.get(f"{url}&since={version}")).json()
+                assert again.get("unchanged"), again
+                # ...then walked again, and the browser gets the new one.
+                await asyncio.sleep(0.4)
+                fresh = await (await client.get(f"{url}&since={version}")).json()
+                assert [f["path"] for f in fresh["files"]] == ["a.txt", "b.txt"], fresh
+                assert fresh["version"] != version
+        finally:
+            server_module.LISTING_MIN_AGE = saved
+    print("[a_big_workspace_isnt_walked_and_sent_every_poll] OK")
+
+
 async def test_workspace_pictures_are_shown_safely(tmp_path: Path) -> None:
     """The Files tab shows the screenshots agents take: a picture is sent for
     an <img> only if its bytes are a PNG, JPEG, GIF or WebP -- not by its
@@ -1455,6 +1493,7 @@ async def _async_tests(root: Path) -> None:
     await test_run_mode_refuses_session_management(root / "runmode")
     await test_workspace_endpoints_are_safe(root / "files")
     await test_workspace_pictures_are_shown_safely(root / "pictures")
+    await test_a_big_workspace_isnt_walked_and_sent_every_poll(root / "listing")
     await test_session_driven_from_a_websocket_client(root / "e2e")
     await test_session_manager_runs_one_session_at_a_time(root / "one")
     await test_error_turn_offers_a_follow_up(root / "error")
