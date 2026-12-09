@@ -13,8 +13,9 @@ tests, the CLI's helpers -- `current_org()` is a process-wide default org.
 
 from __future__ import annotations
 
+import itertools
 from contextvars import ContextVar
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from taskgenie.agent import Agent
@@ -39,6 +40,9 @@ class Org:
         # The session is paused (SessionManager.pause): every agent holds at
         # its next turn boundary, those hired meanwhile included.
         self.holding = False
+        # Leads' meetings, by id (see meetings.py): in memory only.
+        self.meetings: dict[str, Any] = {}
+        self.meeting_seq = itertools.count(1)
 
     def __repr__(self) -> str:
         return f"Org(session_id={self.session_id!r}, agents={len(self.agents)})"

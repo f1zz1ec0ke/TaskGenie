@@ -28,6 +28,7 @@ Two storage zones per session:
 | `taskgenie/agent.py` | `Agent` class. Run loop, tool dispatch, compaction integration, pipeline guard, mail (inbox, `message`, waking `await_results`, reply runs), `check_status`. Most "agent behavior" lives here. |
 | `taskgenie/llm.py` | `LMStudioClient`. Retry-with-backoff, streaming; every call goes through `LLM.scheduler`. |
 | `taskgenie/scheduler.py` | `SlotScheduler`: TaskGenie's own model queue. Never more requests in flight than the server's slots; lanes (CEO, managers + system, workers, background), reserved priority slots, a system cap. Thread-safe: one queue for every session's loop. |
+| `taskgenie/meetings.py` | Leads' meetings: `call_meeting` (the CEO approves every one with `decide_meeting`), rounds where every attendee speaks at once -- a busy one by mail answered with `speak`, an idle one in a reply-style run -- then the chair's minutes, saved under `meetings/` and mailed to attendees and the CEO. In memory (`Org.meetings`); `directory` lists the leads. |
 | `taskgenie/org.py` | `Org`: one session's agents (by id) and its scratch / workspace roots; `current_org()`. |
 | `taskgenie/events.py` | In-process `EventBus`. Subscribers get `asyncio.Queue`s on their own loop; publishing from another thread hands events over with `call_soon_threadsafe`. |
 | `taskgenie/result.py` | `RunResult` dataclass + `to_tool_payload()` (the JSON shape parents see via `await_results`). |
@@ -225,6 +226,13 @@ Two storage zones per session:
   still working on the answer (`Agent._unanswered_refusal`): ending the
   turn cancels them, and the answer would be lost. A reply run always
   answers its sender, even if cancelled before its first step.
+
+- **Leads talk to leads; workers stay in their chain.** `_resolve_recipient`:
+  anyone may message their own team and their own manager; a lead (CEO or
+  manager) may also message any manager. The CEO is reached only through
+  one's own chain. A meeting's turns obey the reply-run rules: an idle
+  attendee's turn is a run with `answering=True`, so it wakes no one
+  outside its team.
 
 - **Harness messages on the user's behalf are notices.** Post them with
   `post_user_message(..., notice=True)`: an untagged one is taken for

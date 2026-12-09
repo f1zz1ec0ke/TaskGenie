@@ -34,6 +34,10 @@ EventKind = Literal[
     # to_id / to_name / text / reply) and a recipient reading its mail.
     "mail",
     "mail_read",
+    # Leads' meetings (meetings.py; emitted by the chair): action
+    # requested / started / declined / round / closed, meeting_id, agenda,
+    # attendees (names), and the minutes' path once closed.
+    "meeting",
     # The conversation with the user: the CEO's `reply_to_user` (role
     # "ceo"), and what the user said (role "user": a new task, an answer,
     # a follow-up).

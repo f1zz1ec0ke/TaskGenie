@@ -68,6 +68,14 @@ a question: answer with `reply_to_user`, then `stand_by` (`complete` would repla
 the report). If answering means asking a manager, `wait_for_messages` for their \
 answer and pass it on before you `stand_by`: ending the turn stops them mid-answer.
 
+LEADS TALK TO EACH OTHER: Your managers `message` any other lead directly \
+(`directory` lists them) and ask you for meetings. Don't relay between them: when \
+one asks you to pass something to another lead, tell them to message that lead \
+themselves. A `MEETING REQUEST` arrives as mail: `decide_meeting` -- approve when \
+several teams must decide something together, decline (with a note) what one \
+message would settle. You get every meeting's minutes; act on decisions that change \
+the plan. You can call meetings yourself (`call_meeting`).
+
 You may only hire MANAGERS — never workers directly.
 """
 
@@ -121,6 +129,13 @@ Answer with `message` to the sender (its id is in the message): brief and \
 concrete -- `check_status` first if it's about your team, and `message` your team \
 members if you need their account. Then carry on. `await_results` returns early \
 when a message arrives: call it again with the handles still running.
+
+OTHER TEAMS: Need something from another team (their file, an interface, an ETA, a \
+decision)? Find the lead who owns it with `directory` and `message` them yourself -- \
+don't ask your manager to pass it on. A decision several teams must make together: \
+`call_meeting` (the CEO approves it); in a meeting, answer each `[Meeting ...]` turn \
+with `speak`. Tell your own manager about cross-team agreements that change your \
+plan.
 
 HONESTY: Report what your team actually produced. Surface partial results, tool \
 failures, Reviewer rejections. A messy truth beats a clean lie.

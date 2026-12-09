@@ -166,7 +166,10 @@ async def test_who_may_message_whom() -> None:
             name="Docs", role_type="manager", system_prompt="m", parent=ceo, depth=1
         )
         ceo.children.append(other)
-        assert "isn't in your team" in await mgr._tool_message(other.id, "hi")
+        # Leads reach any lead; a worker stays in its chain.
+        other.status = "working"
+        assert "Sent to Docs" in await mgr._tool_message(other.id, "hi")
+        assert "isn't in your team" in await wkr._tool_message(other.id, "hi")
         assert "no manager" in await ceo._tool_message("manager", "hi")
         assert "no agent" in await ceo._tool_message("nobody-1", "hi")
         wkr.status = "working"

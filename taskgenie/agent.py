@@ -10,6 +10,7 @@ import time
 import uuid
 from typing import Any, Literal
 
+from taskgenie import meetings
 from taskgenie.archivist import (
     CompactionSkipped,
     CompactionTransientFailure,
@@ -1534,6 +1535,8 @@ class Agent:
 
     def _mail_label(self, entry: dict[str, Any]) -> str:
         """How a piece of mail introduces itself in the history."""
+        if entry.get("label"):
+            return str(entry["label"])  # (a meeting's: see meetings.py)
         sender_id = entry.get("from_id")
         if not sender_id:
             return "[Message from the user, who is supervising this run]"
@@ -1545,6 +1548,8 @@ class Agent:
             who = f"{name}, your direct report"
         elif sender is not None and self._is_ancestor_of(sender):
             who = f"{name}, in your team"
+        elif sender is not None and sender.role_type == "manager":
+            who = f"{name}, a lead in another team"
         else:
             who = name
         kind = "Reply from" if entry.get("reply") else "Message from"
@@ -1580,7 +1585,9 @@ class Agent:
         return False
 
     def _resolve_recipient(self, to: str) -> Agent | str:
-        """Someone this agent may message: anyone below it, or its manager."""
+        """Someone this agent may message: anyone below it, its manager, and
+        -- for a lead -- any other manager in the company (leads talk to each
+        other directly: the CEO had become everyone's relay)."""
         key = (to or "").strip()
         if key.lower() in ("manager", "parent", "boss"):
             if self.parent is None:
@@ -1598,10 +1605,17 @@ class Agent:
             )
         if target is self:
             return "that's you"
-        if target is not self.parent and not self._is_ancestor_of(target):
+        peer = self.role_type != "worker" and target.role_type == "manager"
+        if target is not self.parent and not self._is_ancestor_of(target) and not peer:
+            if self.role_type == "worker":
+                return (
+                    f"{target.name} isn't in your team: you can message anyone below "
+                    "you and your own manager (ask your manager to reach other teams)"
+                )
             return (
-                f"{target.name} isn't in your team: you can message anyone below you "
-                "and your own manager"
+                f"you can't message {target.name}: leads message anyone below them, "
+                "their own manager and any other lead (`directory`); the CEO is "
+                "reached through your own chain"
             )
         if target.status == "fired":
             return f"{target.name} was fired"
@@ -2459,6 +2473,14 @@ class Agent:
             return await self._tool_wait_for_messages(**args)
         if name == "reply_to_user":
             return self._tool_reply_to_user(**args)
+        if name == "directory":
+            return meetings.directory(self, **args)
+        if name == "call_meeting":
+            return meetings.call(self, **args)
+        if name == "decide_meeting":
+            return meetings.decide(self, **args)
+        if name == "speak":
+            return meetings.speak(self, **args)
         dispatcher = REGISTRY.dispatcher(name)
         if dispatcher is not None:
             return await dispatcher(self, args)
