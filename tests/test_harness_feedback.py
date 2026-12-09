@@ -226,13 +226,19 @@ def test_claimed_paths_are_paths() -> None:
         "main.js/crashSystem.js; render.js/main.js caveat; "
         "qa/evidence/GROUP_C_RESULTS.json/.md; import from './track/TrackAPI.js'; "
         "CrowdArea/CrowdAreas.js; src/audio/CrowdArea/CrowdAreas.js; "
-        "pkg/x.js; src/missing.js; .github/ci.yml"
+        "pkg/x.js; src/missing.js; .github/ci.yml; detectOffCourse 2.0 s/1.5 s; "
+        "240 s/22.5-min caveat; 10 m/s.; audio/engine.mp3"
     )
     claimed = {m.group(1).rstrip(".,:;)") for m in _CLAIMED_PATH.finditer(report)}
     paths = sorted(c for c in claimed if _claims_a_path(c))
     missing = [c for c in paths if not _in_workspace(base, c)]
     # Found under game/ (two and three folders down); node_modules isn't searched.
-    assert missing == [".github/ci.yml", "pkg/x.js", "src/missing.js"], (
+    assert missing == [
+        ".github/ci.yml",
+        "audio/engine.mp3",
+        "pkg/x.js",
+        "src/missing.js",
+    ], (
         paths,
         missing,
     )

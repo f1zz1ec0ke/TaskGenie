@@ -171,9 +171,11 @@ _PLACEHOLDER_REPORT = re.compile(
 
 
 # A path a report claims: with a folder in it (`src/game.js`), not a URL,
-# a version ("v1.0.8") or a library ("Three.js").
+# a version ("v1.0.8") or a library ("Three.js"); an extension has a letter
+# in it, so units aren't paths ("2.0 s/1.5 s", "240 s/22.5-min").
 _CLAIMED_PATH = re.compile(
-    r"(?<![\w/:.@-])((?:[\w.-]+/)+[\w.-]*\.[A-Za-z0-9]{1,8})(?![\w/])"
+    r"(?<![\w/:.@-])((?:[\w.-]+/)+[\w.-]*\.(?=[0-9]*[A-Za-z])[A-Za-z0-9]{1,8})"
+    r"(?![\w/-])"
 )
 
 
