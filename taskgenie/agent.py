@@ -4,10 +4,12 @@ import asyncio
 import itertools
 import json
 import logging
+import os
 import posixpath
 import re
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Literal
 
 from taskgenie.archivist import (
@@ -109,6 +111,7 @@ _WRITE_TOOLS = {
     "write_workspace": ("workspace", "path"),
     "edit_workspace": ("workspace", "path"),
     "copy_to_workspace": ("workspace", "workspace_path"),
+    "restore_workspace": ("workspace", "path"),
     "write_file": ("scratch", "path"),
 }
 
@@ -167,6 +170,23 @@ _PLACEHOLDER_REPORT = re.compile(
 )
 
 
+# A path a report claims: with a folder in it (`src/game.js`), not a URL,
+# a version ("v1.0.8") or a library ("Three.js").
+_CLAIMED_PATH = re.compile(
+    r"(?<![\w/:.@-])((?:[\w.-]+/)+[\w.-]*\.[A-Za-z0-9]{1,8})(?![\w/])"
+)
+
+
+def _in_workspace(base: Path, rel: str) -> bool:
+    """Whether `rel` is a file in the workspace at `base` (in a thread)."""
+    if "://" in rel or rel.startswith(("/", "../")):
+        return True  # (not a workspace path: not this check's business)
+    try:
+        return os.path.lexists(base / posixpath.normpath(rel))
+    except (OSError, ValueError):
+        return True
+
+
 def _charter_line(agent: Agent, limit: int = 120) -> str:
     """The first line of an agent's charter (what it owns)."""
     prompt = agent.system_prompt or ""
@@ -176,6 +196,13 @@ def _charter_line(agent: Agent, limit: int = 120) -> str:
     if not line:
         return agent.role_type
     return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
+
+
+# Arguments sent under another tool's name for the same thing: taken as
+# meant (unambiguous: the tool has no such argument).
+_ARG_ALIASES: dict[str, dict[str, str]] = {
+    "message": {"task": "text", "message": "text", "content": "text"},
+}
 
 
 def _fit_args(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
@@ -190,6 +217,10 @@ def _fit_args(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | No
         return args, None
     params = (schema.get("function") or {}).get("parameters") or {}
     props = params.get("properties") or {}
+    for wrong, right in _ARG_ALIASES.get(name, {}).items():
+        # (A message sent with `task` -- assign's word -- failed outright.)
+        if args.get(right) is None and args.get(wrong) is not None:
+            args = {**{k: v for k, v in args.items() if k != wrong}, right: args[wrong]}
     missing = [k for k in params.get("required") or [] if args.get(k) is None]
     if missing:
 
@@ -697,6 +728,13 @@ class Agent:
     def _init_runtime(self) -> None:
         """State that only lives while the process runs (not saved)."""
         self.side_tasks: set[asyncio.Task[Any]] = set()  # reply runs
+        # Workspace files this run (assignment) wrote: in its result.
+        self._run_files: set[str] = set()
+        # Handle -> the file in scratch its report was saved to.
+        self._reports_saved: dict[str, str] = {}
+        # The run whose report was refused for naming missing files (see
+        # _missing_files_refusal).
+        self._missing_refused_in: asyncio.Task[Any] | None = None
         # Holding at a turn boundary now (paused, or its session is: see
         # settled()).
         self._held = False
@@ -769,7 +807,9 @@ class Agent:
         # whole life. (The saved stats stay cumulative.)
         base = self._run_compaction_base
         stats = {k: v - base.get(k, 0) for k, v in self.compaction_stats.items()}
-        return RunResult(compaction_stats=stats, **kwargs)
+        return RunResult(
+            compaction_stats=stats, files_written=sorted(self._run_files), **kwargs
+        )
 
     def _take_follow_ups(self) -> list[dict[str, Any]]:
         """Follow-ups buffered since the last RunResult, marking them
@@ -1042,6 +1082,17 @@ class Agent:
     _TERMINAL_KINDS = frozenset({"done", "error", "exhausted"})
 
     async def run(self, task: str, *, answering: bool = False) -> RunResult:
+        """`_run_turns`, and when a worker's run ends (however), a commit of
+        the workspace's history (versions.py): what it changed, under its
+        name."""
+        try:
+            return await self._run_turns(task, answering=answering)
+        finally:
+            versions = getattr(self.org, "versions", None)
+            if versions is not None and self.role_type == "worker":
+                versions.request(self, _as_text(task))
+
+    async def _run_turns(self, task: str, *, answering: bool = False) -> RunResult:
         """Execute the agent loop: narrate, call LLM, dispatch tools, repeat until terminal.
 
         `answering`: a short run to answer a message while the agent is
@@ -1056,6 +1107,7 @@ class Agent:
         before = (self.status, self.current_task)
         base_before = self._run_compaction_base
         self._run_compaction_base = dict(self.compaction_stats)
+        files_before, self._run_files = self._run_files, set()
         self.messages.append({"role": "user", "content": task})
         self.current_task = task
         # (A reply run: tagged, so the view keeps a blocker or question it
@@ -1067,8 +1119,10 @@ class Agent:
                 return await self._run_body(drain=False)
             finally:
                 self._status_before_reply = None
-                # Back to the assignment's counts.
+                # Back to the assignment's counts (and its files: a reply's
+                # are its own).
                 self._run_compaction_base = base_before
+                self._run_files = files_before | self._run_files
                 if self.status != "fired":
                     self.current_task = before[1]
                     # With the task, or views keep showing the message
@@ -1206,6 +1260,12 @@ class Agent:
                     f"{c.name} ({c.role_type}, id {c.id}): {c.status}"
                     for c in self.children
                 )
+            )
+        if self._reports_saved:
+            recent = list(self._reports_saved.items())[-20:]
+            lines.append(
+                "Reports you received, saved in your scratch (`read_file`): "
+                + ", ".join(f"{h} -> {rel}" for h, rel in recent)
             )
         for where in ("workspace", "scratch"):
             paths = sorted(p for p, w in self.files_touched.items() if w == where)
@@ -1413,7 +1473,13 @@ class Agent:
                 # Fired (or the session is stopping): the sender still
                 # hears back, then the cancellation goes on.
                 stopped = True
-                text = f"(stopped before answering: {self.name} is {self.status})"
+                why = (
+                    "they were fired"
+                    if self.status == "fired"
+                    else "their run was ended -- the session stopped, or the "
+                    "turn that asked was over"
+                )
+                text = f"({self.name} was stopped before answering: {why})"
             except Exception as e:  # noqa: BLE001 -- the sender still hears back
                 text = f"(couldn't answer: {type(e).__name__}: {e})"
             send_reply(text)
@@ -1483,6 +1549,40 @@ class Agent:
             "If the work isn't done yet, finish it first (a deliverable a worker's tool "
             "writes: `assign` it to a worker). Then `complete` with what you did, "
             "where it is and how you checked it."
+        )
+
+    async def _missing_files_refusal(self, args: dict[str, Any]) -> str | None:
+        """An error for a `complete` whose report names workspace files that
+        aren't there -- a live run's managers completed twice claiming files
+        never written, caught only because someone listed the workspace.
+        Paths with a folder in them (`src/game.js`, not "Three.js"), checked
+        once per run: completing again goes through (a file named on purpose,
+        "tests/old.py was removed")."""
+        if self._run_answering or not self.workspace_dir:
+            return None
+        run = asyncio.current_task()
+        if run is not None and run is self._missing_refused_in:
+            return None
+        report = _as_text(args.get("report") or "")
+        claimed = sorted(
+            {m.group(1).rstrip(".,:;)") for m in _CLAIMED_PATH.finditer(report)}
+        )
+        if not claimed:
+            return None
+        base = Path(self.workspace_dir)
+        missing = await asyncio.to_thread(
+            lambda: [c for c in claimed[:40] if not _in_workspace(base, c)]
+        )
+        if not missing:
+            return None
+        self._missing_refused_in = run
+        shown = ", ".join(missing[:8]) + (" ..." if len(missing) > 8 else "")
+        return (
+            f"[error] Your report names workspace files that aren't there: {shown}. "
+            "Check with `list_workspace` / `file_info`: if a deliverable is missing, "
+            "finish it (or say so in the report); if it's in your scratch, "
+            "`copy_to_workspace` it. If you name it on purpose (removed, planned), "
+            "call `complete` again as it is."
         )
 
     def _unread_mail_refusal(self, tool: str) -> str | None:
@@ -2141,6 +2241,13 @@ class Agent:
                         {"role": "tool", "tool_call_id": tc["id"], "content": refusal}
                     )
                     continue
+                if name == "complete" and (
+                    refusal := await self._missing_files_refusal(args)
+                ):
+                    self.messages.append(
+                        {"role": "tool", "tool_call_id": tc["id"], "content": refusal}
+                    )
+                    continue
 
                 if name == "stand_by" and self.role_type == "ceo":
                     still = [
@@ -2418,6 +2525,8 @@ class Agent:
         path = args.get(key)
         if isinstance(path, str) and path:
             self.files_touched[_norm_rel(path)] = where
+            if where == "workspace":
+                self._run_files.add(_norm_rel(path))
 
     def _build_assistant_message(
         self,
@@ -2582,12 +2691,24 @@ class Agent:
                 )
             }
         if child._busy():
-            return {
-                "error": (
-                    f"{child.name} is already running another task. "
-                    "Call `await_results` on the existing task_handle before re-assigning."
-                )
-            }
+            # Which task, and whose: "already running" read as "idle but
+            # stuck" to leads whose worker was simply still busy.
+            mine = next(
+                (
+                    h
+                    for h, t in self.task_assignments.items()
+                    if not t.done() and self.task_targets.get(h) == child.id
+                ),
+                None,
+            )
+            how = (
+                f"your task {mine} is still running: `await_results` it first (or "
+                "`message` them to change course)"
+                if mine
+                else "on a task someone else gave them: `message` them, or assign "
+                "the work to someone free"
+            )
+            return {"error": f"{child.name} is still working, {how}."}
 
         task_handle = f"task-{uuid.uuid4().hex[:6]}"
         coro_task = asyncio.create_task(child.run(task), name=task_handle)
@@ -2682,6 +2803,7 @@ class Agent:
                     else {"status": "done", "report": str(r)}
                 )
             self._delivered_handles.add(h)
+        await self._save_reports(results)
         if holding and not mail.is_set():
             names = ", ".join(a.name for a in holding)
             results["_note"] = {
@@ -2704,6 +2826,49 @@ class Agent:
                 ),
             }
         return results
+
+    async def _save_reports(self, results: dict[str, dict[str, Any]]) -> None:
+        """Keep each finished report in this agent's scratch (reports/), and
+        say where: after a compaction the handle -- and the report -- were
+        gone from the history, and a lead had its worker write a long report
+        again from scratch."""
+        todo = []
+        for h, payload in results.items():
+            if payload.get("status") != "done" or not payload.get("report"):
+                continue
+            child = self.org.agents.get(self.task_targets.get(h, ""))
+            name = child.name if child else "agent"
+            rel = f"reports/{h}-{re.sub(r'[^A-Za-z0-9_-]+', '_', name)[:40]}.md"
+            files = payload.get("files_written") or []
+            text = (
+                f"# Report from {name} ({h})\n\n"
+                + (f"Files written: {', '.join(files)}\n\n" if files else "")
+                + str(payload["report"])
+                + "\n"
+            )
+            todo.append((h, rel, text))
+        if not todo or not self.scratch_dir:
+            return
+        from taskgenie.tools.work import _make_parents, _safe_path, _write_text_safe
+
+        base = Path(self.scratch_dir)
+
+        def write() -> list[str]:
+            done = []
+            for h, rel, text in todo:
+                try:
+                    p = _safe_path(str(base), rel)
+                    _make_parents(p, base)
+                    _write_text_safe(p, base, text, "overwrite")
+                except (OSError, ValueError):
+                    continue
+                done.append(h)
+            return done
+
+        for h in await asyncio.to_thread(write):
+            rel = next(r for k, r, _ in todo if k == h)
+            results[h]["report_saved"] = f"{rel} (in your scratch: `read_file`)"
+            self._reports_saved[h] = rel
 
     def _result_for_missing_handle(self, handle: str) -> dict[str, Any]:
         """Payload for a handle with no live task in this process: either a

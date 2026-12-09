@@ -160,7 +160,13 @@ _READ_WORKSPACE_SCHEMA = {
             "Read a file from the SHARED WORKSPACE. The workspace is where the team's "
             "deliverable artifacts live -- code, docs, art, anything the user will keep. "
             "Use this to verify what other agents have produced, or to extend an existing "
-            "file. Distinct from `read_file` (your private scratch)."
+            "file. Distinct from `read_file` (your private scratch).\n"
+            "The first line says which version you read: `[workspace/path: bytes, lines, "
+            "sha256, modified]` -- cite the sha when you report on it, and compare it "
+            "with a later read to see whether someone changed the file.\n"
+            "A big file: read only the lines you need (`start_line` / `end_line`; "
+            "`search_workspace` finds them) instead of all of it -- checking a 3-line "
+            "edit in a 30 KB doc costs ~100 tokens instead of ~8,000."
         ),
         "parameters": {
             "type": "object",
@@ -168,7 +174,15 @@ _READ_WORKSPACE_SCHEMA = {
                 "path": {
                     "type": "string",
                     "description": "Path relative to the workspace root.",
-                }
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": "First line to show (1-based). Default: the start.",
+                },
+                "end_line": {
+                    "type": "integer",
+                    "description": "Last line to show (inclusive). Default: the end.",
+                },
             },
             "required": ["path"],
         },
@@ -236,10 +250,11 @@ _WRITE_WORKSPACE_SCHEMA = {
             "  - 'create' (DEFAULT, almost always the right choice): FAILS if the file "
             "already exists. Catches accidental clobbers loud rather than silent. If you "
             "got 'file exists', SWITCH TO `edit_workspace` -- do NOT retry with overwrite.\n"
-            "  - 'overwrite': replaces existing content WHOLESALE. Use ONLY when you are "
-            "regenerating a file from scratch with NO regard for prior content (e.g. you "
-            "did NOT call read_workspace on this path). If you read the file first, you "
-            "should be editing, not overwriting.\n"
+            "  - 'overwrite': replaces existing content WHOLESALE -- only a version you "
+            "have seen: you read it (`read_workspace` or `file_info`) or wrote it, and "
+            "nobody changed it since. Otherwise it's refused ('you haven't seen this "
+            "version'): someone else's work would be lost. To change part of a file, "
+            "`edit_workspace`; to replace it whole, read it, then overwrite.\n"
             "  - 'append': appends to the existing file (creates if missing). Safe for "
             "log-style additions where order matters and no rewriting is needed."
         ),
@@ -310,12 +325,184 @@ _LIST_WORKSPACE_SCHEMA = {
     "function": {
         "name": "list_workspace",
         "description": (
-            "List every file currently in the shared workspace, with byte sizes. Use this "
-            "to discover what teammates have produced, to verify a subordinate actually "
+            "List the files in the shared workspace, with byte sizes. Use this to "
+            "discover what teammates have produced, to verify a subordinate actually "
             "delivered files (not just claimed to in their report), or to plan how a new "
-            "file should fit alongside the existing ones."
+            "file should fit alongside the existing ones. In a big workspace, list only "
+            "the folder you need (`path`) and how deep (`depth`): the whole tree can be "
+            "thousands of lines."
         ),
-        "parameters": {"type": "object", "properties": {}},
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "A folder to list (relative to the workspace root). Default: everything.",
+                },
+                "depth": {
+                    "type": "integer",
+                    "description": "Levels of folders to show (1 = just its files and subfolders with their file counts). Default: all.",
+                },
+            },
+        },
+    },
+}
+
+_SEARCH_WORKSPACE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "search_workspace",
+        "description": (
+            "Find text in the shared workspace's files: every matching line as "
+            "`path:line: text`, long lines cut down to the match. Instant next to "
+            "reading whole files -- find the lines, then `read_workspace` with "
+            "`start_line` / `end_line` for the context.\n"
+            "Plain text by default (`?bikeHD=1000` finds itself); `regex: true` for a "
+            "Python regular expression. Dependency and cache folders (node_modules, "
+            "__pycache__, ...) and binary files are skipped.\n"
+            "Failure modes: 1. 'bad regex' -- fix the pattern, or search plain text. "
+            "2. Too many matches -- narrow `path` or the pattern; the count of all "
+            "matches is still given."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "What to find."},
+                "path": {
+                    "type": "string",
+                    "description": "A folder or file to search in (relative to the workspace root). Default: everything.",
+                },
+                "regex": {
+                    "type": "boolean",
+                    "description": "Treat the pattern as a regular expression. Default false.",
+                },
+                "ignore_case": {"type": "boolean", "description": "Default false."},
+                "max_matches": {
+                    "type": "integer",
+                    "description": f"Most matching lines to show (default 50, max {300}).",
+                },
+            },
+            "required": ["pattern"],
+        },
+    },
+}
+
+_FILE_INFO_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "file_info",
+        "description": (
+            "Identify workspace files without reading them: bytes, lines, md5, sha256 "
+            "and modified time of each -- or, for a folder, every file in it with its "
+            "sha256 and one digest of the whole folder (to check a tree didn't change "
+            'between two moments). Use it to verify a gate or a claim ("the file is '
+            '650220ed...") directly, instead of asking someone to run md5sum. Instant '
+            "and free."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Files or folders, relative to the workspace root (up to 50).",
+                },
+            },
+            "required": ["paths"],
+        },
+    },
+}
+
+_WORKSPACE_HISTORY_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "workspace_history",
+        "description": (
+            "The workspace's history: TaskGenie commits it each time a worker finishes "
+            "a task (author: the worker, message: its task). Newest first, each with its "
+            "commit id, time, author and how much it changed. Give `path` for one file "
+            "or folder's history. Use the ids with `workspace_diff` (what changed) and "
+            "`restore_workspace` (put a file back)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "A file or folder. Default: everything.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Most commits (default 20, max 200).",
+                },
+            },
+        },
+    },
+}
+
+_WORKSPACE_DIFF_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "workspace_diff",
+        "description": (
+            "What changed in the workspace, as a diff: by default, everything changed "
+            "since the last commit (work not committed yet). `since`: a commit id from "
+            "`workspace_history` (or HEAD~3) -- changes from then to now; add `until` "
+            "for between two commits. `stat: true` for just the files and line counts "
+            "(start there on a big change). Use it to see exactly what a teammate or "
+            "fixer changed instead of re-reading whole files, or to prove tests "
+            "weren't touched (an empty diff of tests/)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "A file or folder. Default: everything.",
+                },
+                "since": {
+                    "type": "string",
+                    "description": "A commit id. Default: the last commit.",
+                },
+                "until": {
+                    "type": "string",
+                    "description": "A commit id. Default: now (the files as they are).",
+                },
+                "stat": {
+                    "type": "boolean",
+                    "description": "Just files and counts. Default false.",
+                },
+            },
+        },
+    },
+}
+
+_RESTORE_WORKSPACE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "restore_workspace",
+        "description": (
+            "Put a workspace file back as it was at a commit (`workspace_history` "
+            "lists them): a revert. The file as it is now is committed first, so "
+            "nothing is lost -- restoring is undoable the same way.\n"
+            "Failure modes: 1. 'not in that commit' -- the file didn't exist then "
+            "(check `workspace_history` with its path). 2. 'not a commit' -- use an "
+            "id from `workspace_history`."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "The file, relative to the workspace root.",
+                },
+                "commit": {
+                    "type": "string",
+                    "description": "The commit id to restore it from.",
+                },
+            },
+            "required": ["path", "commit"],
+        },
     },
 }
 
@@ -595,6 +782,8 @@ def _make_parents(p: Path, base: Path | str) -> None:
 # from a snippet (head, tail, grep). Whole, it held hundreds of MB in the
 # process every session shares, and came back in thousands of pieces.
 READ_MAX_BYTES = 4 * 1024 * 1024
+# The biggest file read_workspace reads part of (start_line / end_line).
+RANGE_MAX_BYTES = 64 * 1024 * 1024
 
 
 class _TooLargeError(OSError):
@@ -774,9 +963,17 @@ def _read_text_safe(p: Path, base: Path, limit: int | None = None) -> str:
     friendly tool error string); raises `_UnsafeOpenError` on hardlink
     or parent-symlink traversal.
     """
+    return _read_bytes_safe(p, base, limit)[0].decode("utf-8")
+
+
+def _read_bytes_safe(
+    p: Path, base: Path, limit: int | None = None
+) -> tuple[bytes, os.stat_result]:
+    """`_read_text_safe`'s bytes, and the file's stat as opened."""
     fd = _safe_open(p, base, os.O_RDONLY)
     try:
-        if limit is not None and (size := os.fstat(fd).st_size) > limit:
+        st = os.fstat(fd)
+        if limit is not None and (size := st.st_size) > limit:
             raise _TooLargeError(errno.EFBIG, f"{size} bytes")
         chunks: list[bytes] = []
         total = 0
@@ -792,7 +989,7 @@ def _read_text_safe(p: Path, base: Path, limit: int | None = None) -> str:
             chunks.append(chunk)
     finally:
         os.close(fd)
-    return b"".join(chunks).decode("utf-8")
+    return b"".join(chunks), st
 
 
 def _path_safety_error(label: str, e: OSError) -> str | None:
@@ -942,7 +1139,9 @@ async def _read_workspace(agent: Any, args: dict[str, Any]) -> str:
 
 
 def _read_workspace_io(agent: Any, args: dict[str, Any]) -> tuple[str, bool]:
-    """(what the agent sees, whether the file was read)."""
+    """(what the agent sees, whether the file was read). The text comes
+    after a line saying which version it is (bytes, lines, sha256, mtime);
+    with `start_line` / `end_line`, only those lines."""
     if _own_area(agent, args["path"]) == "scratch":
         # (An absolute path into its scratch: read it there.)
         return _read_file_io(agent, args), False
@@ -950,17 +1149,70 @@ def _read_workspace_io(agent: Any, args: dict[str, Any]) -> tuple[str, bool]:
     if isinstance(base, str):
         return base, False
     p = _safe_path(str(base), args["path"], "workspace")
+    start, end = args.get("start_line"), args.get("end_line")
+    ranged = start is not None or end is not None
     try:
-        text = _read_text_safe(p, base, READ_MAX_BYTES)
+        data, st = _read_bytes_safe(
+            p, base, RANGE_MAX_BYTES if ranged else READ_MAX_BYTES
+        )
     except FileNotFoundError:
         note = _in_other_area(agent, args["path"], "workspace")
         return f"ERROR: file does not exist in workspace: {args['path']}{note}", False
     except OSError as e:
         msg = _path_safety_error(f"workspace/{args['path']}", e)
         if msg is not None:
+            if isinstance(e, _TooLargeError) and not ranged:
+                msg += (
+                    " Read part of it: `start_line` / `end_line` (find the lines "
+                    "with `search_workspace`)."
+                )
             return msg, False
         raise
-    return text, True
+    label = f"workspace/{args['path']}"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return (
+            f"ERROR: {label} isn't text ({len(data):,} bytes, sha256 "
+            f"{_sha(data)[:16]}): `file_info` identifies it; look inside it with "
+            "`exec_workspace` (or `view_image` for a picture)."
+        ), True
+    lines = text.splitlines(keepends=True)
+    head = _identity(label, data, len(lines), st.st_mtime)
+    if not ranged:
+        return f"{head}\n{text}", True
+    first = max(1, int(start or 1))
+    last = min(len(lines), int(end or len(lines)))
+    if first > last:
+        return f"{head}\n(no lines {first}-{end or first}: it has {len(lines)})", True
+    body = "".join(lines[first - 1 : last])
+    if len(body) > READ_MAX_BYTES:
+        body = body[:READ_MAX_BYTES] + "\n[... cut off: ask for fewer lines]"
+    return f"{head} -- lines {first}-{last}:\n{body}", True
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _identity(label: str, data: bytes, lines: int, mtime: float) -> str:
+    """Which version of a file this is, in one line."""
+    when = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(mtime))
+    return (
+        f"[{label}: {len(data):,} bytes, {lines:,} lines, sha256 "
+        f"{_sha(data)[:16]}, modified {when} UTC]"
+    )
+
+
+def _text_lines(data: bytes) -> int | None:
+    """How many lines a file has (None: it isn't text)."""
+    if b"\0" in data[:8192]:
+        return None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return len(text.splitlines())
 
 
 async def _view_image(agent: Any, args: dict[str, Any]) -> str | ImageReply:
@@ -1129,6 +1381,35 @@ def _record_seen(agent: Any, rel: Any, stamp: tuple[int, int] | None) -> None:
         stamps[_normalize_workspace_path(rel)] = stamp
 
 
+def _written(content: str) -> str:
+    """What a write put there: bytes (chars when they differ), and its sha."""
+    data = content.encode("utf-8")
+    chars = f" ({len(content):,} chars)" if len(content) != len(data) else ""
+    return f"{len(data):,} bytes{chars}, sha256 {_sha(data)[:16]}"
+
+
+def _unseen_version(agent: Any, p: Path, norm_path: str, rel: str) -> str | None:
+    """Why replacing the file at `p` whole is refused: it exists, and this
+    agent hasn't seen this version of it (None: it may)."""
+    try:
+        st = os.stat(p, follow_symlinks=False)
+    except OSError:
+        return None
+    # Only an ordinary file: a link, a hardlink or a pipe there is refused by
+    # the write itself, with what's wrong.
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+        return None
+    if (st.st_mtime_ns, st.st_size) == _seen_stamp(agent, norm_path):
+        return None
+    return (
+        f"ERROR: refused -- workspace/{rel} exists and you haven't seen this "
+        "version of it (you never read it, or someone changed it since you did), so "
+        "replacing it whole could throw away their work. To change part of it, "
+        "`edit_workspace`. To replace it whole, `read_workspace` (or `file_info`) it "
+        "first, then overwrite."
+    )
+
+
 def _write_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     logger.debug(f"write_workspace: {args['path']} ({len(args['content'])} chars)")
     base = _workspace_or_error(agent)
@@ -1155,20 +1436,15 @@ def _write_workspace_io(agent: Any, args: dict[str, Any]) -> str:
             if msg is not None:
                 return msg
             raise
-        return f"wrote (created) {len(content)} chars to workspace/{args['path']}"
+        return f"wrote (created) {_written(content)} to workspace/{args['path']}"
 
     if mode == "overwrite":
-        # Lost-update detector: if this agent previously read this path,
-        # appending a warning to the tool response makes the model aware
-        # they're about to make the read+overwrite mistake. We still write
-        # (overwrite is a legitimate sometimes-tool), but the warning steers
-        # next-turn decisions toward edit_workspace.
-        previously_read = norm_path in _agent_read_workspace_paths(agent)
-        # As this agent last saw it (read or wrote it) -- then nobody else
-        # changed it, and there's nothing to warn about (an integrator that
-        # owns a file was warned at each of its 7 versions).
-        if previously_read and _stamp(p) == _seen_stamp(agent, norm_path):
-            previously_read = False
+        # Only a version this agent has seen (read it, or wrote it, and
+        # nobody changed it since): otherwise someone's work is lost --
+        # a warning after the fact didn't save it (the agents' own review).
+        refused = _unseen_version(agent, p, norm_path, args["path"])
+        if refused:
+            return refused
         try:
             _write_text_safe(p, base, content, "overwrite")
         except OSError as e:
@@ -1176,16 +1452,7 @@ def _write_workspace_io(agent: Any, args: dict[str, Any]) -> str:
             if msg is not None:
                 return msg
             raise
-        msg = f"wrote (overwrote) {len(content)} chars to workspace/{args['path']}"
-        if previously_read:
-            msg += (
-                "\nWARNING: you previously read this file and then overwrote it. "
-                "If you intended to MODIFY it, you just may have lost another "
-                "agent's concurrent changes. Use `edit_workspace(old_text, "
-                "new_text)` for read-then-modify cycles -- it surfaces conflicts "
-                "as errors instead of as silent data loss."
-            )
-        return msg
+        return f"wrote (overwrote) {_written(content)} to workspace/{args['path']}"
 
     if mode == "append":
         # Single os.write() of the encoded payload. POSIX guarantees this is
@@ -1199,7 +1466,12 @@ def _write_workspace_io(agent: Any, args: dict[str, Any]) -> str:
             if msg is not None:
                 return msg
             raise
-        return f"appended {len(content)} chars to workspace/{args['path']}"
+        now = _stamp(p)
+        size = f"; the file is now {now[1]:,} bytes" if now else ""
+        return (
+            f"appended {len(content.encode('utf-8')):,} bytes to "
+            f"workspace/{args['path']}{size}"
+        )
 
     return f"ERROR: unknown mode {mode!r}; expected one of create / overwrite / append"
 
@@ -1301,7 +1573,9 @@ def _edit_once(
     except OSError:
         mode = None
     replace_safe(p, base, updated.encode("utf-8"), mode)
-    return f"edited {shown} ({len(old)} chars -> {len(new)} chars)"
+    now = _stamp(p)
+    size = f"; the file is now {now[1]:,} bytes" if now else ""
+    return f"edited {shown} ({len(old)} chars -> {len(new)} chars){size}"
 
 
 def _zip_time(mtime: float) -> tuple[int, int, int, int, int, int]:
@@ -1356,9 +1630,304 @@ async def _list_workspace(agent: Any, args: dict[str, Any]) -> str:
     base = _workspace_or_error(agent)
     if isinstance(base, str):
         return base
+    folder = _workspace_folder(base, args.get("path"))
+    if isinstance(folder, str):
+        return folder
+    depth = args.get("depth")
+    depth = max(1, int(depth)) if depth is not None else None
     # In a thread: a workspace with tens of thousands of files (say after
     # an `npm install` in it) takes seconds to walk.
-    return await asyncio.to_thread(_workspace_listing, base)
+    return await asyncio.to_thread(_workspace_listing, base, folder, depth)
+
+
+def _workspace_folder(base: Path, rel: Any) -> Path | str:
+    """The folder `rel` names inside the workspace (the root if none), never
+    through a link; or why not."""
+    rel = str(rel or "").strip().strip("/")
+    if rel in ("", "."):
+        return base
+    try:
+        folder = _safe_path(str(base), rel, "workspace")
+    except ValueError as e:
+        return f"ERROR: {e}"
+    node = base
+    for part in folder.relative_to(base).parts:
+        node = node / part
+        if not os.path.lexists(node):
+            break  # (missing: said below; is_link counts it as a link)
+        if is_link(node):
+            return f"ERROR: workspace/{rel} goes through a link: not followed"
+    if not folder.is_dir():
+        return (
+            f"ERROR: no folder workspace/{rel} (`list_workspace` without a path shows "
+            "the top)"
+        )
+    return folder
+
+
+def _versions_or_error(agent: Any) -> Any:
+    versions = getattr(getattr(agent, "org", None), "versions", None)
+    if versions is None:
+        return (
+            "ERROR: the workspace has no history in this session (git isn't "
+            "available, or TASKGENIE_WORKSPACE_VERSIONS is off)."
+        )
+    return versions
+
+
+def _rel_or_error(agent: Any, rel: Any) -> str:
+    """A workspace path as git names it ('' for everything); raises
+    ValueError for one outside the workspace."""
+    rel = str(rel or "").strip().strip("/")
+    if not rel or rel == ".":
+        return ""
+    base = Path(agent.workspace_dir)
+    return (
+        _safe_path(str(base), rel, "workspace").relative_to(base.resolve()).as_posix()
+    )
+
+
+async def _workspace_history(agent: Any, args: dict[str, Any]) -> str:
+    versions = _versions_or_error(agent)
+    if isinstance(versions, str):
+        return versions
+    try:
+        rel = _rel_or_error(agent, args.get("path"))
+        out = await asyncio.to_thread(versions.history, rel, args.get("limit") or 20)
+    except (ValueError, RuntimeError) as e:
+        return f"ERROR: {e}"
+    return out or "No commits yet" + (f" touching {rel}" if rel else "") + "."
+
+
+async def _workspace_diff(agent: Any, args: dict[str, Any]) -> str:
+    versions = _versions_or_error(agent)
+    if isinstance(versions, str):
+        return versions
+    try:
+        rel = _rel_or_error(agent, args.get("path"))
+        out = await asyncio.to_thread(
+            versions.diff,
+            rel,
+            str(args.get("since") or ""),
+            str(args.get("until") or ""),
+            bool(args.get("stat")),
+        )
+    except (ValueError, RuntimeError) as e:
+        return f"ERROR: {e}"
+    return out or "No changes."
+
+
+async def _restore_workspace(agent: Any, args: dict[str, Any]) -> str:
+    versions = _versions_or_error(agent)
+    if isinstance(versions, str):
+        return versions
+    try:
+        rel = _rel_or_error(agent, args.get("path"))
+    except ValueError as e:
+        return f"ERROR: {e}"
+    if not rel:
+        return "ERROR: name the file to restore (`path`)"
+    commit = str(args.get("commit") or "")
+
+    def restore(agent: Any, _args: dict[str, Any]) -> tuple[str, Any]:
+        try:
+            data = versions.show(commit, rel)
+        except ValueError as e:
+            return f"ERROR: {e}", None
+        except RuntimeError as e:
+            return f"ERROR: {rel} is not in that commit ({e})", None
+        # The file as it is now goes into the history first: nothing lost.
+        versions._commit_now(
+            agent.name, agent.id, f"{agent.name}: before restoring {rel} to {commit}"
+        )
+        base = Path(agent.workspace_dir)
+        p = _safe_path(str(base), rel, "workspace")
+        _make_parents(p, base)
+        try:
+            replace_safe(p, base, data)
+        except OSError as e:
+            return _path_safety_error(f"workspace/{rel}", e) or f"ERROR: {e}", None
+        return (
+            f"restored workspace/{rel} as it was at {commit}: {len(data):,} bytes, "
+            f"sha256 {_sha(data)[:16]}"
+        ), _stamp_rel(agent, rel)
+
+    result, stamp = await asyncio.to_thread(_under_file_lock, restore, agent, args, rel)
+    _record_seen(agent, rel, stamp)
+    return result
+
+
+# search_workspace: the most lines it shows, and a file it skips past this
+# size; a matching line longer than this is cut down to the match.
+_SEARCH_MAX_MATCHES = 300
+_SEARCH_MAX_FILE = 8 * 1024 * 1024
+_SEARCH_LINE_CHARS = 240
+
+
+async def _search_workspace(agent: Any, args: dict[str, Any]) -> str:
+    base = _workspace_or_error(agent)
+    if isinstance(base, str):
+        return base
+    pattern = str(args.get("pattern") or "")
+    if not pattern:
+        return "ERROR: give a pattern to search for"
+    flags = re.IGNORECASE if args.get("ignore_case") else 0
+    try:
+        rx = re.compile(pattern if args.get("regex") else re.escape(pattern), flags)
+    except re.error as e:
+        return f"ERROR: bad regex ({e}): fix it, or search plain text (regex: false)"
+    limit = max(1, min(int(args.get("max_matches") or 50), _SEARCH_MAX_MATCHES))
+    where = str(args.get("path") or "").strip().strip("/")
+    return await asyncio.to_thread(_search_io, base, where, rx, limit)
+
+
+def _search_io(base: Path, where: str, rx: re.Pattern[str], limit: int) -> str:
+    target: Path | str
+    files: list[Path]
+    if where and not where.endswith("/") and _is_workspace_file(base, where):
+        target, files = base / where, [_safe_path(str(base), where, "workspace")]
+    else:
+        target = _workspace_folder(base, where)
+        if isinstance(target, str):
+            return target
+        files = list(walk_files(target, skip_dirs=_UNLISTED_DIRS))
+    shown: list[str] = []
+    total = in_files = 0
+    for p in files:
+        if p.name.endswith((".tg-edit-tmp", ".tg-tmp")):
+            continue
+        try:
+            data, _st = _read_bytes_safe(p, base, _SEARCH_MAX_FILE)
+        except OSError:
+            continue  # a link, a hardlink, too big, gone meanwhile
+        if b"\0" in data[:8192]:
+            continue
+        text = data.decode("utf-8", errors="replace")
+        hit = False
+        for n, line in enumerate(text.splitlines(), 1):
+            m = rx.search(line)
+            if m is None:
+                continue
+            total += 1
+            hit = True
+            if len(shown) < limit:
+                rel = p.relative_to(base).as_posix()
+                shown.append(f"{rel}:{n}: {_clip_line(line, m)}")
+        in_files += hit
+    if not total:
+        return (
+            f"No matches for {rx.pattern!r}" + (f" in {where}" if where else "") + "."
+        )
+    head = f"{total:,} matching line(s) in {in_files:,} file(s)"
+    if total > len(shown):
+        head += f" (the first {len(shown)}; narrow `path` or the pattern for the rest)"
+    return head + ":\n" + "\n".join(shown)
+
+
+def _is_workspace_file(base: Path, rel: str) -> bool:
+    try:
+        p = _safe_path(str(base), rel, "workspace")
+    except ValueError:
+        return False
+    return p.is_file() and not is_link(p)
+
+
+def _clip_line(line: str, m: re.Match[str]) -> str:
+    """A matching line, cut down around the match if it's long."""
+    line = line.rstrip("\r")
+    if len(line) <= _SEARCH_LINE_CHARS:
+        return line
+    room = max(20, (_SEARCH_LINE_CHARS - (m.end() - m.start())) // 2)
+    lo, hi = max(0, m.start() - room), min(len(line), m.end() + room)
+    head = f"[+{lo:,} chars]..." if lo else ""
+    tail = f"...[+{len(line) - hi:,} chars]" if hi < len(line) else ""
+    return head + line[lo:hi] + tail
+
+
+# file_info: the most paths per call, and files listed per folder.
+_INFO_MAX_PATHS = 50
+_INFO_DIR_FILES = 200
+
+
+async def _file_info(agent: Any, args: dict[str, Any]) -> str:
+    base = _workspace_or_error(agent)
+    if isinstance(base, str):
+        return base
+    paths = [str(x) for x in (args.get("paths") or []) if str(x).strip()]
+    if not paths:
+        return "ERROR: give the files or folders to identify (`paths`)"
+    if len(paths) > _INFO_MAX_PATHS:
+        return f"ERROR: at most {_INFO_MAX_PATHS} paths per call"
+    text, seen = await asyncio.to_thread(_file_info_io, base, paths)
+    # Seen: an overwrite of that exact version is allowed (see _unseen_version).
+    for rel, stamp in seen:
+        _record_seen(agent, rel, stamp)
+    return text
+
+
+def _file_info_io(
+    base: Path, paths: list[str]
+) -> tuple[str, list[tuple[str, tuple[int, int]]]]:
+    out: list[str] = []
+    seen: list[tuple[str, tuple[int, int]]] = []
+    for rel in paths:
+        rel = rel.strip().strip("/")
+        try:
+            p = _safe_path(str(base), rel, "workspace")
+        except ValueError as e:
+            out.append(f"{rel}: ERROR: {e}")
+            continue
+        if p.is_dir() and not is_link(p):
+            out.append(_folder_info(base, rel))
+            continue
+        try:
+            data, st = _read_bytes_safe(p, base, RANGE_MAX_BYTES)
+        except FileNotFoundError:
+            out.append(f"{rel}: no such file or folder")
+            continue
+        except OSError as e:
+            out.append(f"{rel}: {_path_safety_error(rel, e) or e}")
+            continue
+        lines = _text_lines(data)
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(st.st_mtime))
+        out.append(
+            f"{rel}: {len(data):,} bytes"
+            + (f", {lines:,} lines" if lines is not None else ", binary")
+            + f", md5 {hashlib.md5(data, usedforsecurity=False).hexdigest()}, "
+            f"sha256 {_sha(data)}, modified {when} UTC"
+        )
+        seen.append((rel, (st.st_mtime_ns, st.st_size)))
+    return "\n".join(out), seen
+
+
+def _folder_info(base: Path, rel: str) -> str:
+    """Every file in a folder with its sha256, and one digest of them all
+    (paths and contents): the same digest means the same tree."""
+    folder = _workspace_folder(base, rel)
+    if isinstance(folder, str):
+        return f"{rel}/: {folder}"
+    tree = hashlib.sha256()
+    rows: list[str] = []
+    count = size = 0
+    for p in walk_files(folder, skip_dirs=_UNLISTED_DIRS):
+        try:
+            data, _st = _read_bytes_safe(p, base, RANGE_MAX_BYTES)
+        except OSError:
+            continue
+        sub = p.relative_to(folder).as_posix()
+        digest = _sha(data)
+        tree.update(f"{sub}\0{digest}\n".encode())
+        count += 1
+        size += len(data)
+        if len(rows) < _INFO_DIR_FILES:
+            rows.append(f"  {sub}  {len(data):,} bytes  sha256 {digest[:16]}")
+    more = f"\n  ... and {count - len(rows):,} more" if count > len(rows) else ""
+    return (
+        f"{rel or '.'}/: {count:,} files, {size:,} bytes, tree sha256 "
+        f"{tree.hexdigest()} (dependency and cache folders left out)\n"
+        + "\n".join(rows)
+        + more
+    )
 
 
 # Dependency, VCS and cache directories: named in a listing, not walked
@@ -1386,13 +1955,21 @@ _LIST_MAX_FILES = 2000
 _LIST_DIR_FILES = 200
 
 
-def _workspace_listing(base: Path) -> str:
+def _workspace_listing(
+    base: Path, start: Path | None = None, depth: int | None = None
+) -> str:
+    """The files under `start` (the workspace root by default); with
+    `depth`, folders deeper than that many levels below it are summed up
+    (their file count and size) instead of listed."""
+    start = start or base
     entries: list[tuple[str, str]] = []  # (relative_path, annotation)
     symlinks: list[tuple[str, str]] = []
     skipped_dirs: list[str] = []
+    folded: dict[str, list[int]] = {}  # a folder past `depth` -> [files, bytes]
     more = 0
-    for root, dirs, files, _fd in os.fwalk(base, follow_symlinks=False):
+    for root, dirs, files, _fd in os.fwalk(start, follow_symlinks=False):
         here = Path(root)
+        level = len(here.relative_to(start).parts)
         keep = []
         for d in sorted(dirs):
             full = here / d
@@ -1429,7 +2006,18 @@ def _workspace_listing(base: Path) -> str:
                     target = "?"
                 symlinks.append((str(rel), f"→ {target}"))
                 continue
-            if stat.S_ISREG(st.st_mode):
+            if stat.S_ISREG(st.st_mode) and depth is not None and level >= depth:
+                key = str(
+                    Path(
+                        *here.relative_to(base).parts[
+                            : len(start.relative_to(base).parts) + depth
+                        ]
+                    )
+                )
+                counts = folded.setdefault(key, [0, 0])
+                counts[0] += 1
+                counts[1] += st.st_size
+            elif stat.S_ISREG(st.st_mode):
                 if len(entries) >= _LIST_MAX_FILES:
                     more += 1
                 elif in_dir >= _LIST_DIR_FILES:
@@ -1441,14 +2029,19 @@ def _workspace_listing(base: Path) -> str:
         if dir_more:
             where = str(here.relative_to(base)) if here != base else "."
             entries.append((f"{where}{os.sep}...", f"and {dir_more:,} more files here"))
+    for folder, (count, size) in folded.items():
+        entries.append((f"{folder}{os.sep}", f"{count:,} files, {size:,} bytes"))
+    entries.sort()
     if not entries and not symlinks and not skipped_dirs:
-        return "(workspace is empty)"
+        return "(workspace is empty)" if start == base else "(this folder is empty)"
     lines = [f"workspace root: {base}"]
+    if start != base:
+        lines.append(f"listing: {start.relative_to(base)}{os.sep}")
     for rel_str, annot in entries:
         lines.append(f"  {rel_str}  ({annot})")
     if more:
         lines.append(
-            f"  ... and {more:,} more files (list a subdirectory's files with exec, or read what you need)"
+            f"  ... and {more:,} more files (list one folder with `path`, or fewer levels with `depth`)"
         )
     if skipped_dirs:
         lines.append("")
@@ -1606,17 +2199,14 @@ def _copy_to_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     dst = _safe_path(str(ws_base), workspace_rel, "workspace")
     _make_parents(dst, ws_base)
 
-    # Lost-update warning if the worker previously read the destination
-    # path from workspace. Mirrors the write_workspace(mode='overwrite')
-    # check so cross-tool behaviour is consistent.
+    # As write_workspace: replacing a file whole only at a version this
+    # agent has seen.
     norm_dst = _normalize_workspace_path(workspace_rel)
-    previously_read = mode == "overwrite" and norm_dst in _agent_read_workspace_paths(
-        agent
-    )
-    # (As write_workspace: no warning if nobody else changed it since this
-    # agent last read or wrote it.)
-    if previously_read and _stamp(dst) == _seen_stamp(agent, norm_dst):
-        previously_read = False
+    if mode == "overwrite":
+        refused = _unseen_version(agent, dst, norm_dst, workspace_rel)
+        if refused:
+            return refused
+    previously_read = False
 
     # Open source first; if it doesn't exist or is a symlink/hardlink we
     # want to fail before we've created the destination.
@@ -1861,6 +2451,12 @@ def _command_word(code: str) -> str | None:
     return words[0] if shutil.which(words[0]) else None
 
 
+# How Python code starts (and shell never does).
+_PYTHON_START = re.compile(
+    r"\s*(?:#[^\n]*\n\s*)*(?:import [\w.]+|from [\w.]+ import |def \w+\(|class \w+[(:]|async def |@\w)"
+)
+
+
 def _guess_language(code: str) -> str:
     """`language` left out (two of a live run's argument errors): Python if
     the code is Python, else shell."""
@@ -1869,7 +2465,9 @@ def _guess_language(code: str) -> str:
         return "python" if "python" in first else "shell"
     tree = _parses_as_python(code)
     if tree is None:
-        return "shell"
+        # Python with a mistake in it, not shell: bash said "import: command
+        # not found" (22 times in a live run), Python says where the mistake is.
+        return "python" if _PYTHON_START.match(code) else "shell"
     lead = tree.body[0] if tree.body else None
     # A bare expression of names (`pwd`, `ls -la`): a command, if one exists.
     if (
@@ -2202,10 +2800,35 @@ def register_builtin_work_tools() -> None:
     # Workspace is shared across all agents in a session: workers write/edit/exec,
     # managers and CEO read to verify deliverables.
     REGISTRY.register(
-        _LIST_WORKSPACE_SCHEMA, kind="both", version="1.0", dispatcher=_list_workspace
+        _LIST_WORKSPACE_SCHEMA, kind="both", version="1.1", dispatcher=_list_workspace
+    )
+    # Leads verify for themselves too (read-only): the user's call.
+    REGISTRY.register(
+        _SEARCH_WORKSPACE_SCHEMA,
+        kind="both",
+        version="1.0",
+        dispatcher=_search_workspace,
     )
     REGISTRY.register(
-        _READ_WORKSPACE_SCHEMA, kind="both", version="1.0", dispatcher=_read_workspace
+        _FILE_INFO_SCHEMA, kind="both", version="1.0", dispatcher=_file_info
+    )
+    REGISTRY.register(
+        _WORKSPACE_HISTORY_SCHEMA,
+        kind="both",
+        version="1.0",
+        dispatcher=_workspace_history,
+    )
+    REGISTRY.register(
+        _WORKSPACE_DIFF_SCHEMA, kind="both", version="1.0", dispatcher=_workspace_diff
+    )
+    REGISTRY.register(
+        _RESTORE_WORKSPACE_SCHEMA,
+        kind="work",
+        version="1.0",
+        dispatcher=_restore_workspace,
+    )
+    REGISTRY.register(
+        _READ_WORKSPACE_SCHEMA, kind="both", version="1.1", dispatcher=_read_workspace
     )
     if CONFIG.vision:
         # Workers check what's on screen; leads look at what they review.

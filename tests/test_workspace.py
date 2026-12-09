@@ -66,7 +66,9 @@ async def test_worker_writes_workspace(tmp_path: Path) -> None:
     dispatch_read = REGISTRY.dispatcher("read_workspace")
     assert dispatch_read is not None
     contents = await dispatch_read(mgr, {"path": "game.py"})
-    assert contents == "print('pew')\n"
+    head, body = contents.split("\n", 1)
+    assert head.startswith("[workspace/game.py: 13 bytes, 1 lines, sha256 "), head
+    assert body == "print('pew')\n"
 
     # Workspace tool restricts traversal: ../ escape attempt raises
     # (the agent loop catches & wraps this into a tool_error string)
@@ -293,7 +295,7 @@ async def test_utf8_roundtrip(tmp_path: Path) -> None:
 
     # read -> string matches what we wrote
     got = await read(worker, {"path": "doc.md"})
-    assert got == payload
+    assert got.split("\n", 1)[1] == payload  # (after the line naming the version)
 
     # edit on unicode old_text + unicode new_text
     res = await edit(
@@ -335,8 +337,8 @@ async def test_utf8_roundtrip(tmp_path: Path) -> None:
 
 async def test_overwrite_after_read_warns(tmp_path: Path) -> None:
     """When an agent does read_workspace(path) then write_workspace(path,
-    mode='overwrite'), the dispatcher appends a lost-update warning to the
-    tool response so the model sees it before its next decision."""
+    mode='overwrite') of a version it hasn't seen, the overwrite is refused
+    (a warning after the fact didn't save anyone's work)."""
     object.__setattr__(CONFIG, "data_dir", str(tmp_path))
     CONFIG.sessions_dir.mkdir(parents=True, exist_ok=True)
     os.environ[PROJECTS_ROOT_ENV] = str(tmp_path / "projects-warn")
@@ -352,35 +354,24 @@ async def test_overwrite_after_read_warns(tmp_path: Path) -> None:
     # Set up an existing file the worker will later read + overwrite.
     (session.project_dir / "config.py").write_text("VERSION = 1\n", encoding="utf-8")
 
-    # Simulate a prior successful read: populate the persistent set
-    # directly (round 3 stopped trusting the message-scan path because
-    # it false-positived on FAILED reads -- it now relies solely on
-    # the set, which is populated by _read_workspace on success).
-    worker.read_workspace_paths.add("config.py")
+    args = {"path": "config.py", "content": "VERSION = 2\n", "mode": "overwrite"}
+    # Never read (this version): refused, pointing at edit_workspace.
+    res = await write(worker, args)
+    assert "refused" in res and "edit_workspace" in res, res
+    assert (session.project_dir / "config.py").read_text() == "VERSION = 1\n"
 
-    # Overwrite after read -> warning in response
-    res = await write(
-        worker,
-        {
-            "path": "config.py",
-            "content": "VERSION = 2\n",
-            "mode": "overwrite",
-        },
-    )
-    assert "wrote (overwrote)" in res
-    assert "WARNING" in res
-    assert "edit_workspace" in res
+    # Read it, then overwrite: that version was seen.
+    read = REGISTRY.dispatcher("read_workspace")
+    assert read is not None
+    await read(worker, {"path": "config.py"})
+    res = await write(worker, args)
+    assert "wrote (overwrote)" in res, res
 
-    # Overwrite WITHOUT a prior read of that exact path -> no warning
+    # A new file needs no reading.
     res = await write(
-        worker,
-        {
-            "path": "newfile.txt",
-            "content": "hello",
-            "mode": "overwrite",
-        },
+        worker, {"path": "newfile.txt", "content": "hello", "mode": "overwrite"}
     )
-    assert "WARNING" not in res
+    assert res.startswith("wrote"), res
 
     print("[overwrite_after_read_warns] OK")
 

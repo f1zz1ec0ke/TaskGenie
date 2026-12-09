@@ -56,6 +56,7 @@ Two storage zones per session:
 | `taskgenie/execd.py` | The runner: the daemon in the runner container (agents' code) and in the mcp container (MCP servers): a Unix socket, one run per connection, its stdio passed as file descriptors. Root in the container, with only SETUID / SETGID / KILL: it refuses connections from its own descendants (runs asking for runs), and runs each run under a `supervise` process (root: a run can't signal it) -- a subreaper, so everything the run starts stays its descendant and is killed when it ends or the client goes -- whose `start` step drops to uid 1000, prepares the home and becomes the run. And the client TaskGenie starts for each (`python -I execd.py run`). Standard library only. |
 | `Dockerfile`, `compose.yaml` | All of TaskGenie in a container. |
 | `taskgenie/tools/management.py` | Manager + CEO tool schemas (hire/assign/await/review/rehire/fire/ask_user/complete/...). Dispatched directly by `Agent._execute_tool`. |
+| `taskgenie/versions.py` | The workspace's history: `WorkspaceVersions` (git whose git dir is in TaskGenie's data dir, the workspace only its work tree), a background committer per project fed when a worker's run ends (`Agent.run`), and what `workspace_history` / `workspace_diff` / `restore_workspace` read. |
 | `taskgenie/tools/registry.py` | Tool registration, signature hashing for resume-time diff. |
 
 ## Conventions you MUST keep
@@ -210,6 +211,18 @@ Two storage zones per session:
   trusted root, through no link), never by path (`Path.write_text`,
   `open`, `os.replace`, `mkdir(parents=True)`, `shutil`). Walk with
   `walk_files` (os.fwalk) / `is_link`, never `rglob` or bare `os.walk`.
+
+- **Git on the workspace runs only as `versions.py` runs it.** The
+  workspace is agent-writable, so a `.git` in it (or a config, a hook) is
+  never used: the git dir is in TaskGenie's data dir, and git runs with no
+  system/user config, `core.hooksPath=/dev/null`, no fsmonitor, no pager.
+  A commit id an agent names goes through `versions._ref` (never an option).
+
+- **Overwrites only of a version seen.** `write_workspace` /
+  `copy_to_workspace` replace an existing file whole only if this agent's
+  `workspace_stamps` has its current (mtime, size) -- it read it
+  (`read_workspace`, `file_info`) or wrote it. A read result starts with a
+  line naming the version (bytes, lines, sha256, mtime).
 
 - **Workspace writes hold the file's lock.** A tool that reads, changes
   and replaces a workspace file runs under `_under_file_lock` (see

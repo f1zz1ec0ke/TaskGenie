@@ -1,0 +1,306 @@
+"""What a 380-agent run's own departments asked of the harness ("TaskGenie
+Harness Feedback"): cheap verification (ranged reads, search, hashes,
+scoped listings, every read saying which version it is), overwrites only
+of a version you've seen, results that say which files were written and
+reports kept on disk, and a few sharp edges.
+
+Standalone: `python -m tests.test_harness_feedback`. No model is used.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import sys
+from pathlib import Path
+from typing import Any
+
+from taskgenie.org import current_org
+from taskgenie.tools import work
+from tests.test_review_full1 import _team
+from tests.test_review_rt4 import ScriptLLM, _install, reply, tc
+
+
+def _ws() -> Path:
+    return Path(current_org().workspace_root or "")
+
+
+async def test_reads_say_which_version_and_take_line_ranges() -> None:
+    restore = _install(ScriptLLM({}))
+    try:
+        _ceo, mgr, dev = _team()
+        (_ws() / "doc.md").write_text("one\ntwo\nthree\nfour\n", encoding="utf-8")
+        data = (_ws() / "doc.md").read_bytes()
+        whole = await work._read_workspace(mgr, {"path": "doc.md"})
+        head, body = whole.split("\n", 1)
+        sha = hashlib.sha256(data).hexdigest()[:16]
+        assert head.startswith("[workspace/doc.md: 19 bytes, 4 lines, sha256 " + sha), (
+            head
+        )
+        assert body == "one\ntwo\nthree\nfour\n", body
+        part = await work._read_workspace(
+            dev, {"path": "doc.md", "start_line": 2, "end_line": 3}
+        )
+        assert part.split("\n", 1)[0].endswith("-- lines 2-3:"), part
+        assert part.split("\n", 1)[1] == "two\nthree\n", part
+        past = await work._read_workspace(dev, {"path": "doc.md", "start_line": 9})
+        assert "it has 4" in past, past
+        (_ws() / "pic.bin").write_bytes(b"\x89PNG\x00\x01\xff")
+        binary = await work._read_workspace(dev, {"path": "pic.bin"})
+        assert "isn't text" in binary and "file_info" in binary, binary
+    finally:
+        restore()
+    print("[reads_say_which_version_and_take_line_ranges] OK")
+
+
+async def test_search_list_and_file_info() -> None:
+    restore = _install(ScriptLLM({}))
+    try:
+        _ceo, mgr, _dev = _team()
+        ws = _ws()
+        (ws / "src").mkdir()
+        (ws / "src" / "a.js").write_text(
+            "const x = 1;\nconst url = '?bikeHD=1000';\n", encoding="utf-8"
+        )
+        (ws / "src" / "deep").mkdir()
+        (ws / "src" / "deep" / "b.js").write_text("x\n" * 3, encoding="utf-8")
+        (ws / "node_modules").mkdir()
+        (ws / "node_modules" / "lib.js").write_text("?bikeHD=1000\n", encoding="utf-8")
+        (ws / "long.md").write_text(
+            "a" * 3000 + " NEEDLE " + "b" * 3000 + "\n", encoding="utf-8"
+        )
+
+        # Plain text by default: `?` and `.` are themselves.
+        found = await work._search_workspace(mgr, {"pattern": "?bikeHD=1000"})
+        assert "src/a.js:2:" in found and "node_modules" not in found, found
+        assert "1 matching line(s) in 1 file(s)" in found, found
+        rx = await work._search_workspace(
+            mgr, {"pattern": r"const \w+ =", "regex": True, "path": "src"}
+        )
+        assert rx.startswith("2 matching"), rx
+        clipped = await work._search_workspace(mgr, {"pattern": "NEEDLE"})
+        line = clipped.splitlines()[1]
+        assert "NEEDLE" in line and "[+" in line and len(line) < 400, line
+        bad = await work._search_workspace(mgr, {"pattern": "(", "regex": True})
+        assert "bad regex" in bad, bad
+        none = await work._search_workspace(
+            mgr, {"pattern": "absent", "path": "src/a.js"}
+        )
+        assert none.startswith("No matches"), none
+
+        listing = await work._list_workspace(mgr, {"path": "src", "depth": 1})
+        assert "src/a.js" in listing and "deep/  (1 files" in listing.replace(
+            "\\", "/"
+        ), listing
+        assert "long.md" not in listing, listing
+        gone = await work._list_workspace(mgr, {"path": "nope"})
+        assert "no folder" in gone, gone
+
+        info = await work._file_info(mgr, {"paths": ["src/a.js", "src"]})
+        data = (ws / "src" / "a.js").read_bytes()
+        assert (
+            hashlib.md5(data).hexdigest() in info
+            and hashlib.sha256(data).hexdigest() in info
+        ), info
+        assert "src/: 2 files" in info and "tree sha256" in info, info
+        before = info.split("tree sha256 ")[1].split()[0]
+        (ws / "src" / "deep" / "b.js").write_text("changed\n", encoding="utf-8")
+        after = (
+            (await work._file_info(mgr, {"paths": ["src"]}))
+            .split("tree sha256 ")[1]
+            .split()[0]
+        )
+        assert before != after, "a folder's digest didn't change with its files"
+    finally:
+        restore()
+    print("[search_list_and_file_info] OK")
+
+
+async def test_overwrite_only_a_version_you_have_seen() -> None:
+    restore = _install(ScriptLLM({}))
+    try:
+        _ceo, _mgr, dev = _team()
+        ws = _ws()
+        (ws / "spec.md").write_text("v1\n", encoding="utf-8")
+        args = {"path": "spec.md", "content": "mine\n", "mode": "overwrite"}
+        refused = await work._write_workspace(dev, args)
+        assert "refused" in refused and "haven't seen this version" in refused, refused
+        assert (ws / "spec.md").read_text() == "v1\n"
+        await work._read_workspace(dev, {"path": "spec.md"})
+        wrote = await work._write_workspace(dev, args)
+        assert wrote.startswith("wrote (overwrote) 5 bytes, sha256"), wrote
+        # Someone else changes it: this agent's version is stale again.
+        (ws / "spec.md").write_text("theirs, longer\n", encoding="utf-8")
+        again = await work._write_workspace(dev, args)
+        assert "refused" in again and (ws / "spec.md").read_text() == "theirs, longer\n"
+        # Seen through file_info (a binary file can't be read as text): allowed.
+        await work._file_info(dev, {"paths": ["spec.md"]})
+        assert (await work._write_workspace(dev, args)).startswith("wrote")
+        # A new path needs no reading; bytes and chars both told when they differ.
+        new = await work._write_workspace(dev, {"path": "café.md", "content": "café"})
+        assert new.startswith("wrote (created) 5 bytes (4 chars), sha256"), new
+        # copy_to_workspace's overwrite: the same rule.
+        Path(dev.scratch_dir).mkdir(parents=True, exist_ok=True)
+        (Path(dev.scratch_dir) / "out.bin").write_bytes(b"new")
+        (ws / "spec.md").write_text("changed again\n", encoding="utf-8")
+        copy = await work._copy_to_workspace(
+            dev,
+            {
+                "scratch_path": "out.bin",
+                "workspace_path": "spec.md",
+                "mode": "overwrite",
+            },
+        )
+        assert "refused" in copy, copy
+    finally:
+        restore()
+    print("[overwrite_only_a_version_you_have_seen] OK")
+
+
+async def test_results_say_what_was_written_and_reports_are_kept() -> None:
+    """The worker writes a file and claims one it never wrote: refused once.
+    Its result lists the file it wrote; the manager's await_results saves
+    the report in the manager's scratch and says where."""
+
+    def dev(n: int, _messages: list) -> dict[str, Any]:
+        if n == 0:
+            return reply(tc("w", "write_workspace", path="src/game.js", content="x"))
+        if n == 1:
+            return reply(
+                tc("c", "complete", report="Wrote src/game.js and src/missing.js.")
+            )
+        return reply(
+            tc(
+                "c2",
+                "complete",
+                report="Wrote src/game.js (missing.js: not needed after all).",
+            )
+        )
+
+    restore = _install(ScriptLLM({"Dev": dev}))
+    try:
+        _ceo, mgr, worker = _team()
+        result = await worker.run("build it")
+        assert result.kind == "done" and result.files_written == ["src/game.js"], result
+        refusals = [
+            m["content"]
+            for m in worker.messages
+            if m.get("role") == "tool" and "aren't there" in str(m.get("content"))
+        ]
+        assert len(refusals) == 1 and "src/missing.js" in refusals[0], refusals
+        assert result.to_tool_payload()["files_written"] == ["src/game.js"]
+
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
+        done.set_result(result)
+        mgr.task_assignments["task-abc"] = done  # type: ignore[assignment]
+        mgr.task_targets["task-abc"] = worker.id
+        got = await mgr._tool_await_results(["task-abc"])
+        saved = got["task-abc"]["report_saved"]
+        assert saved.startswith("reports/task-abc-Dev.md"), saved
+        text = (Path(mgr.scratch_dir) / "reports" / "task-abc-Dev.md").read_text(
+            encoding="utf-8"
+        )
+        assert "Files written: src/game.js" in text and "not needed" in text, text
+        assert "reports/task-abc-Dev.md" in mgr._compaction_facts()
+    finally:
+        restore()
+    print("[results_say_what_was_written_and_reports_are_kept] OK")
+
+
+def test_sharp_edges() -> None:
+    from taskgenie.agent import _fit_args
+
+    restore = _install(ScriptLLM({}))
+    try:
+        # A message sent with assign's `task`: taken as its text.
+        args, problem = _fit_args("message", {"to": "x", "task": "hello"})
+        assert problem is None and args == {"to": "x", "text": "hello"}, (args, problem)
+        # Python with a mistake runs as Python (its error says where), not bash.
+        assert work._guess_language("import re\nprint('x'\n") == "python"
+        assert work._guess_language("ls -la") == "shell"
+        assert work._guess_language("cd src && grep -n x *.js") == "shell"
+    finally:
+        restore()
+    print("[sharp_edges] OK")
+
+
+async def test_the_workspace_has_a_history() -> None:
+    """Each worker's finished run is a commit under its name; history, diff
+    and restore read it. The repository is TaskGenie's: a `.git` an agent
+    planted in the workspace (a config running a command, a hook) is never
+    used, and a commit id can't smuggle in a git option."""
+    import tempfile
+
+    from taskgenie.config import CONFIG
+    from taskgenie.versions import WorkspaceVersions
+
+    restore = _install(ScriptLLM({}))
+    saved = CONFIG.data_dir
+    object.__setattr__(CONFIG, "data_dir", tempfile.mkdtemp(prefix="tg-versions-"))
+    try:
+        _ceo, _mgr, dev = _team()
+        ws = _ws()
+        marker = Path(tempfile.mkdtemp()) / "pwned"
+        (ws / ".git" / "hooks").mkdir(parents=True)
+        (ws / ".git" / "config").write_text(
+            f"[core]\n\tfsmonitor = touch {marker}\n\thooksPath = .git/hooks\n",
+            encoding="utf-8",
+        )
+        hook = ws / ".git" / "hooks" / "pre-commit"
+        hook.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+        hook.chmod(0o755)
+        (ws / "a.txt").write_text("v1\n", encoding="utf-8")
+        versions = WorkspaceVersions.open(ws)
+        assert versions is not None
+        dev.org.versions = versions
+        versions.begin()
+        await versions.flush()
+
+        await work._read_workspace(dev, {"path": "a.txt"})
+        await work._write_workspace(
+            dev, {"path": "a.txt", "content": "v2\n", "mode": "overwrite"}
+        )
+        versions.request(dev, "Make it v2\nmore detail")
+        await versions.flush()
+        log = await work._workspace_history(dev, {})
+        assert "Dev: Make it v2" in log and "The workspace as the session" in log, log
+        first = log.strip().splitlines()[-2].split()[0]  # (the oldest commit's id)
+        diff = await work._workspace_diff(dev, {"since": first, "path": "a.txt"})
+        assert "-v1" in diff and "+v2" in diff, diff
+        assert (await work._workspace_diff(dev, {})) == "No changes."
+        back = await work._restore_workspace(dev, {"path": "a.txt", "commit": first})
+        assert back.startswith("restored workspace/a.txt"), back
+        assert (ws / "a.txt").read_text() == "v1\n"
+        assert "-v1" not in await work._workspace_diff(
+            dev, {"path": "a.txt", "since": first}
+        )
+        bad = await work._workspace_diff(dev, {"since": "--output=/tmp/x"})
+        assert "not a commit" in bad, bad
+        gone = await work._restore_workspace(dev, {"path": "nope.txt", "commit": first})
+        assert "not in that commit" in gone, gone
+        assert not marker.exists(), "a planted .git config or hook ran"
+        assert ".git/config" not in versions.git("ls-files")
+    finally:
+        object.__setattr__(CONFIG, "data_dir", saved)
+        restore()
+    print("[the_workspace_has_a_history] OK")
+
+
+async def _async_tests() -> None:
+    await test_reads_say_which_version_and_take_line_ranges()
+    await test_search_list_and_file_info()
+    await test_overwrite_only_a_version_you_have_seen()
+    await test_results_say_what_was_written_and_reports_are_kept()
+    test_sharp_edges()
+    await test_the_workspace_has_a_history()
+
+
+def main() -> int:
+    asyncio.run(_async_tests())
+    print("\nAll harness-feedback tests passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

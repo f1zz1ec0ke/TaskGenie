@@ -832,9 +832,9 @@ async def test_copy_to_workspace_create_refuses_existing(tmp_path: Path) -> None
 
 async def test_copy_to_workspace_overwrite_warns_after_read(tmp_path: Path) -> None:
     """If the worker previously read_workspace'd the destination path,
-    copy_to_workspace(mode='overwrite') must emit the same lost-update
-    warning that write_workspace(mode='overwrite') does. Otherwise the
-    copy tool becomes a workaround for the warning."""
+    copy_to_workspace(mode='overwrite') follows the same rule as
+    write_workspace(mode='overwrite'): only a version the agent has seen
+    (otherwise the copy tool becomes a workaround for it)."""
     from taskgenie.tools.work import _copy_to_workspace
 
     scratch = tmp_path / "scratch"
@@ -848,18 +848,24 @@ async def test_copy_to_workspace_overwrite_warns_after_read(tmp_path: Path) -> N
         scratch_dir = str(scratch)
         workspace_dir = str(ws)
         messages: ClassVar[list] = []
-        # Simulate a prior read_workspace of the destination.
         read_workspace_paths: ClassVar[set] = {"draft.md"}
+        workspace_stamps: ClassVar[dict] = {}
 
-    result = await _copy_to_workspace(
-        _A(),
-        {"scratch_path": "src.txt", "workspace_path": "draft.md", "mode": "overwrite"},
-    )
-    assert "copied" in result
-    assert "WARNING" in result, (
-        f"missing lost-update warning on copy_to_workspace(mode='overwrite') "
-        f"after read; got {result!r}"
-    )
+    args = {
+        "scratch_path": "src.txt",
+        "workspace_path": "draft.md",
+        "mode": "overwrite",
+    }
+    # Never seen this version (read long ago, changed since): refused.
+    result = await _copy_to_workspace(_A(), args)
+    assert "refused" in result, result
+    assert (ws / "draft.md").read_text(encoding="utf-8") == "v1"
+    # Seen it: copied over.
+    from taskgenie.tools.work import _file_info
+
+    await _file_info(_A(), {"paths": ["draft.md"]})
+    result = await _copy_to_workspace(_A(), args)
+    assert "copied" in result, result
     assert (ws / "draft.md").read_text(encoding="utf-8") == "v2"
     print("[copy_to_workspace_overwrite_warns_after_read] OK")
 

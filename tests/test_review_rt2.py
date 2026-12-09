@@ -479,9 +479,12 @@ async def test_compaction_emits_events_on_target_agent(tmp_path: Path) -> None:
 
 
 async def test_lost_update_warning_survives_compaction(tmp_path: Path) -> None:
-    """Set up an agent that READ a workspace path then has its messages
-    cleared (simulating compaction). The overwrite warning must still fire
-    because the persistent set carried the path forward."""
+    """An agent READ a workspace path, then its messages were cleared
+    (simulating compaction). What it saw survives outside the history: an
+    overwrite of that version goes through, one of a version changed since
+    is refused."""
+    from taskgenie.tools.work import _read_workspace
+
     ws = tmp_path / "ws"
     ws.mkdir()
     (ws / "doc.md").write_text("v1", encoding="utf-8")
@@ -489,19 +492,22 @@ async def test_lost_update_warning_survives_compaction(tmp_path: Path) -> None:
     class _FakeAgent:
         workspace_dir = str(ws)
         scratch_dir = str(ws)
-        messages: ClassVar[
-            list
-        ] = []  # empty -- the original read_workspace call is GONE
-        read_workspace_paths: ClassVar[set] = {"doc.md"}  # but the set survived
+        messages: ClassVar[list] = []
+        read_workspace_paths: ClassVar[set] = set()
+        workspace_stamps: ClassVar[dict] = {}
 
+    agent = _FakeAgent()
+    await _read_workspace(agent, {"path": "doc.md"})
+    agent.messages.clear()  # the original read_workspace call is GONE
     result = await _write_workspace(
-        _FakeAgent(),
-        {"path": "doc.md", "content": "v2", "mode": "overwrite"},
+        agent, {"path": "doc.md", "content": "v2", "mode": "overwrite"}
     )
-    assert "WARNING" in result, (
-        f"lost-update warning didn't fire even though path was in the "
-        f"persistent set; tool result was: {result!r}"
+    assert result.startswith("wrote"), result
+    (ws / "doc.md").write_text("someone else's, longer", encoding="utf-8")
+    result = await _write_workspace(
+        agent, {"path": "doc.md", "content": "v3", "mode": "overwrite"}
     )
+    assert "refused" in result, result
     print("[lost_update_warning_survives_compaction] OK")
 
 

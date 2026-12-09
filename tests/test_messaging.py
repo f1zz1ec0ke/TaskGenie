@@ -88,7 +88,9 @@ async def test_await_results_wakes_for_mail_and_resumes() -> None:
         assert not ceo._mail_waiter().is_set(), "reading the mail clears the wake-up"
         gate.set()
         again = await asyncio.wait_for(ceo._tool_await_results(["h1"]), 2)
-        assert again == {"h1": {"status": "done", "report": "built it"}}
+        saved = again["h1"].pop("report_saved", "")
+        assert again == {"h1": {"status": "done", "report": "built it"}}, again
+        assert saved.startswith("reports/h1-"), saved  # (kept in the CEO's scratch)
     finally:
         restore()
     print("[await_results_wakes_for_mail_and_resumes] OK")
@@ -372,7 +374,8 @@ async def test_firing_stops_a_reply_and_wakes_run_downhill() -> None:
         await _wait_until(lambda: not mgr.side_tasks and not wkr.side_tasks)
         assert mgr.status == "fired" and wkr.status == "fired"
         assert any(
-            "stopped before answering: Eng is fired" in m["text"] for m in ceo.inbox
+            "Eng was stopped before answering: they were fired" in m["text"]
+            for m in ceo.inbox
         )
     finally:
         restore()

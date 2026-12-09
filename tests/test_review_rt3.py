@@ -775,18 +775,22 @@ async def test_lost_update_warning_survives_path_form_drift(tmp_path: Path) -> N
     ws.mkdir()
     (ws / "game.py").write_text("v1", encoding="utf-8")
 
+    from taskgenie.tools.work import _read_workspace
+
     class _FakeAgent:
         workspace_dir = str(ws)
         scratch_dir = str(ws)
         messages: ClassVar[list] = []
-        # Read under one form, write under another -- must still warn.
-        read_workspace_paths: ClassVar[set] = {"game.py"}
+        read_workspace_paths: ClassVar[set] = set()
+        workspace_stamps: ClassVar[dict] = {}
 
+    # Read under one form, overwrite under another: the same file, seen.
+    agent = _FakeAgent()
+    await _read_workspace(agent, {"path": "game.py"})
     result = await _write_workspace(
-        _FakeAgent(),
-        {"path": "./game.py", "content": "v2", "mode": "overwrite"},
+        agent, {"path": "./game.py", "content": "v2", "mode": "overwrite"}
     )
-    assert "WARNING" in result, f"normalisation broken; warning didn't fire: {result!r}"
+    assert result.startswith("wrote"), f"normalisation broken: {result!r}"
     print("[lost_update_warning_survives_path_form_drift] OK")
 
 

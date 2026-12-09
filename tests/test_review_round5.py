@@ -320,13 +320,13 @@ async def test_the_live_runs_tool_slips() -> None:
         out = await work._write_workspace(
             agent, {"path": "CONTRACT.md", "content": version, "mode": "overwrite"}
         )
-        assert "WARNING" not in out, out  # its own file, changed by nobody else
+        assert out.startswith("wrote"), out  # its own file, changed by nobody else
     await asyncio.sleep(0.01)
     (ws / "CONTRACT.md").write_text("someone else's change", encoding="utf-8")
     out = await work._write_workspace(
         agent, {"path": "CONTRACT.md", "content": "v4", "mode": "overwrite"}
     )
-    assert "WARNING" in out, out
+    assert "refused" in out, out  # changed by someone else since
 
     # A workspace file edited with the scratch's edit_file: told where it is.
     (ws / "tests").mkdir()

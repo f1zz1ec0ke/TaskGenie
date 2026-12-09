@@ -63,6 +63,7 @@ from taskgenie.tools.work import (
     walk_files,
     zip_workspace,
 )
+from taskgenie.versions import WorkspaceVersions
 from taskgenie.voices import usable as usable_voices
 
 logger = logging.getLogger(__name__)
@@ -420,6 +421,10 @@ def activate(session: Session) -> Org:
     CURRENT_ORG.set(org)
     SESSION_ID.set(session.session_id)
     session.project_dir.mkdir(parents=True, exist_ok=True)
+    org.versions = WorkspaceVersions.open(session.project_dir)
+    if org.versions is not None:
+        with contextlib.suppress(RuntimeError):  # (no loop: a CLI helper)
+            org.versions.begin()
     return org
 
 
@@ -1572,6 +1577,9 @@ class SessionManager:
                     cleanup.callback(self._notify, "ended", active)
                     cleanup.callback(session.release_run_lock)
                     cleanup.callback(LIVE.clear, org.agents)
+                    if org.versions is not None:
+                        # (The last runs' commits land before the lock goes.)
+                        cleanup.push_async_callback(org.versions.flush)
                     cleanup.push_async_callback(event_logger.stop)
                     if narrator is not None:
                         # A closing entry -- unless the session is being

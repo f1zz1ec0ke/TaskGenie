@@ -169,6 +169,9 @@ class Config:
     # turns). At scale one turn is the whole job: without these saves a
     # crash mid-turn loses all of it. Only agents that changed are written.
     autosave_seconds: float = _env_float("TASKGENIE_AUTOSAVE_SECONDS", 30.0)
+    # The workspace's history: the harness commits it (git, in the data dir)
+    # each time a worker's run ends; agents read and restore from it.
+    workspace_versions: bool = _env_bool("TASKGENIE_WORKSPACE_VERSIONS", True)
     # The request field that names an agent's conversation (session/agent),
     # for engines that keep a cache per conversation by id ("" = don't send
     # one). Engines that match prompt prefixes (llama.cpp, vLLM) ignore it.

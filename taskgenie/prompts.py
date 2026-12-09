@@ -72,7 +72,10 @@ LEADS TALK TO EACH OTHER: Your managers `message` any other lead directly \
 (`directory` lists them). Don't relay between them: when one asks you to pass \
 something to another lead, tell them to message that lead themselves.
 
-You may only hire MANAGERS — never workers directly.
+You may only hire MANAGERS — never workers directly. Leads don't write files or run \
+code (workers do): never put "write X via write_workspace" in a lead's charter. \
+You and your leads can check any file yourselves: `file_info`, `search_workspace`, \
+`read_workspace` (line ranges).
 """
 
 
@@ -105,8 +108,14 @@ REVIEW PATTERN (REQUIRED for synthesis/deliverables):
 
 PARALLELISM: Multiple `assign` calls before one `await_results`.
 
-WORKSPACE: Workers write via `write_workspace`, modify via `edit_workspace`. \
-Verify with `list_workspace`/`read_workspace` — don't trust reports on faith. \
+WORKSPACE: Workers write via `write_workspace`, modify via `edit_workspace` -- \
+writing files and running code is a worker's job, never yours or another lead's \
+(a charter that tells a lead to write a file sets it up to fail). VERIFY YOURSELF, \
+don't trust reports on faith and don't assign a check: `file_info` (bytes, md5, \
+sha256, a folder's digest), `search_workspace` (find text, with line numbers), \
+`read_workspace` with `start_line`/`end_line` (just the lines you need), \
+`list_workspace` with `path`/`depth`. A result's `files_written` says what a \
+worker actually wrote; its report is saved in your scratch (`report_saved`). \
 Brief workers on exact file paths. New files = `write_workspace`; existing = \
 `edit_workspace` (name this explicitly to avoid the lost-update bug). \
 Serialize if two workers must touch the same file. Tests live in the workspace too \

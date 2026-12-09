@@ -294,6 +294,7 @@ full list with comments. Key vars:
 | `TASKGENIE_MAX_SESSION_TOKENS` | `0` | Stop a session past this many tokens in total (`0` = no limit). Prompt tokens the server read from its cache don't count |
 | `TASKGENIE_CTX_WINDOW` | `128000` | Context window per agent (tokens): set it to your server's |
 | `TASKGENIE_COMPACT_AT_PCT` | `0.8` | Agents compact themselves at this fraction of the window |
+| `TASKGENIE_WORKSPACE_VERSIONS` | `true` | Keep the workspace's history: TaskGenie commits it (git, in its data dir, never the workspace's own `.git`) each time a worker finishes a task; agents read it with `workspace_history` / `workspace_diff` and put files back with `restore_workspace` |
 | `TASKGENIE_AUTOSAVE_SECONDS` | `30` | Save this often while a session runs, when something changed -- during turns and while the CEO waits on you (`0` = only between turns) |
 | `TASKGENIE_EXEC_TIMEOUT` | `60` | Seconds a worker's `exec_code` / `exec_workspace` may run |
 | `TASKGENIE_RUNNER_MEMORY` | `8g` | Memory all agents' code together may use (the runner container's limit; compose.yaml) |

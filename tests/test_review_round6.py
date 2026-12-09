@@ -1191,6 +1191,7 @@ async def test_files_snippets_and_names_pass3(tmp_path: Path) -> None:
     (ws / "doc.md").write_text("v1", encoding="utf-8")
     os.chmod(ws / "doc.md", 0o640)
     before = os.stat(ws / "doc.md").st_ino
+    await work._file_info(agent, {"paths": ["doc.md"]})  # (seen: may replace it)
     await work._write_workspace(
         agent, {"path": "doc.md", "content": "v2", "mode": "overwrite"}
     )

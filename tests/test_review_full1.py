@@ -106,7 +106,7 @@ async def test_one_agent_never_runs_twice() -> None:
         result = await asyncio.wait_for(mgr.run("build"), 10)
         assert result.kind == "done", result
         assign2, msg = seen["batch"][1], seen["batch"][2]
-        assert "already running another task" in assign2, assign2
+        assert "is still working, your task" in assign2, assign2
         assert "at their next step" in msg, msg
         user = [m["content"] for m in dev.messages if m["role"] == "user"]
         assert user[0] == "Write part A" and "Also add tests." in user[1], user

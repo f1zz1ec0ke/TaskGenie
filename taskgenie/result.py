@@ -27,6 +27,9 @@ class RunResult:
     # was probably too big for one agent and the parent should split it
     # next time.
     compaction_stats: dict[str, int | float] = field(default_factory=dict)
+    # Workspace files this assignment wrote with the workspace tools (what
+    # code it ran wrote isn't known): a parent checks claims against it.
+    files_written: list[str] = field(default_factory=list)
 
     def to_tool_payload(self) -> dict[str, Any]:
         """JSON-friendly form sent back to a parent agent via await_results."""
@@ -55,6 +58,8 @@ class RunResult:
             }
         else:
             payload = {"status": "error", "error": self.error}
+        if self.files_written:
+            payload["files_written"] = self.files_written
         if self.follow_ups:
             payload["follow_ups"] = self.follow_ups
         # Only surface compaction stats when the child actually did
