@@ -10,7 +10,6 @@ import time
 import uuid
 from typing import Any, Literal
 
-from taskgenie import meetings
 from taskgenie.archivist import (
     CompactionSkipped,
     CompactionTransientFailure,
@@ -166,6 +165,17 @@ _PLACEHOLDER_REPORT = re.compile(
     r"[\s\W_]*(placeholder|todo|tbd|tba|wip|x{3,}|\.{3,}|\u2026|<[^<>]*>)[\s\W_]*\d*[\s\W_]*",
     re.IGNORECASE,
 )
+
+
+def _charter_line(agent: Agent, limit: int = 120) -> str:
+    """The first line of an agent's charter (what it owns)."""
+    prompt = agent.system_prompt or ""
+    start = prompt.find("Charter:\n---\n")
+    text = prompt[start + 13 :] if start >= 0 else ""
+    line = next((s.strip() for s in text.splitlines() if s.strip()), "")
+    if not line:
+        return agent.role_type
+    return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
 
 
 def _fit_args(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
@@ -1535,8 +1545,6 @@ class Agent:
 
     def _mail_label(self, entry: dict[str, Any]) -> str:
         """How a piece of mail introduces itself in the history."""
-        if entry.get("label"):
-            return str(entry["label"])  # (a meeting's: see meetings.py)
         sender_id = entry.get("from_id")
         if not sender_id:
             return "[Message from the user, who is supervising this run]"
@@ -1665,6 +1673,28 @@ class Agent:
             self.waiting_on = []
             self._in_mail_wait = False
         return "New messages arrived; they're shown next."
+
+    def _tool_directory(self, query: str = "") -> str:
+        """Every other lead (manager): name, id, what it owns, whom it
+        reports to, its status. Optionally only those matching `query`."""
+        needle = str(query or "").strip().lower()
+        rows = []
+        for a in list(self.org.agents.values()):
+            if a.role_type != "manager" or a.status == "fired" or a is self:
+                continue
+            owns = _charter_line(a)
+            if needle and needle not in f"{a.name} {owns}".lower():
+                continue
+            boss = a.parent.name if a.parent is not None else "-"
+            rows.append(
+                f"- {a.name} (id {a.id}): {owns} -- reports to {boss}; {a.status}"
+            )
+        if not rows:
+            return "No other leads" + (f" match {query!r}." if needle else " yet.")
+        return (
+            f"{len(rows)} lead(s). `message` any of them directly. (The CEO is "
+            "reached through your own chain.)\n" + "\n".join(rows)
+        )
 
     def _tool_reply_to_user(self, text: str) -> str:
         if self.role_type != "ceo":
@@ -2474,13 +2504,7 @@ class Agent:
         if name == "reply_to_user":
             return self._tool_reply_to_user(**args)
         if name == "directory":
-            return meetings.directory(self, **args)
-        if name == "call_meeting":
-            return meetings.call(self, **args)
-        if name == "decide_meeting":
-            return meetings.decide(self, **args)
-        if name == "speak":
-            return meetings.speak(self, **args)
+            return self._tool_directory(**args)
         dispatcher = REGISTRY.dispatcher(name)
         if dispatcher is not None:
             return await dispatcher(self, args)

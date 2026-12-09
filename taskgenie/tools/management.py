@@ -427,8 +427,7 @@ _DIRECTORY_SCHEMA = {
             "Who's who: every lead (manager) in the company -- name, id, what they own "
             "(the first line of their charter), whom they report to, their status. "
             "Instant and free. Use it to find the lead who owns something, then "
-            "`message` them directly, or `call_meeting` for a decision several leads "
-            "must make together. (The CEO is reached through your own chain.)"
+            "`message` them directly. (The CEO is reached through your own chain.)"
         ),
         "parameters": {
             "type": "object",
@@ -439,110 +438,6 @@ _DIRECTORY_SCHEMA = {
                 },
             },
             "required": [],
-        },
-    },
-}
-
-_CALL_MEETING_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "call_meeting",
-        "description": (
-            "Ask for a meeting with other leads, to settle something several teams must "
-            "decide together (an interface, a conflict, who owns what). The CEO approves "
-            "or declines it -- you hear as a message; keep working meanwhile. Once it "
-            "starts it runs in rounds: each attendee, you included, gets the agenda and "
-            "the transcript so far as mail and answers with `speak` (everyone in a "
-            "round at once); a round where everyone passes ends it. Then you, the chair, "
-            "write the minutes (decisions with owners, action items, open questions): "
-            "saved under meetings/ in the workspace and sent to every attendee and the "
-            "CEO.\n"
-            "Failure modes:\n"
-            "1. 'is a worker': meetings are between leads -- bring your team's input "
-            "yourself.\n"
-            "2. 'at most N attendees': invite only those who must decide; tell the rest "
-            "with `message`.\n"
-            "3. Declined: the CEO's note says why -- usually that a `message` settles it."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "attendees": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Ids (or exact names) of the other leads to invite; not yourself.",
-                },
-                "agenda": {
-                    "type": "string",
-                    "description": "What the meeting must decide, and what you need from each.",
-                },
-                "rounds": {
-                    "type": "integer",
-                    "description": "Most rounds (1-3, default 2).",
-                },
-            },
-            "required": ["attendees", "agenda"],
-        },
-    },
-}
-
-_SPEAK_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "speak",
-        "description": (
-            "Your turn in a meeting (it arrives as mail: `[Meeting meet-N ...]`): your "
-            "statement for this round -- your position, what you need from whom, what you "
-            'commit to; or just "pass". As the chair at the end, the minutes. Then '
-            "carry on with your work. 'no turn of yours is open': the round moved on "
-            "(you were too late) or hasn't reached you yet."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "meeting_id": {
-                    "type": "string",
-                    "description": "The meeting, e.g. meet-3.",
-                },
-                "text": {
-                    "type": "string",
-                    "description": "Your statement (or the minutes).",
-                },
-            },
-            "required": ["meeting_id", "text"],
-        },
-    },
-}
-
-_DECIDE_MEETING_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "decide_meeting",
-        "description": (
-            "Approve or decline a meeting a lead asked for (`MEETING REQUEST meet-N` in "
-            "your mail). Approve when several teams must decide something together; "
-            "decline what one `message` between two leads would settle, and say so in "
-            "the note. Either way the lead is told. You get the minutes of every "
-            "meeting. (You can call meetings yourself with `call_meeting`: they start "
-            "at once.)"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "meeting_id": {
-                    "type": "string",
-                    "description": "The request's id, e.g. meet-3.",
-                },
-                "approve": {
-                    "type": "boolean",
-                    "description": "true to hold it, false to decline.",
-                },
-                "note": {
-                    "type": "string",
-                    "description": "Optional: why, or what to settle first.",
-                },
-            },
-            "required": ["meeting_id", "approve"],
         },
     },
 }
@@ -558,11 +453,8 @@ def register_management_tools() -> None:
         _FIRE_SCHEMA,
         _CHECK_STATUS_SCHEMA,
         _DIRECTORY_SCHEMA,
-        _CALL_MEETING_SCHEMA,
-        _SPEAK_SCHEMA,
     ]:
         REGISTRY.register(schema, kind="management", version="1.0")
-    REGISTRY.register(_DECIDE_MEETING_SCHEMA, kind="ceo", version="1.0")
     REGISTRY.register(_COMPLETE_SCHEMA, kind="both", version="1.0")
     REGISTRY.register(_REPORT_BLOCKER_SCHEMA, kind="both", version="1.0")
     REGISTRY.register(_SUGGEST_FOLLOW_UP_SCHEMA, kind="both", version="1.0")

@@ -34,8 +34,8 @@ from typing import Any, TypeVar
 from rich.console import Console
 from rich.text import Text
 
-from taskgenie import meetings, terminal
 from taskgenie import stats as stats_module
+from taskgenie import terminal
 from taskgenie.agent import Agent, mail_mark
 from taskgenie.archivist import ARCHIVED_SUMMARY_PREFIX, PINNED_INSTRUCTION_MARKER
 from taskgenie.artifacts import (
@@ -317,7 +317,7 @@ async def cancel_tree_tasks(org: Org, timeout: float = 2.0) -> None:
         for a in list(org.agents.values())
         for t in [*a.task_assignments.values(), *a.side_tasks]
         if not t.done()
-    ] + meetings.tasks(org)
+    ]
     for t in pending:
         t.cancel()
     if pending:

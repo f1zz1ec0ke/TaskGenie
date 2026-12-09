@@ -861,28 +861,6 @@ class ViewModel:
             )
         self._dirty_agents.add(view.id)
 
-    def _on_meeting(self, event: Event, data: dict[str, Any]) -> None:
-        """A leads' meeting (meetings.py): in the log, and in the chat."""
-        action = data.get("action", "")
-        mid = data.get("meeting_id", "")
-        agenda = trunc(str(data.get("agenda", "")), 160)
-        who = ", ".join(str(n) for n in data.get("attendees") or [])
-        text = {
-            "requested": f"{event.agent_name} asks the CEO for meeting {mid} with {who}: {agenda}",
-            "started": f"Meeting {mid} started ({who}): {agenda}",
-            "declined": f"Meeting {mid} declined: {trunc(str(data.get('note') or ''), 160)}",
-            "closed": f"Meeting {mid} closed"
-            + (f": minutes in {data['path']}" if data.get("path") else ""),
-        }.get(action)
-        view = self._view(event)
-        if view is not None and action != "round":
-            self._activity(view, "meeting", f"meeting {mid}: {action}", event.ts)
-        if text is None:
-            return
-        self._log(event, "meeting", text, "success" if action == "closed" else "info")
-        if action in ("started", "closed", "declined"):
-            self._chat(event, "system", text=text)
-
     def _on_session(self, event: Event, data: dict[str, Any]) -> None:
         if "notice" in data and "phase" not in data:
             level = "warn" if data.get("level") == "warn" else "session"

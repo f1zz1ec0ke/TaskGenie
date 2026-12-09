@@ -158,6 +158,59 @@ async def test_message_an_idle_agent_gets_a_reply() -> None:
     print("[message_an_idle_agent_gets_a_reply] OK")
 
 
+def _company() -> dict[str, Agent]:
+    """CEO -> Audio, Eng (managers); Audio -> Music (a manager); Eng -> Dev."""
+
+    def hire(name: str, role: str, parent: Agent, charter: str) -> Agent:
+        a = Agent(
+            name=name,
+            role_type=role,
+            system_prompt=f"You are {name}, a {role} hired by {parent.name}.\n\n"
+            f"Charter:\n---\n{charter}\n---\n",
+            parent=parent,
+            depth=parent.depth + 1,
+        )
+        parent.children.append(a)
+        return a
+
+    ceo = Agent(name="CEO", role_type="ceo", system_prompt="CEO of TaskGenie")
+    audio = hire("Audio", "manager", ceo, "Owns the game's audio: engine sound, music.")
+    eng = hire("Eng", "manager", ceo, "Owns the game engine and the build.")
+    music = hire("Music", "manager", audio, "Owns the soundtrack.")
+    dev = hire("Dev", "worker", eng, "Writes physics.js.")
+    return {a.name: a for a in (ceo, audio, eng, music, dev)}
+
+
+def test_leads_message_any_lead() -> None:
+    restore = _install(ScriptLLM({}))
+    try:
+        c = _company()
+        # A lead deep in one department reaches a director in another.
+        assert c["Music"]._resolve_recipient(c["Eng"].id) is c["Eng"]
+        assert c["Eng"]._resolve_recipient("Music") is c["Music"]  # (by name)
+        # Workers keep their own chain; the CEO is reached through it.
+        refused = c["Dev"]._resolve_recipient(c["Audio"].id)
+        assert isinstance(refused, str) and "ask your manager" in refused, refused
+        refused = c["Music"]._resolve_recipient(c["CEO"].id)
+        assert isinstance(refused, str) and "own chain" in refused, refused
+        assert c["Audio"]._resolve_recipient("manager") is c["CEO"]
+        # A lead's worker isn't another lead's to message.
+        assert isinstance(c["Audio"]._resolve_recipient(c["Dev"].id), str)
+        # Who's who: the other leads, what they own.
+        listing = c["Music"]._tool_directory()
+        assert "Eng (id" in listing and "engine and the build" in listing, listing
+        assert "Audio (id" in listing and "CEO (id" not in listing, listing
+        assert "Dev" not in listing and "Music (id" not in listing, listing
+        only = c["Music"]._tool_directory(query="build")
+        assert "Eng (id" in only and "Audio (id" not in only, only
+        # The mail says who it's from.
+        label = c["Eng"]._mail_label({"from_id": c["Music"].id, "from_name": "Music"})
+        assert "a lead in another team" in label, label
+    finally:
+        restore()
+    print("[leads_message_any_lead] OK")
+
+
 async def test_who_may_message_whom() -> None:
     restore = _install(ScriptLLM({}))
     try:
@@ -516,6 +569,7 @@ async def _async_tests(root: Path) -> None:
     await test_message_a_busy_agent_wakes_it()
     await test_message_an_idle_agent_gets_a_reply()
     await test_who_may_message_whom()
+    test_leads_message_any_lead()
     await test_wait_for_messages()
     await test_reply_to_user_and_stand_by()
     await test_stand_by_waits_for_running_work()
