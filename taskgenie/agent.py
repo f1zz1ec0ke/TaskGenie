@@ -177,12 +177,48 @@ _CLAIMED_PATH = re.compile(
 )
 
 
+def _claims_a_path(text: str) -> bool:
+    """Whether a `_CLAIMED_PATH` match reads as one path. A live run's
+    refusals were all slashes meaning "or" -- "audio.js/AudioBus.js",
+    "v1.0.16/v1.0.17", "1.0/0.94/0.88", "RESULTS.json/.md" -- or an import
+    ("./track/TrackAPI.js", relative to the file importing it): a folder
+    with a dot in its name (other than a leading one, `.github`) is taken
+    for one of those."""
+    if "://" in text or text.startswith(("/", "./", "../")):
+        return False
+    folders = text.split("/")[:-1]
+    return all("." not in f.lstrip(".") for f in folders if f)
+
+
+# Folders a path from a report may be relative to (a project in a folder:
+# "src/game.js" for "game/src/game.js"), not searched.
+_SKIP_FOLDERS = frozenset({"node_modules", ".git", "__pycache__", ".venv", "venv"})
+
+
 def _in_workspace(base: Path, rel: str) -> bool:
-    """Whether `rel` is a file in the workspace at `base` (in a thread)."""
-    if "://" in rel or rel.startswith(("/", "../")):
-        return True  # (not a workspace path: not this check's business)
+    """Whether `rel` is a file in the workspace at `base`, or in a folder of
+    it up to three deep (in a thread)."""
     try:
-        return os.path.lexists(base / posixpath.normpath(rel))
+        rel = posixpath.normpath(rel)
+        if os.path.lexists(base / rel):
+            return True
+        roots = [str(base)]
+        for _ in range(3):
+            subs = []
+            for root in roots:
+                try:
+                    with os.scandir(root) as it:
+                        for e in it:
+                            if e.name not in _SKIP_FOLDERS and e.is_dir(
+                                follow_symlinks=False
+                            ):
+                                if os.path.lexists(os.path.join(e.path, rel)):
+                                    return True
+                                subs.append(e.path)
+                except OSError:
+                    pass
+            roots = subs[:300]
+        return False
     except (OSError, ValueError):
         return True
 
@@ -1565,7 +1601,11 @@ class Agent:
             return None
         report = _as_text(args.get("report") or "")
         claimed = sorted(
-            {m.group(1).rstrip(".,:;)") for m in _CLAIMED_PATH.finditer(report)}
+            c
+            for c in {
+                m.group(1).rstrip(".,:;)") for m in _CLAIMED_PATH.finditer(report)
+            }
+            if _claims_a_path(c)
         )
         if not claimed:
             return None

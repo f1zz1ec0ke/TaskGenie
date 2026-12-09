@@ -208,6 +208,37 @@ async def test_results_say_what_was_written_and_reports_are_kept() -> None:
     print("[results_say_what_was_written_and_reports_are_kept] OK")
 
 
+def test_claimed_paths_are_paths() -> None:
+    """The live run's eight refusals, none a missing file: slashes meaning
+    "or", an import, a path relative to the project's folder."""
+    import tempfile
+
+    from taskgenie.agent import _CLAIMED_PATH, _claims_a_path, _in_workspace
+
+    base = Path(tempfile.mkdtemp())
+    (base / "game" / "src" / "audio" / "CrowdArea").mkdir(parents=True)
+    (base / "game" / "src" / "audio" / "CrowdArea" / "CrowdAreas.js").write_text("x")
+    (base / "node_modules" / "pkg").mkdir(parents=True)
+    (base / "node_modules" / "pkg" / "x.js").write_text("x")
+    report = (
+        "deps at s 595.70/592.90/592.94; v1.0.16/v1.0.17 landed; sweep "
+        "1.0/0.94/0.88; files (audio.js/AudioBus.js); wallSec 12.354/12.535; "
+        "main.js/crashSystem.js; render.js/main.js caveat; "
+        "qa/evidence/GROUP_C_RESULTS.json/.md; import from './track/TrackAPI.js'; "
+        "CrowdArea/CrowdAreas.js; src/audio/CrowdArea/CrowdAreas.js; "
+        "pkg/x.js; src/missing.js; .github/ci.yml"
+    )
+    claimed = {m.group(1).rstrip(".,:;)") for m in _CLAIMED_PATH.finditer(report)}
+    paths = sorted(c for c in claimed if _claims_a_path(c))
+    missing = [c for c in paths if not _in_workspace(base, c)]
+    # Found under game/ (two and three folders down); node_modules isn't searched.
+    assert missing == [".github/ci.yml", "pkg/x.js", "src/missing.js"], (
+        paths,
+        missing,
+    )
+    print("[claimed_paths_are_paths] OK")
+
+
 def test_sharp_edges() -> None:
     from taskgenie.agent import _fit_args
 
@@ -292,6 +323,7 @@ async def _async_tests() -> None:
     await test_search_list_and_file_info()
     await test_overwrite_only_a_version_you_have_seen()
     await test_results_say_what_was_written_and_reports_are_kept()
+    test_claimed_paths_are_paths()
     test_sharp_edges()
     await test_the_workspace_has_a_history()
 
