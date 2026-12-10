@@ -87,6 +87,10 @@ def short_args(args: dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
+# Tools an agent waits on others in (`AgentView.awaiting`).
+_AWAITING_TOOLS = frozenset({"await_results", "wait_for_messages"})
+
+
 class AgentView:
     def __init__(
         self,
@@ -131,6 +135,9 @@ class AgentView:
         self.inbox_pending = 0
         # Agents this one is blocked on in `await_results` (by id).
         self.waiting_on: list[str] = []
+        # In `await_results` / `wait_for_messages`: working, but on others
+        # (not "active": the chat status counts the working who aren't).
+        self.awaiting = False
         self.compaction_count = 0
         self.compaction_skipped = 0
         self.compaction_failed = 0
@@ -197,6 +204,7 @@ class AgentView:
             "paused": self.paused,
             "inbox_pending": self.inbox_pending,
             "waiting_on": list(self.waiting_on),
+            "awaiting": self.awaiting,
             "compaction": {
                 "count": self.compaction_count,
                 "skipped": self.compaction_skipped,
@@ -410,9 +418,10 @@ class ViewModel:
         show one -- the Resume button would have nothing to resume. Nor
         does a wait: task handles die with the process."""
         for view in self.agents.values():
-            if view.paused or view.waiting_on:
+            if view.paused or view.waiting_on or view.awaiting:
                 view.paused = False
                 view.waiting_on = []
+                view.awaiting = False
                 self._dirty_agents.add(view.id)
 
     def _view(self, event: Event) -> AgentView | None:
@@ -489,8 +498,9 @@ class ViewModel:
         if view is None:
             return
         view.status = data.get("status", view.status)
-        if view.status != "working" and view.waiting_on:
+        if view.status != "working" and (view.waiting_on or view.awaiting):
             view.waiting_on = []  # stopped (fired, interrupted...) mid-wait
+            view.awaiting = False
         if (
             view.status == "working"
             and not data.get("restored")
@@ -533,6 +543,8 @@ class ViewModel:
         self._pending_call[view.id] = (tool, args)
         if tool == "check_status" and self._is_root(view):
             self._chat(event, "system", text=f"{view.name} is checking on the team")
+        if tool in _AWAITING_TOOLS:
+            view.awaiting = True
         if tool == "await_results":
             handles = args.get("task_handles") or []
             view.waiting_on = [
@@ -554,6 +566,9 @@ class ViewModel:
         failed = result.lstrip().startswith(_FAILURE_PREFIXES)
         if tool == "await_results" and view.waiting_on:
             view.waiting_on = []
+            self._dirty_agents.add(view.id)
+        if tool in _AWAITING_TOOLS and view.awaiting:
+            view.awaiting = False
             self._dirty_agents.add(view.id)
         self._activity(
             view, "result", trunc(result, 300), event.ts, tool=tool, failed=failed

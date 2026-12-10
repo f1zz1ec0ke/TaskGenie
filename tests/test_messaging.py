@@ -423,6 +423,34 @@ def test_inbox_senders_survive_a_save() -> None:
     print("[inbox_senders_survive_a_save] OK")
 
 
+def test_the_view_knows_who_is_awaiting_others() -> None:
+    """The chat status says "3 working, 1 active": an agent in
+    `await_results` or `wait_for_messages` is working, not active; the
+    flag ends with the call, when it stops working, and in a checkpoint."""
+    vm = ViewModel("s")
+
+    def ev(kind: str, aid: str, **data: Any) -> None:
+        vm.apply(Event(kind, aid, aid.upper(), data=data, ts=1.0))
+
+    for aid in ("lead", "dev", "pm"):
+        ev("spawn", aid, role_type="manager", parent_id=None)
+        ev("state", aid, status="working")
+    ev("tool_call", "lead", tool="await_results", args={})  # (no handles: all)
+    ev("tool_call", "pm", tool="wait_for_messages", args={"timeout": 60})
+    ev("tool_call", "dev", tool="exec_code", args={"code": "1"})
+
+    def awaiting() -> set[str]:
+        return {a for a, v in vm.agents.items() if v.summary()["awaiting"]}
+
+    assert awaiting() == {"lead", "pm"}, awaiting()
+    again = ViewModel.from_state(json.loads(json.dumps(vm.to_state())))
+    assert {a for a, v in again.agents.items() if v.awaiting} == {"lead", "pm"}
+    ev("tool_result", "lead", tool="await_results", result="{}")
+    ev("state", "pm", status="done")
+    assert awaiting() == set(), awaiting()
+    print("[the_view_knows_who_is_awaiting_others] OK")
+
+
 def test_the_chat_timeline() -> None:
     vm = ViewModel("s1")
     vm.apply(Event("spawn", "ceo", "CEO", data={"role_type": "ceo", "depth": 0}))
@@ -588,6 +616,7 @@ def main() -> int:
     test_mail_is_not_pinned_as_the_task()
     test_resume_after_a_stand_by_turn()
     test_inbox_senders_survive_a_save()
+    test_the_view_knows_who_is_awaiting_others()
     test_the_chat_timeline()
     print("\nAll messaging tests passed.")
     return 0

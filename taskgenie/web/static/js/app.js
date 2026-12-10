@@ -977,9 +977,17 @@ function ChatStatus({ ceo, prompt }) {
   if (v.live.has(ceo.id) && !queued) return html`<div class="chat-status"><span class="pulse-dot"></span>The CEO is thinking…${pause}</div>`;
   if (queued) return html`<div class="chat-status"><span class="queued-dot"></span>The CEO is waiting for a model slot (#${queued.position})${pause}</div>`;
   const waits = (ceo.waiting_on || []).map((id) => v.agents.get(id)?.name).filter(Boolean);
-  const working = [...v.agents.values()].filter((a) => a.status === "working").length;
+  let working = 0, active = 0;
+  for (const a of v.agents.values()) {
+    if (a.status !== "working") continue;
+    working++;
+    // Active: doing something itself, not waiting on others (await_results,
+    // wait_for_messages) or holding.
+    if (!a.awaiting && !a.paused) active++;
+  }
+  const counts = working ? ` · ${working} working, ${active} active` : "";
   return html`<div class="chat-status"><span class="pulse-dot calm"></span>
-    ${waits.length ? `The CEO is waiting on ${waits.join(", ")}` : "The team is working"}${working ? ` · ${working} working` : ""}${pause}</div>`;
+    ${waits.length ? `The CEO is waiting on ${waits.join(", ")}` : "The team is working"}${counts}${pause}</div>`;
 }
 
 // Unsent chat text, per session: a tab that switches session (following the
