@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from taskgenie.config import CONFIG
 from taskgenie.org import current_org
 from taskgenie.tools import work
 from tests.test_review_full1 import _team
@@ -272,6 +273,18 @@ def test_claimed_paths_are_paths() -> None:
     print("[claimed_paths_are_paths] OK")
 
 
+def test_agents_are_told_the_exec_limit() -> None:
+    """A test harness ran past the limit it found only when it was killed:
+    both exec tools say the limit (TASKGENIE_EXEC_TIMEOUT) up front."""
+    assert work._duration(1800) == "30 min" and work._duration(90) == "90 s"
+    assert work._duration(7200) == "2 h"
+    for schema in (work._EXEC_CODE_SCHEMA, work._EXEC_WORKSPACE_SCHEMA):
+        text = schema["function"]["description"]
+        limit = work._duration(CONFIG.exec_timeout_seconds)
+        assert f"up to {limit}" in text, text[-300:]
+    print("[agents_are_told_the_exec_limit] OK")
+
+
 def test_sharp_edges() -> None:
     from taskgenie.agent import _fit_args
 
@@ -357,6 +370,7 @@ async def _async_tests() -> None:
     await test_overwrite_only_a_version_you_have_seen()
     await test_results_say_what_was_written_and_reports_are_kept()
     test_claimed_paths_are_paths()
+    test_agents_are_told_the_exec_limit()
     test_sharp_edges()
     await test_the_workspace_has_a_history()
 

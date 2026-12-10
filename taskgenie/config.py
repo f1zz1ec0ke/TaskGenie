@@ -121,7 +121,7 @@ class Config:
     # Most system calls (Archivist compactions) running at once, so a burst
     # of compactions can't take over the priority slots.
     max_concurrent_system_llm: int = _env_int("TASKGENIE_MAX_CONCURRENT_SYSTEM_LLM", 1)
-    exec_timeout_seconds: int = _env_int("TASKGENIE_EXEC_TIMEOUT", 60)
+    exec_timeout_seconds: int = _env_int("TASKGENIE_EXEC_TIMEOUT", 600)
     # How many snippets run at once, across every session. (What they may
     # use together -- memory, processes -- is the runner container's limit:
     # TASKGENIE_RUNNER_MEMORY / TASKGENIE_RUNNER_PIDS in compose.yaml.)

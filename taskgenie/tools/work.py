@@ -581,6 +581,26 @@ _COPY_FROM_WORKSPACE_SCHEMA = {
     },
 }
 
+
+def _duration(seconds: int) -> str:
+    """60 -> "1 min", 1800 -> "30 min", 90 -> "90 s", 7200 -> "2 h"."""
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600} h"
+    if seconds % 60 == 0:
+        return f"{seconds // 60} min"
+    return f"{seconds} s"
+
+
+# The time limit, in both exec tools' descriptions: an agent plans a long
+# test run around it instead of finding it when the run is killed.
+_EXEC_LIMIT = (
+    f"A snippet may run for up to {_duration(CONFIG.exec_timeout_seconds)} "
+    "(waiting for a free runner doesn't count); past that it's killed and you get "
+    "the output so far. Work that could take longer: split it, or have it save its "
+    "progress to a file as it goes and pick up from there."
+)
+
+
 _EXEC_CODE_SCHEMA = {
     "type": "function",
     "function": {
@@ -599,7 +619,8 @@ _EXEC_CODE_SCHEMA = {
             "you need to keep something. Anything the snippet starts (a server, a "
             "background job) is stopped when it returns: start and test it within one "
             "snippet. Snippets run in a container of their own, with internet access: "
-            "if a download fails, say so in your report instead of retrying."
+            "if a download fails, say so in your report instead of retrying.\n\n"
+            + _EXEC_LIMIT
         ),
         "parameters": {
             "type": "object",
@@ -629,13 +650,13 @@ _EXEC_WORKSPACE_SCHEMA = {
             "`git clone ... .`, `cargo init`\n"
             "Relative paths in your snippet resolve against the workspace root, so "
             "portable commands just work.\n\n"
-            "The mirror of `exec_code` (which runs in scratch). Same timeout, same "
-            "env-scrub semantics. State does NOT persist between calls. Env vars "
+            "The mirror of `exec_code` (which runs in scratch). Same env-scrub "
+            "semantics. State does NOT persist between calls. Env vars "
             "`$TASKGENIE_WORKSPACE` (the CWD's absolute path) and `$TASKGENIE_SCRATCH` "
             "(your private dir) are BOTH exposed, so a snippet that reads from one and "
             "writes to the other can.\n\n"
             "Use `exec_code` instead when your snippet doesn't touch workspace at all "
-            "-- quick math, regex check, scratch-only file transform."
+            "-- quick math, regex check, scratch-only file transform.\n\n" + _EXEC_LIMIT
         ),
         "parameters": {
             "type": "object",
@@ -2665,8 +2686,10 @@ async def _run_confined(argv: list[str], env: dict[str, str], label: str) -> str
                     )
                 else:
                     note = (
-                        f"[{label} TIMEOUT after {CONFIG.exec_timeout_seconds}s] "
-                        "process killed. Consider shorter / chunked work.\n"
+                        f"[{label} TIMEOUT after "
+                        f"{_duration(CONFIG.exec_timeout_seconds)}] process killed "
+                        "(the limit: TASKGENIE_EXEC_TIMEOUT). Split the work, or save "
+                        "progress to a file and continue from it.\n"
                     )
                 # Bounded: the runner ends the rest; the call doesn't wait
                 # on it for good.

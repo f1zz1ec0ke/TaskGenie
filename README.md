@@ -296,7 +296,7 @@ full list with comments. Key vars:
 | `TASKGENIE_COMPACT_AT_PCT` | `0.8` | Agents compact themselves at this fraction of the window |
 | `TASKGENIE_WORKSPACE_VERSIONS` | `true` | Keep the workspace's history: TaskGenie commits it (git, in its data dir, never the workspace's own `.git`) each time a worker finishes a task; agents read it with `workspace_history` / `workspace_diff` and put files back with `restore_workspace` |
 | `TASKGENIE_AUTOSAVE_SECONDS` | `30` | Save this often while a session runs, when something changed -- during turns and while the CEO waits on you (`0` = only between turns) |
-| `TASKGENIE_EXEC_TIMEOUT` | `60` | Seconds a worker's `exec_code` / `exec_workspace` may run |
+| `TASKGENIE_EXEC_TIMEOUT` | `600` | Seconds a worker's `exec_code` / `exec_workspace` may run (a test harness of 25 minutes: `1800`). Waiting for a free runner (`TASKGENIE_EXEC_CONCURRENCY`) doesn't count; a long run holds one of those the whole time |
 | `TASKGENIE_RUNNER_MEMORY` | `8g` | Memory all agents' code together may use (the runner container's limit; compose.yaml) |
 | `TASKGENIE_RUNNER_PIDS` | `2048` | Processes all agents' code together may have (the runner's limit) |
 | `TASKGENIE_MEMORY` | `4g` | TaskGenie's own container's memory limit |
