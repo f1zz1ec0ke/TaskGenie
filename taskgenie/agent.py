@@ -179,17 +179,70 @@ _CLAIMED_PATH = re.compile(
 )
 
 
+# Extensions a claimed file may have. Anything else after a dot isn't taken
+# for a file: "compaction/compaction.count", "payload/result.status".
+_FILE_EXTS = frozenset(
+    """
+    js mjs cjs ts tsx jsx json jsonl md txt html htm css scss py pyi sh bash
+    ps1 bat cmd toml yaml yml ini cfg conf xml csv tsv log sql env lock
+    png jpg jpeg gif webp svg ico bmp tif tiff avif
+    wav mp3 ogg oga flac m4a aac opus mid midi mp4 webm mov avi mkv
+    glb gltf obj fbx stl dae mtl bin hdr exr ktx ktx2 dds
+    ttf otf woff woff2 pdf zip gz tgz tar 7z wasm map
+    c h cc cpp hpp rs go java kt swift rb php lua cs vue svelte
+    glsl vert frag wgsl hlsl ipynb diff patch
+    """.split()
+)
+
+# Words around a path in a report naming it as missing on purpose: an error
+# quoted ("does not exist: x/y.txt"), a probe ("nonexistent x/y.txt").
+_NAMED_AS_MISSING = re.compile(
+    r"\b(?:not? (?:such|exist)|does(?:n't| not) exist|non-?existent|not found|"
+    r"missing|removed|deleted|planned|would be|will be|todo)\b",
+    re.IGNORECASE,
+)
+
+
+# Where `_save_reports` keeps a report a lead got: its own scratch.
+_SAVED_REPORT = re.compile(r"reports/task-[0-9a-f]+-[^/]+\.md$")
+
+
 def _claims_a_path(text: str) -> bool:
     """Whether a `_CLAIMED_PATH` match reads as one path. A live run's
     refusals were all slashes meaning "or" -- "audio.js/AudioBus.js",
     "v1.0.16/v1.0.17", "1.0/0.94/0.88", "RESULTS.json/.md" -- or an import
     ("./track/TrackAPI.js", relative to the file importing it): a folder
     with a dot in its name (other than a leading one, `.github`) is taken
-    for one of those."""
+    for one of those. A path shortened ("workspace/.../x.txt") or with an
+    extension files don't have isn't a claim either."""
     if "://" in text or text.startswith(("/", "./", "../")):
+        return False
+    if "..." in text or "\u2026" in text:
+        return False
+    if text.rsplit(".", 1)[-1].lower() not in _FILE_EXTS:
         return False
     folders = text.split("/")[:-1]
     return all("." not in f.lstrip(".") for f in folders if f)
+
+
+def _claimed_paths(report: str) -> list[str]:
+    """The workspace files a report claims (`_claims_a_path`), but not one
+    named as missing around it ("read x/y.txt:" and the error quoted on the
+    next line, "ERROR: file does not exist"), nor a report TaskGenie saved
+    in a lead's scratch (`reports/task-...`, quoted by its reviewers)."""
+    found = set()
+    for m in _CLAIMED_PATH.finditer(report):
+        path = m.group(1).rstrip(".,:;)")
+        if not _claims_a_path(path) or _SAVED_REPORT.match(path):
+            continue
+        around = (
+            report[max(0, m.start() - 160) : m.start()]
+            + " "
+            + report[m.end() : m.end() + 160]
+        )
+        if not _NAMED_AS_MISSING.search(around):
+            found.add(path)
+    return sorted(found)
 
 
 # Folders a path from a report may be relative to (a project in a folder:
@@ -197,12 +250,26 @@ def _claims_a_path(text: str) -> bool:
 _SKIP_FOLDERS = frozenset({"node_modules", ".git", "__pycache__", ".venv", "venv"})
 
 
-def _in_workspace(base: Path, rel: str) -> bool:
+def _in_workspace(base: Path, rel: str, scratch: Path | None = None) -> bool:
     """Whether `rel` is a file in the workspace at `base`, or in a folder of
-    it up to three deep (in a thread)."""
+    it up to three deep, or in the agent's `scratch` (in a thread); or its
+    name is a file in one of those folders ("CrowdArea/CrowdAreas.js" for
+    src/audio/CrowdAreas.js: a class and its file). Paths as
+    the tools write them count: "workspace/x.txt", and a saved report
+    "reports/task-....md" is in scratch; "scratch/x.png" is some agent's
+    scratch (not the workspace: not this check's business)."""
     try:
         rel = posixpath.normpath(rel)
+        if rel.startswith("scratch/"):
+            return True
+        if scratch is not None and os.path.lexists(scratch / rel):
+            return True
+        if rel.startswith("workspace/"):
+            rel = rel[len("workspace/") :]
         if os.path.lexists(base / rel):
+            return True
+        name = posixpath.basename(rel)
+        if os.path.lexists(base / name):
             return True
         roots = [str(base)]
         for _ in range(3):
@@ -214,7 +281,9 @@ def _in_workspace(base: Path, rel: str) -> bool:
                             if e.name not in _SKIP_FOLDERS and e.is_dir(
                                 follow_symlinks=False
                             ):
-                                if os.path.lexists(os.path.join(e.path, rel)):
+                                if os.path.lexists(
+                                    os.path.join(e.path, rel)
+                                ) or os.path.lexists(os.path.join(e.path, name)):
                                     return True
                                 subs.append(e.path)
                 except OSError:
@@ -1602,18 +1671,13 @@ class Agent:
         if run is not None and run is self._missing_refused_in:
             return None
         report = _as_text(args.get("report") or "")
-        claimed = sorted(
-            c
-            for c in {
-                m.group(1).rstrip(".,:;)") for m in _CLAIMED_PATH.finditer(report)
-            }
-            if _claims_a_path(c)
-        )
+        claimed = _claimed_paths(report)
         if not claimed:
             return None
         base = Path(self.workspace_dir)
+        scratch = Path(self.scratch_dir) if self.scratch_dir else None
         missing = await asyncio.to_thread(
-            lambda: [c for c in claimed[:40] if not _in_workspace(base, c)]
+            lambda: [c for c in claimed[:40] if not _in_workspace(base, c, scratch)]
         )
         if not missing:
             return None

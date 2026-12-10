@@ -209,39 +209,66 @@ async def test_results_say_what_was_written_and_reports_are_kept() -> None:
 
 
 def test_claimed_paths_are_paths() -> None:
-    """The live run's eight refusals, none a missing file: slashes meaning
-    "or", an import, a path relative to the project's folder."""
+    """Two live runs' refusals, none a missing file: slashes meaning "or",
+    units, an import, a path relative to the project's folder, paths as the
+    tools print them ("workspace/...", "scratch/...", a saved report), a
+    path shortened, one named as missing on purpose, a field, not a file."""
     import tempfile
 
-    from taskgenie.agent import _CLAIMED_PATH, _claims_a_path, _in_workspace
+    from taskgenie.agent import _claimed_paths, _in_workspace
 
     base = Path(tempfile.mkdtemp())
+    scratch = Path(tempfile.mkdtemp())
     (base / "game" / "src" / "audio" / "CrowdArea").mkdir(parents=True)
     (base / "game" / "src" / "audio" / "CrowdArea" / "CrowdAreas.js").write_text("x")
+    (base / "src" / "audio").mkdir(parents=True)
+    (base / "src" / "audio" / "Crowds.js").write_text("x")
     (base / "node_modules" / "pkg").mkdir(parents=True)
     (base / "node_modules" / "pkg" / "x.js").write_text("x")
-    report = (
-        "deps at s 595.70/592.90/592.94; v1.0.16/v1.0.17 landed; sweep "
-        "1.0/0.94/0.88; files (audio.js/AudioBus.js); wallSec 12.354/12.535; "
-        "main.js/crashSystem.js; render.js/main.js caveat; "
-        "qa/evidence/GROUP_C_RESULTS.json/.md; import from './track/TrackAPI.js'; "
-        "CrowdArea/CrowdAreas.js; src/audio/CrowdArea/CrowdAreas.js; "
-        "pkg/x.js; src/missing.js; .github/ci.yml; detectOffCourse 2.0 s/1.5 s; "
-        "240 s/22.5-min caveat; 10 m/s.; audio/engine.mp3"
+    (base / "harness-test" / "reports").mkdir(parents=True)
+    (base / "harness-test" / "reports" / "02-worker-tools.md").write_text("x")
+    (scratch / "reports").mkdir()
+    (scratch / "reports" / "task-71f8d7-CompleteProbe.md").write_text("x")
+    report = "\n".join(
+        [
+            # The motorbike run.
+            "deps at s 595.70/592.90/592.94; v1.0.16/v1.0.17 landed; sweep "
+            "1.0/0.94/0.88; files (audio.js/AudioBus.js); wallSec 12.354/12.535; "
+            "main.js/crashSystem.js; render.js/main.js caveat; "
+            "qa/evidence/GROUP_C_RESULTS.json/.md; import from './track/TrackAPI.js'; "
+            "CrowdArea/CrowdAreas.js; src/audio/CrowdArea/CrowdAreas.js; "
+            "pkg/x.js; src/gone.js; .github/ci.yml; detectOffCourse 2.0 s/1.5 s; "
+            "240 s/22.5-min caveat; 10 m/s.; audio/engine.mp3; "
+            "Crowd/Crowds.js (the class / its file)",
+            "Wrote harness-test/reports/03-communication.md.",
+            # The harness meta-analysis.
+            "`wrote (created) 14,701 bytes, sha256 c68821a4da52851d to "
+            "workspace/harness-test/reports/02-worker-tools.md`",
+            "`copied 12840 bytes from scratch/probe.png to workspace/harness-test/"
+            "reports/02-worker-tools.md`",
+            "delivery to lead scratch (`reports/task-71f8d7-CompleteProbe.md`)",
+            "`ERROR: workspace/.../fresh.txt already exists.`",
+            "`ERROR: file does not exist in workspace: "
+            "harness-test/worker-artifacts/no-such-file-42.txt`",
+            "file_info on nonexistent `harness-test/nope/missing.txt` (probe)",
+            "`harness-test/forensics/does-not-exist.txt: no such file or folder`",
+            "untested: compaction/compaction.count, manager-level report_blocker",
+            "read_workspace on `harness-test/worker-artifacts/no-such-file-42.txt`:",
+            "```",
+            "ERROR: file does not exist in workspace: (the path again)",
+            "```",
+            "(`reports/task-a26971-SacrificialWorker.md`, the lead's saved report)",
+        ]
     )
-    claimed = {m.group(1).rstrip(".,:;)") for m in _CLAIMED_PATH.finditer(report)}
-    paths = sorted(c for c in claimed if _claims_a_path(c))
-    missing = [c for c in paths if not _in_workspace(base, c)]
+    missing = [c for c in _claimed_paths(report) if not _in_workspace(base, c, scratch)]
     # Found under game/ (two and three folders down); node_modules isn't searched.
     assert missing == [
         ".github/ci.yml",
         "audio/engine.mp3",
+        "harness-test/reports/03-communication.md",
         "pkg/x.js",
-        "src/missing.js",
-    ], (
-        paths,
-        missing,
-    )
+        "src/gone.js",
+    ], missing
     print("[claimed_paths_are_paths] OK")
 
 
