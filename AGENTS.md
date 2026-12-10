@@ -334,7 +334,9 @@ Two storage zones per session:
   `manager.latest.org`.
 - Scale and failure modes: `tests/test_rehearsal.py` runs the demo
   model's generated company with injected faults against the real LLM
-  client and queue; `python scripts/web_smoke.py` drives a browser.
+  client and queue; `tests/test_multi_session.py` runs five of those
+  sessions at once (one paused mid-run, one stopped) and checks they share
+  only the model's slots; `python scripts/web_smoke.py` drives a browser.
 - Use `tempfile.mkdtemp()` not `with TemporaryDirectory() as d:` for
   scratch roots that need to outlive the immediate scope -- the
   context-manager form deletes the dir before the test runs (round 2
