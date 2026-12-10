@@ -35,7 +35,7 @@ the hood.
 - **Web UI** -- Chat, live org chart, per-agent live generation (including the model's "thinking"), activity, history, files with who-wrote-what, stats, a Story Mode narrator in ten voices (or two taking turns, as a commentary duo), replay of past sessions. Works on a phone.
 - **Leads talk to each other** -- Any manager messages any other lead directly (a `directory` says who owns what): the CEO isn't everyone's relay.
 - **Steer any agent** -- Message an agent, pause it, or fire it (its manager is told).
-- **Pause a whole session** -- Every agent finishes the turn it's in (the reply it's writing, the code it's running), then holds; it's saved once they all have. Resume goes on from there, and a Stop then loses nothing in progress.
+- **Pause a whole session** -- Every agent finishes the turn it's in (the reply it's writing, the code it's running), then holds; it's saved once they all have. Resume goes on from there, and a Stop then loses nothing in progress. Paused, stopped and resumed (say, around an update), the session picks up in place: agents that were working carry on, those waiting on their team wait again, and nobody has to be woken or re-assigned.
 - **Blockers + questions** -- Agents `report_blocker` up the chain; only the CEO asks you (`ask_user`).
 - **MCP tools** -- Drop a `mcp.json` and workers get external tools automatically.
 
@@ -136,7 +136,8 @@ Prompts can be answered in the browser **or** typed in the terminal.
   **Stats** (including time each agent spent generating vs. waiting for a
   slot), **Report**, **Sessions** (start / pause / resume / stop / replay
   with a timeline scrubber). Pause (also under the chat) lets every agent
-  finish its turn, then holds the session: the safe way to stop one.
+  finish its turn, then holds the session: the safe way to stop one (and
+  to restart TaskGenie under it: Resume puts everyone back where they were).
 - With several sessions running, the header switches between them and
   flags any that needs you.
 - When the CEO asks a question, gets blocked, or finishes a turn, the

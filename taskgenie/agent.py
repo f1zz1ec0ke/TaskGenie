@@ -1237,10 +1237,125 @@ class Agent:
                     self._set_status(before[0], task=before[1], restored=True)
         return await self._run_body()
 
-    async def _run_body(self, *, drain: bool = True) -> RunResult:
+    async def resume_paused(
+        self, task: str, waits: list[dict[str, Any]], note: str | None
+    ) -> RunResult:
+        """Its run again after a restart, where the session's pause left it
+        (runner.reattach_paused_runs): `waits`, the `await_results` /
+        `wait_for_messages` calls it was in, run again; or none (it was
+        between turns), and `note` tells it to carry on. Its history is
+        already as it was at the pause (`restore_paused_history`)."""
+        try:
+            task = _as_text(task)
+            self.current_task = task
+            self._run_compaction_base = dict(self.compaction_stats)
+            self._run_files = set()
+            # (Not after its task: held before its first call, it has
+            # nothing to carry on from.)
+            if note and self.messages and self.messages[-1].get("role") != "user":
+                self.messages.append({"role": "user", "content": note})
+            self._set_status("working", task=task, restored=True)
+            return await self._run_body(waits=waits)
+        finally:
+            versions = getattr(self.org, "versions", None)
+            if versions is not None and self.role_type == "worker":
+                versions.request(self, task)
+
+    def restore_paused_history(self, at: Any) -> list[dict[str, Any]] | None:
+        """Its history as it was when the session was paused, `at` messages
+        long: what came after is only the replies a Stop gave the calls it
+        was waiting in ("interrupted"). Returns those calls -- to make again
+        (`resume_paused`) -- or [] if it was between turns; None, with the
+        history untouched, if it isn't like that (then it's resumed the
+        usual way: interrupted)."""
+        messages = self.messages
+        if not isinstance(at, int) or not 0 < at <= len(messages):
+            return None
+        tail = messages[at:]
+        start = next(
+            (
+                i
+                for i in range(at - 1, -1, -1)
+                if messages[i].get("role") == "assistant"
+                and messages[i].get("tool_calls")
+            ),
+            None,
+        )
+        answered = (
+            set()
+            if start is None
+            else {
+                m.get("tool_call_id")
+                for m in messages[start + 1 : at]
+                if m.get("role") == "tool"
+            }
+        )
+        open_calls = [
+            {
+                "id": tc.get("id"),
+                "name": (tc.get("function") or {}).get("name", ""),
+                "arguments": (tc.get("function") or {}).get("arguments") or "",
+            }
+            for tc in (messages[start].get("tool_calls") if start is not None else [])
+            or []
+            if tc.get("id") not in answered
+        ]
+        # Only a batch's last messages were waiting: its replies all there
+        # but for the waits.
+        if start is not None and any(
+            m.get("role") != "tool" for m in messages[start + 1 : at]
+        ):
+            open_calls = []
+        if not open_calls:
+            return [] if not tail else None
+        ids = {c["id"] for c in open_calls}
+        if any(c["name"] not in _WAIT_TOOLS for c in open_calls) or any(
+            m.get("role") != "tool" or m.get("tool_call_id") not in ids for m in tail
+        ):
+            return None
+        if tail:
+            self.messages = messages[:at]  # (a new list: the journal rewrites it)
+        return open_calls
+
+    async def _finish_waits(self, calls: list[dict[str, Any]]) -> None:
+        """Make the waits it was in when its session was paused again, each
+        reply going in as their calls' replies (see `resume_paused`)."""
+        for i, call in enumerate(calls):
+            name = call["name"]
+            try:
+                args = json.loads(call["arguments"]) if call["arguments"] else {}
+            except ValueError:
+                args = {}
+            if not isinstance(args, dict):
+                args = {}
+            args, _problem = _fit_args(name, args)
+            self._emit("tool_call", tool=name, args=args)
+            try:
+                result = await self._execute_tool(name, args)
+            except asyncio.CancelledError:
+                for j, rest in enumerate(calls[i:]):
+                    self.messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": rest["id"],
+                            "content": _interrupted_tool_note(rest["name"])
+                            if j == 0
+                            else "[skipped: the run was stopped before this tool "
+                            "call ran]",
+                        }
+                    )
+                raise
+            except Exception as e:  # noqa: BLE001 -- reported to the agent, as in the loop
+                result = f"[tool_error] {type(e).__name__}: {e}"
+                self._emit("error", message=str(result))
+            await self._store_tool_result(call["id"], name, args, result, 0)
+
+    async def _run_body(
+        self, *, drain: bool = True, waits: list[dict[str, Any]] | None = None
+    ) -> RunResult:
         result: RunResult | None = None
         try:
-            result = await self._run_loop()
+            result = await self._run_loop(waits)
             return result
         except BaseException as exc:
             # Without this clause, an unhandled exception bubbling out
@@ -2103,7 +2218,7 @@ class Agent:
             return CONFIG.worker_model
         return None
 
-    async def _run_loop(self) -> RunResult:
+    async def _run_loop(self, waits: list[dict[str, Any]] | None = None) -> RunResult:
         empty_turn_count = 0
         model_override = self._model_override()
         # Turns that only waited on the team (await_results /
@@ -2119,6 +2234,12 @@ class Agent:
         news_then = 0
         # The last reply was cut off at the output limit (see _maybe_compact).
         cut_off_last = False
+        if waits:
+            # Resumed in place (resume_paused): back in the waits it was in.
+            waiting_turn = True
+            tools_started = time.monotonic()
+            news_then = self._news
+            await self._finish_waits(waits)
         while True:
             waited = (
                 waiting_turn
@@ -2487,70 +2608,7 @@ class Agent:
                         result = f"[tool_error] {type(e).__name__}: {e}"
                         self._emit("error", message=str(result))
 
-                    if isinstance(result, ImageReply):
-                        # A picture (view_image): the reply's own content,
-                        # so the model sees it as the call's result. Only
-                        # its text goes on the bus (never the picture).
-                        self.messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tc["id"],
-                                "content": result.content(),
-                            }
-                        )
-                        self._emit("tool_result", tool=name, result=result.text)
-                        continue
-
-                    result_str = (
-                        result
-                        if isinstance(result, str)
-                        # As written: escaped non-ASCII text costs tokens and
-                        # is harder for the model to read.
-                        else json.dumps(result, ensure_ascii=False, default=str)
-                    )
-                    self._note_file_written(name, args, result_str)
-                    # If the result is bigger than the dump threshold,
-                    # persist it to scratch and replace the in-memory
-                    # message with a pointer. Stops a single fat
-                    # read_workspace/exec_code output from dominating the
-                    # context window. The full text remains retrievable
-                    # via read_file.
-                    # In a thread when it writes files: a big result is
-                    # split into many, which would stall the session's loop.
-                    limit = tool_output_limit_bytes()
-                    dump_args = (
-                        result_str,
-                        self.scratch_dir,
-                        _turn,
-                        tc["id"],
-                        name,
-                        limit,
-                    )
-                    if len(result_str) > limit:
-                        stored_content, dumped_paths = await asyncio.to_thread(
-                            dump_large_tool_result, *dump_args
-                        )
-                    else:
-                        stored_content, dumped_paths = dump_large_tool_result(
-                            *dump_args
-                        )
-                    self.messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc["id"],
-                            "content": stored_content,
-                        }
-                    )
-                    if dumped_paths:
-                        self._emit(
-                            "tool_result",
-                            tool=name,
-                            result=stored_content,
-                            dumped_paths=dumped_paths,
-                            original_bytes=len(result_str),
-                        )
-                    else:
-                        self._emit("tool_result", tool=name, result=result_str)
+                    await self._store_tool_result(tc["id"], name, args, result, _turn)
                 except Exception as e:  # noqa: BLE001 -- whatever failed, the tool_call_id must get a reply
                     err = f"[tool_pipeline_error] {type(e).__name__}: {e}"
                     last = self.messages[-1] if self.messages else {}
@@ -2590,6 +2648,56 @@ class Agent:
             kind="exhausted",
             error=f"{self.name} exhausted turn limit of {CONFIG.max_turns_per_agent}",
         )
+
+    async def _store_tool_result(
+        self, call_id: str, name: str, args: dict[str, Any], result: Any, turn: int
+    ) -> None:
+        """A tool's result into the history as its call's reply (a big one
+        dumped to scratch, with a pointer), and on the bus."""
+        if isinstance(result, ImageReply):
+            # A picture (view_image): the reply's own content, so the model
+            # sees it as the call's result. Only its text goes on the bus
+            # (never the picture).
+            self.messages.append(
+                {"role": "tool", "tool_call_id": call_id, "content": result.content()}
+            )
+            self._emit("tool_result", tool=name, result=result.text)
+            return
+        result_str = (
+            result
+            if isinstance(result, str)
+            # As written: escaped non-ASCII text costs tokens and is harder
+            # for the model to read.
+            else json.dumps(result, ensure_ascii=False, default=str)
+        )
+        self._note_file_written(name, args, result_str)
+        # If the result is bigger than the dump threshold, persist it to
+        # scratch and replace the in-memory message with a pointer. Stops a
+        # single fat read_workspace/exec_code output from dominating the
+        # context window. The full text remains retrievable via read_file.
+        # In a thread when it writes files: a big result is split into many,
+        # which would stall the session's loop.
+        limit = tool_output_limit_bytes()
+        dump_args = (result_str, self.scratch_dir, turn, call_id, name, limit)
+        if len(result_str) > limit:
+            stored_content, dumped_paths = await asyncio.to_thread(
+                dump_large_tool_result, *dump_args
+            )
+        else:
+            stored_content, dumped_paths = dump_large_tool_result(*dump_args)
+        self.messages.append(
+            {"role": "tool", "tool_call_id": call_id, "content": stored_content}
+        )
+        if dumped_paths:
+            self._emit(
+                "tool_result",
+                tool=name,
+                result=stored_content,
+                dumped_paths=dumped_paths,
+                original_bytes=len(result_str),
+            )
+        else:
+            self._emit("tool_result", tool=name, result=result_str)
 
     def _seal_tool_batch(
         self,

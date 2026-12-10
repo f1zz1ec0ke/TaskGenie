@@ -227,6 +227,11 @@ class SessionData:
     # The CEO's compaction count when it began: a compaction during the
     # turn moves its message.
     pending_turn_compactions: int = 0
+    # While the session is paused: where each running agent was (by id:
+    # "active" between turns or "waiting" in a wait, its task, its history's
+    # length, the handle it runs under, results it hasn't read). A resume
+    # puts them back there (runner.reattach_paused_runs); None otherwise.
+    paused_runs: dict[str, dict[str, Any]] | None = None
     # sha256 of the README.md TaskGenie last wrote into the project: the
     # next report replaces it only while it's unchanged (a README a worker
     # wrote is a deliverable).

@@ -581,6 +581,104 @@ def plan_resume(session: Session) -> ResumePlan:
     )
 
 
+# -- pausing in place -------------------------------------------------------------------
+
+# What an agent that was between turns at the pause is told when it goes on.
+RESUMED_NOTE = "Continue. (The session was paused, and has resumed where you were.)"
+
+
+def paused_runs(org: Org, ceo: Agent) -> dict[str, dict[str, Any]] | None:
+    """Where each running agent of a paused session is (see
+    `SessionData.paused_runs`), or None if one isn't settled yet. An agent
+    answering a message (a reply run) isn't kept: its run ends with the
+    process, as before."""
+    runs: dict[str, dict[str, Any]] = {}
+    for a in list(org.agents.values()):
+        if not a._busy() or a._run_answering:
+            continue
+        if a.waiting_on:
+            mode = "waiting"
+        elif a._held:
+            mode = "active"
+        else:
+            return None
+        if a is ceo:
+            handle = "ceo"
+        else:
+            parent = a.parent
+            handle = next(
+                (
+                    h
+                    for h, t in (parent.task_assignments.items() if parent else ())
+                    if not t.done() and parent and parent.task_targets.get(h) == a.id
+                ),
+                "",
+            )
+            if not handle:
+                continue
+        entry: dict[str, Any] = {
+            "mode": mode,
+            "task": a.current_task,
+            "at": len(a.messages),
+            "handle": handle,
+        }
+        results = a._undelivered_results()
+        if results:
+            entry["results"] = results
+        runs[a.id] = entry
+    return runs
+
+
+def reattach_paused_runs(
+    session: Session, ceo: Agent, tool_diff: str | None = None
+) -> dict[str, Any] | None:
+    """A paused session resumed after a restart: every agent that was
+    running at the pause runs again where it was, under its manager's same
+    task handle -- one that was waiting waits again, one between turns is
+    told to continue. Returns the CEO's (its turn is the runner's), or None
+    if it wasn't running. An agent whose history doesn't match, or whose
+    manager didn't come back, stays interrupted (resumed the usual way)."""
+    runs = session.data.paused_runs or {}
+    session.data.paused_runs = None
+    org = ceo.org
+    back: set[str] = set()
+    ceo_entry: dict[str, Any] | None = None
+    note = RESUMED_NOTE + (f"\n\n{tool_diff}" if tool_diff else "")
+    loop = asyncio.get_running_loop()
+    for aid, entry in sorted(
+        runs.items(), key=lambda kv: getattr(org.agents.get(kv[0]), "depth", 0)
+    ):
+        agent = org.agents.get(aid)
+        if agent is None or agent.status == "fired" or not isinstance(entry, dict):
+            continue
+        handle = str(entry.get("handle") or "")
+        parent = agent.parent
+        if agent is not ceo and (
+            parent is None
+            or (parent is not ceo and parent.id not in back)
+            or parent.task_targets.get(handle) != agent.id
+        ):
+            continue
+        waits = agent.restore_paused_history(entry.get("at"))
+        if waits is None:
+            continue
+        for h, payload in (entry.get("results") or {}).items():
+            agent._restored_results.setdefault(h, payload)
+        task = str(entry.get("task") or "")
+        if agent is ceo:
+            ceo_entry = {"task": task, "waits": waits, "note": None if waits else note}
+            continue
+        assert parent is not None
+        run = loop.create_task(
+            agent.resume_paused(task, waits, None if waits else note), name=handle
+        )
+        agent._own_run(run)
+        run.add_done_callback(parent._child_finished)
+        parent.task_assignments[handle] = run
+        back.add(aid)
+    return ceo_entry
+
+
 # -- the runner ------------------------------------------------------------------------
 
 
@@ -611,6 +709,10 @@ class SessionRunner:
         self._stats_acc: stats_module.StatsAccumulator | None = None
         self.options = options
         self.last_report = ""
+        # Ending (a Stop, a shutdown): what its cancelling leaves isn't where
+        # a paused session's agents were (`paused_runs`), so it isn't saved
+        # as that.
+        self._stopping = False
 
     # -- publishing ----------------------------------------------------------
 
@@ -632,6 +734,13 @@ class SessionRunner:
         """Save the session. A failure (a full disk, a file held open) is
         reported, not fatal: nothing is marked saved, so the next save
         writes it all again."""
+        org = self.ceo.org
+        if not org.holding:
+            self.session.data.paused_runs = None
+        elif not self._stopping:
+            runs = paused_runs(org, self.ceo)
+            if runs is not None:
+                self.session.data.paused_runs = runs
         try:
             await save_snapshot(self.session, self.ceo)
         except OSError as e:
@@ -665,6 +774,7 @@ class SessionRunner:
         try:
             return await self._run(message, plan)
         except (KeyboardInterrupt, asyncio.CancelledError):
+            self._stopping = True
             # On Python 3.11+ asyncio.Runner turns SIGINT into a cancel of
             # the main task; either way, snapshot so --resume works.
             if self.options.headless:
@@ -677,6 +787,7 @@ class SessionRunner:
                 emit_json_result("error", error="interrupted")
             return 130
         finally:
+            self._stopping = True
             if autosave is not None:
                 autosave.cancel()
                 await asyncio.gather(autosave, return_exceptions=True)
@@ -693,7 +804,18 @@ class SessionRunner:
 
     async def _run(self, message: str | None, plan: ResumePlan | None) -> int:
         last_followup: str | None = None
-        if plan is not None:
+        in_place: dict[str, Any] | None = None
+        if plan is not None and self.session.data.paused_runs:
+            # Paused, then stopped (an update): everyone where they were.
+            in_place = reattach_paused_runs(self.session, self.ceo, plan.tool_diff)
+            self.notice(
+                "Resumed where the pause left it: agents that were working go on, "
+                "those that were waiting wait again."
+            )
+            await self._save()
+        if in_place is not None:
+            pass
+        elif plan is not None:
             resolved = await self._resolve_resume(plan)
             if resolved is None:
                 self.phase("ended", outcome="resume cancelled")
@@ -702,10 +824,14 @@ class SessionRunner:
         else:
             # A new session: its task opens the conversation.
             self._publish("chat", role="user", text=message, prompt_kind="task")
-        assert message is not None
 
         while True:
-            result = await self._run_ceo(message)
+            if in_place is not None:
+                result = await self._run_ceo_in_place(in_place)
+                in_place = None
+            else:
+                assert message is not None
+                result = await self._run_ceo(message)
             # The question / blocker (if that's how the turn ended) is in the
             # chat from here on: an answer is sent after this.
             turn_ended_at = mail_mark()
@@ -874,6 +1000,23 @@ class SessionRunner:
             self._stage_turn(message)
             await self._save()
         ceo_task = asyncio.create_task(self.ceo.run(message), name="ceo")
+        try:
+            result = await ceo_task
+            self.session.data.pending_turn = None  # its outcome is saved next
+            return result
+        finally:
+            if not ceo_task.done():
+                ceo_task.cancel()
+                await asyncio.gather(ceo_task, return_exceptions=True)
+
+    async def _run_ceo_in_place(self, entry: dict[str, Any]) -> RunResult:
+        """The CEO's turn, resumed where the session's pause left it (its
+        message is the turn's, staged and saved before)."""
+        self.phase("running")
+        ceo_task = asyncio.create_task(
+            self.ceo.resume_paused(entry["task"], entry["waits"], entry["note"]),
+            name="ceo",
+        )
         try:
             result = await ceo_task
             self.session.data.pending_turn = None  # its outcome is saved next
@@ -1674,6 +1817,7 @@ class SessionManager:
         if org.holding:
             return
         org.holding = True
+        runner.session.data.paused_runs = None  # (recorded once it's paused)
         active.hold, active.finishing = "pausing", 0
         runner.notice(
             "Pausing: every agent finishes the turn it's in, then holds. Resume to "
@@ -1690,6 +1834,7 @@ class SessionManager:
         if org is None or runner is None or not org.holding:
             return
         org.holding = False
+        runner.session.data.paused_runs = None
         for agent in list(org.agents.values()):
             agent.release_hold()
         active.hold, active.finishing = None, 0
