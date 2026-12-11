@@ -119,7 +119,8 @@ async def test_exec_code_timeout_kills_cleanly(tmp_path: Path) -> None:
         object.__setattr__(CONFIG, "exec_timeout_seconds", original_timeout)
 
     assert "TIMEOUT" in result, result
-    assert "process killed" in result, result
+    assert "killed after 1 s" in result, result
+    assert "start_job" in result, result
     print("[exec_code_timeout_kills_cleanly] OK")
 
 
