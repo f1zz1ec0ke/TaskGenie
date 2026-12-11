@@ -596,8 +596,9 @@ def _duration(seconds: int) -> str:
 _EXEC_LIMIT = (
     f"A snippet may run for up to {_duration(CONFIG.exec_timeout_seconds)} "
     "(waiting for a free runner doesn't count); past that it's killed and you get "
-    "the output so far. Work that could take longer: split it, or have it save its "
-    "progress to a file as it goes and pick up from there."
+    "the output so far (its beginning and its end). Work that could take longer, "
+    "or that you want to watch while it runs: start_job runs it in the "
+    "background, and job_status shows its output as it goes."
 )
 
 
@@ -617,7 +618,8 @@ _EXEC_CODE_SCHEMA = {
             "$TASKGENIE_SCRATCH as escape hatches if you need to reach the other dir). "
             "State does NOT persist between calls — write to a file via write_file if "
             "you need to keep something. Anything the snippet starts (a server, a "
-            "background job) is stopped when it returns: start and test it within one "
+            "background process) is stopped when it returns: to keep one running "
+            "between calls use start_job; or start and test it within one "
             "snippet. Snippets run in a container of their own, with internet access: "
             "if a download fails, say so in your report instead of retrying.\n\n"
             + _EXEC_LIMIT
@@ -2686,10 +2688,13 @@ async def _run_confined(argv: list[str], env: dict[str, str], label: str) -> str
                     )
                 else:
                     note = (
-                        f"[{label} TIMEOUT after "
-                        f"{_duration(CONFIG.exec_timeout_seconds)}] process killed "
-                        "(the limit: TASKGENIE_EXEC_TIMEOUT). Split the work, or save "
-                        "progress to a file and continue from it.\n"
+                        f"[{label} TIMEOUT: killed after "
+                        f"{_duration(CONFIG.exec_timeout_seconds)}] everything it "
+                        "started was stopped (the limit: TASKGENIE_EXEC_TIMEOUT). Its "
+                        "output up to then is below. For work that takes this long, "
+                        "run it with start_job (no per-call limit) and poll "
+                        "job_status for its output as it goes; or split the work, "
+                        "or save progress to a file and continue from it.\n"
                     )
                 # Bounded: the runner ends the rest; the call doesn't wait
                 # on it for good.
@@ -2727,7 +2732,7 @@ def _partial_output(outs: tuple[_CappedOutput, _CappedOutput]) -> str:
     """What a timed-out snippet printed before it was killed."""
     out, err = outs[0].text(), outs[1].text()
     if not out and not err:
-        return ""
+        return "\n(It printed nothing before it was killed.)"
     return (
         f"\nOutput before the timeout:\n--- stdout ---\n{out or '(empty)'}\n"
         f"--- stderr ---\n{err or '(empty)'}"
@@ -2885,3 +2890,7 @@ def register_builtin_work_tools() -> None:
 
 
 register_builtin_work_tools()
+
+# Background jobs (start_job ...): register themselves; they build on this
+# module, so they're imported last.
+from taskgenie.tools import jobs as _jobs  # noqa: E402,F401

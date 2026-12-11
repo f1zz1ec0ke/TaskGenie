@@ -128,6 +128,13 @@ class Config:
     exec_concurrency: int = _env_int(
         "TASKGENIE_EXEC_CONCURRENCY", max(2, min(8, os.cpu_count() or 4))
     )
+    # Background jobs (start_job): a worker's server / database / long test
+    # run that keeps going between snippets. Every job ends when its
+    # agent's run does, on a pause, at shutdown, and at this lifetime. They
+    # hold no TASKGENIE_EXEC_CONCURRENCY slot; these caps are their own.
+    job_max_seconds: int = _env_int("TASKGENIE_JOB_MAX_SECONDS", 4 * 3600)
+    jobs_per_agent: int = _env_int("TASKGENIE_JOBS_PER_AGENT", 3)
+    jobs_total: int = _env_int("TASKGENIE_JOBS_TOTAL", 16)
     # The runner's socket (taskgenie/execd.py): agents' code and MCP servers
     # run only there, in a container of their own. compose.yaml sets it;
     # without it nothing an agent wrote runs.
@@ -261,6 +268,10 @@ class Config:
             errors.append(
                 f"exec_timeout_seconds must be >= 1, got {self.exec_timeout_seconds}"
             )
+        if self.job_max_seconds < 1:
+            errors.append(f"job_max_seconds must be >= 1, got {self.job_max_seconds}")
+        if self.jobs_per_agent < 0 or self.jobs_total < 0:
+            errors.append("jobs_per_agent and jobs_total must be >= 0 (0 = no jobs)")
         if self.ctx_window_tokens < 1000:
             errors.append(
                 f"ctx_window_tokens must be >= 1000, got {self.ctx_window_tokens}"

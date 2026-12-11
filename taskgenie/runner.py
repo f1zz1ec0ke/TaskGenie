@@ -55,6 +55,7 @@ from taskgenie.org import CURRENT_ORG, Org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
 from taskgenie.session import Session
+from taskgenie.tools import jobs
 from taskgenie.tools.registry import REGISTRY
 from taskgenie.tools.work import (
     _safe_open,
@@ -1898,5 +1899,8 @@ class SessionManager:
             if active is not None and active.running:
                 active.cancel()
         results = await asyncio.gather(*(self.stop(sid) for sid in ids))
+        # Background jobs end with their agents' runs; anything left is
+        # ended here (and at exit).
+        await asyncio.to_thread(jobs.stop_all)
         codes = dict(zip(ids, results, strict=True))
         return codes.get(self.latest.session_id) if self.latest is not None else None

@@ -38,7 +38,7 @@ from taskgenie.prompts import (
 )
 from taskgenie.result import RunResult
 from taskgenie.scheduler import lane_for_role
-from taskgenie.tools import REGISTRY
+from taskgenie.tools import REGISTRY, jobs
 from taskgenie.tools.work import scratch_for
 
 logger = logging.getLogger(__name__)
@@ -1195,6 +1195,8 @@ class Agent:
         try:
             return await self._run_turns(task, answering=answering)
         finally:
+            # Its background jobs (start_job) end with its run, however.
+            jobs.stop_agent(self.id)
             versions = getattr(self.org, "versions", None)
             if versions is not None and self.role_type == "worker":
                 versions.request(self, _as_text(task))
@@ -1257,6 +1259,7 @@ class Agent:
             self._set_status("working", task=task, restored=True)
             return await self._run_body(waits=waits)
         finally:
+            jobs.stop_agent(self.id)
             versions = getattr(self.org, "versions", None)
             if versions is not None and self.role_type == "worker":
                 versions.request(self, task)
@@ -2163,6 +2166,9 @@ class Agent:
         """The turn boundary: hold here while this agent, or its whole
         session, is paused (the turn it was in has finished: its reply, its
         tool calls), then deliver the mail that came meanwhile."""
+        if self._holding_here():
+            # Background jobs don't survive a pause (job_status says so).
+            jobs.stop_agent(self.id, jobs.PAUSE_REASON)
         while self._holding_here():
             if self._resume_event is None:
                 self._resume_event = asyncio.Event()
