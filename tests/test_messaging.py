@@ -126,6 +126,36 @@ async def test_message_a_busy_agent_wakes_it() -> None:
     print("[message_a_busy_agent_wakes_it] OK")
 
 
+async def test_a_blocker_reaches_the_lead_as_mail() -> None:
+    """`report_blocker` mails the manager, waking a wait it is in."""
+    restore = _install(
+        ScriptLLM(
+            {
+                "Dev": lambda n, m: reply(
+                    tc("b", "report_blocker", reason="no key", needs="a key")
+                ),
+            }
+        )
+    )
+    try:
+        _ceo, mgr, wkr = _team()
+        mgr.status = "working"
+        mgr.task_assignments["h"] = asyncio.create_task(asyncio.sleep(3600))
+        mgr.task_targets["h"] = wkr.id
+        waiting = asyncio.create_task(mgr._tool_await_results(["h"]))
+        await asyncio.sleep(0.05)
+        res = await wkr.run("Do the thing")
+        assert res.kind == "blocked", res.kind
+        partial = await asyncio.wait_for(waiting, 2)
+        assert partial["h"]["status"] == "still_running"
+        assert len(mgr.inbox) == 1 and mgr.inbox[0]["from_id"] == wkr.id
+        assert "no key" in mgr.inbox[0]["text"] and "a key" in mgr.inbox[0]["text"]
+        mgr.task_assignments["h"].cancel()
+    finally:
+        restore()
+    print("[a_blocker_reaches_the_lead_as_mail] OK")
+
+
 async def test_message_an_idle_agent_gets_a_reply() -> None:
     """An idle agent is woken to answer; its report comes back as a reply.
     A reply never wakes anyone (no ping-pong)."""
@@ -598,6 +628,7 @@ async def test_the_chat_box_routes_by_state(tmp_path: Path) -> None:
 async def _async_tests(root: Path) -> None:
     await test_await_results_wakes_for_mail_and_resumes()
     await test_message_a_busy_agent_wakes_it()
+    await test_a_blocker_reaches_the_lead_as_mail()
     await test_message_an_idle_agent_gets_a_reply()
     await test_who_may_message_whom()
     test_leads_message_any_lead()

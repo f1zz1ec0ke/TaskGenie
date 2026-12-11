@@ -422,7 +422,8 @@ _WORKSPACE_HISTORY_SCHEMA = {
             "a task (author: the worker, message: its task). Newest first, each with its "
             "commit id, time, author and how much it changed. Give `path` for one file "
             "or folder's history. Use the ids with `workspace_diff` (what changed) and "
-            "`restore_workspace` (put a file back)."
+            "`restore_workspace` (put a file back: workers have it; if you lead a team, ask "
+            "a worker to restore the file)."
         ),
         "parameters": {
             "type": "object",

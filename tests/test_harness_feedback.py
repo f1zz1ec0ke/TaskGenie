@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from taskgenie.agent import Agent
 from taskgenie.config import CONFIG
 from taskgenie.org import current_org
 from taskgenie.tools import work
@@ -364,6 +365,64 @@ async def test_the_workspace_has_a_history() -> None:
     print("[the_workspace_has_a_history] OK")
 
 
+async def test_a_burst_of_finished_workers_is_committed_per_author() -> None:
+    """Workers that finish before the committer runs each get a commit of
+    their own files, under their own name; what no tool wrote (a snippet's
+    output) is a commit of TaskGenie's."""
+    import tempfile
+
+    from taskgenie.config import CONFIG
+    from taskgenie.versions import WorkspaceVersions
+
+    restore = _install(ScriptLLM({}))
+    saved = CONFIG.data_dir
+    object.__setattr__(CONFIG, "data_dir", tempfile.mkdtemp(prefix="tg-versions-"))
+    try:
+        _ceo, mgr, dev = _team()
+        ana = Agent(
+            name="Ana",
+            role_type="worker",
+            system_prompt="You are Ana, a worker",
+            parent=mgr,
+            depth=2,
+        )
+        ws = _ws()
+        (ws / "seed.txt").write_text("seed\n", encoding="utf-8")
+        versions = WorkspaceVersions.open(ws)
+        assert versions is not None
+        dev.org.versions = versions
+        versions.begin()
+        await versions.flush()
+
+        (ws / "sub").mkdir()
+        (ws / "dev.txt").write_text("d\n", encoding="utf-8")
+        (ws / "sub" / "ana.txt").write_text("a\n", encoding="utf-8")
+        (ws / "snippet.out").write_text("s\n", encoding="utf-8")
+        dev._run_files = {"dev.txt"}
+        ana._run_files = {"sub/ana.txt"}
+        versions.request(dev, "Write dev")
+        versions.request(ana, "Write ana")
+        await versions.flush()
+
+        log = versions.git("log", "--format=%an|%s", "--name-only").splitlines()
+        text = "\n".join(log)
+        by_author: dict[str, set[str]] = {}
+        author = ""
+        for line in log:
+            if "|" in line:
+                author = line.split("|")[0]
+            elif line.strip():
+                by_author.setdefault(author, set()).add(line.strip())
+        assert by_author["Dev"] == {"dev.txt"}, text
+        assert by_author["Ana"] == {"sub/ana.txt"}, text
+        assert by_author["TaskGenie"] >= {"snippet.out"}, text
+        assert "dev.txt" not in by_author["TaskGenie"], text
+    finally:
+        object.__setattr__(CONFIG, "data_dir", saved)
+        restore()
+    print("[a_burst_of_finished_workers_is_committed_per_author] OK")
+
+
 async def _async_tests() -> None:
     await test_reads_say_which_version_and_take_line_ranges()
     await test_search_list_and_file_info()
@@ -373,6 +432,7 @@ async def _async_tests() -> None:
     test_agents_are_told_the_exec_limit()
     test_sharp_edges()
     await test_the_workspace_has_a_history()
+    await test_a_burst_of_finished_workers_is_committed_per_author()
 
 
 def main() -> int:

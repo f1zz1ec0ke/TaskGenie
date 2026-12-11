@@ -17,8 +17,10 @@ a work tree (it stores them as links).
 
 Commits are slow on a big shared folder (git stats every file: seconds for
 thousands on Docker Desktop's mount), so one committer per repository runs
-them in the background, one at a time; runs that end while one is going are
-folded into the next commit.
+them in the background, one at a time. Runs that end while one is going are
+handled together, but each worker's own files (the workspace files its tools
+wrote) are committed under its name; what no one claims (a snippet's output)
+is one more commit.
 """
 
 from __future__ import annotations
@@ -86,8 +88,9 @@ class WorkspaceVersions:
         self.git_dir = git_dir
         with _LOCKS_GUARD:
             self._lock = _LOCKS.setdefault(str(git_dir), threading.Lock())
-        # Runs whose end hasn't been committed yet: (author name, id, task).
-        self._pending: list[tuple[str, str, str]] = []
+        # Runs whose end hasn't been committed yet: (author name, id, task,
+        # the workspace files its tools wrote).
+        self._pending: list[tuple[str, str, str, frozenset[str]]] = []
         self._pending_guard = threading.Lock()
         self._task: asyncio.Task[None] | None = None
 
@@ -159,23 +162,93 @@ class WorkspaceVersions:
         background), so the first run's changes show against it."""
         with self._pending_guard:
             self._pending.append(
-                ("TaskGenie", "taskgenie", "The workspace as the session (re)started")
+                (
+                    "TaskGenie",
+                    "taskgenie",
+                    "The workspace as the session (re)started",
+                    frozenset(),
+                )
             )
         self._kick()
 
-    def _commit_now(self, name: str, email: str, message: str) -> str | None:
-        """Commit everything that changed; the new commit's id, or None if
-        nothing did. (In a thread.)"""
+    def _commit_now(
+        self,
+        name: str,
+        email: str,
+        message: str,
+        files: frozenset[str] | None = None,
+    ) -> str | None:
+        """Commit what changed (only under `files`, if given); the new
+        commit's id, or None if nothing did. (In a thread.)"""
         with self._lock:
+            return self._commit_locked(name, email, message, files)
+
+    def _changed(self) -> list[str]:
+        """Paths that differ from HEAD (untracked ones too)."""
+        out = self.git("status", "--porcelain=v1", "-z", "--untracked-files=all")
+        parts = out.split("\0")
+        paths: list[str] = []
+        i = 0
+        while i < len(parts):
+            entry = parts[i]
+            i += 1
+            if len(entry) < 4:
+                continue
+            paths.append(entry[3:])
+            if entry[0] in "RC":  # (a staged rename: the old name follows)
+                i += 1
+        return paths
+
+    def _commit_locked(
+        self,
+        name: str,
+        email: str,
+        message: str,
+        files: frozenset[str] | None,
+    ) -> str | None:
+        if files is None:
             self.git("add", "--all", "--", ".")
-            if not self.git("status", "--porcelain", "--untracked-files=no").strip():
+        else:
+            wanted = [
+                c
+                for c in self._changed()
+                if any(c == f or c.startswith(f.rstrip("/") + "/") for f in files)
+            ]
+            if not wanted:
                 return None
-            self.git(
-                "-c", f"user.name={name}",
-                "-c", f"user.email={email}@taskgenie",
-                "commit", "--quiet", "--no-verify", "-m", message,
-            )  # fmt: skip
-            return self.git("rev-parse", "--short=10", "HEAD").strip()
+            for i in range(0, len(wanted), 200):
+                self.git(
+                    "--literal-pathspecs", "add", "--all", "--", *wanted[i : i + 200]
+                )
+        if not self.git("status", "--porcelain", "--untracked-files=no").strip():
+            return None
+        self.git(
+            "-c", f"user.name={name}",
+            "-c", f"user.email={email}@taskgenie",
+            "commit", "--quiet", "--no-verify", "-m", message,
+        )  # fmt: skip
+        return self.git("rev-parse", "--short=10", "HEAD").strip()
+
+    def _commit_batch(self, batch: list[tuple[str, str, str, frozenset[str]]]) -> None:
+        """Runs that ended together: each one's files under its name, then
+        whatever is left (changes no one's tools wrote) in one more commit.
+        (In a thread.)"""
+        with self._lock:
+            for name, aid, first, files in batch:
+                if files:
+                    self._commit_locked(name, aid, f"{name}: {first}", files)
+            if len(batch) == 1:
+                name, aid, first, _ = batch[0]
+                message = f"{name}: {first}"
+                author, email = name, aid
+            else:
+                names = sorted({b[0] for b in batch})
+                author, email = "TaskGenie", "taskgenie"
+                message = (
+                    f"{len(batch)} runs ended: {', '.join(names)[:200]}\n\n"
+                    + "\n".join(f"- {b[0]}: {b[2]}" for b in batch)
+                )
+            self._commit_locked(author, email, message, None)
 
     # -- the committer ---------------------------------------------------------
 
@@ -183,7 +256,12 @@ class WorkspaceVersions:
         """A run ended (on the session's loop): commit what it changed, soon."""
         first = next((s.strip() for s in task.splitlines() if s.strip()), "work")
         with self._pending_guard:
-            self._pending.append((agent.name, agent.id, first[:200]))
+            files = frozenset(
+                f
+                for f in getattr(agent, "_run_files", ())
+                if f and f != "." and not f.startswith("..")
+            )
+            self._pending.append((agent.name, agent.id, first[:200], files))
         self._kick()
 
     def _kick(self) -> None:
@@ -198,18 +276,8 @@ class WorkspaceVersions:
                 batch, self._pending = self._pending, []
             if not batch:
                 return
-            name, aid, first = batch[0]
-            if len(batch) == 1:
-                author, email, message = name, aid, f"{name}: {first}"
-            else:
-                names = sorted({b[0] for b in batch})
-                author, email = "TaskGenie", "taskgenie"
-                message = (
-                    f"{len(batch)} runs ended: {', '.join(names)[:200]}\n\n"
-                    + "\n".join(f"- {b[0]}: {b[2]}" for b in batch)
-                )
             try:
-                await asyncio.to_thread(self._commit_now, author, email, message)
+                await asyncio.to_thread(self._commit_batch, batch)
             except (OSError, subprocess.SubprocessError, RuntimeError) as e:
                 logger.warning("workspace commit failed: %s", e)
 

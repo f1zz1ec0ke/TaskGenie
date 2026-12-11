@@ -190,8 +190,7 @@ async def test_five_sessions_share_the_model_and_nothing_else(tmp_path: Path) ->
             assert len(files) + errored >= leaves, (n, len(files), errored, leaves)
             assert all(f.read_text().startswith("# Dept") for f in files), n
             # Its own history: every file delivered is in it. (Which worker
-            # a commit names isn't checked: one commit takes a burst of
-            # workers finishing, named after the first.)
+            # a commit names is checked in test_harness_feedback.)
             versions = WorkspaceVersions.open(project)
             if versions is not None:
                 assert git_dir_for(project).is_dir()
