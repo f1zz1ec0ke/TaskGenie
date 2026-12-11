@@ -2107,8 +2107,11 @@ def release_files(base: Path) -> bool:
     return next(walk_files(folder), None) is not None
 
 
-def zip_workspace(base: Path, limit: int, out: IO[bytes]) -> None:
-    """The project dir as a zip, written to `out`, without following links
+def zip_workspace(
+    base: Path, limit: int, out: IO[bytes], only: str | None = None
+) -> None:
+    """The project dir (or its folder `only`, e.g. release/: still opened
+    from the project dir, through no link) as a zip, written to `out`, without following links
     out of it. Each file is opened like an agent's read (`_safe_open`): a
     link, hardlink or pipe -- or a file swapped for a link after the walk
     saw it -- is left out, never followed or waited on; so are dependency
@@ -2117,11 +2120,14 @@ def zip_workspace(base: Path, limit: int, out: IO[bytes]) -> None:
     doesn't exist, ExportTooLarge past `limit` bytes of files."""
     if not base.exists():
         raise FileNotFoundError("the project directory doesn't exist yet")
+    root = base / only if only else base
+    if only and (is_link(root) or not root.is_dir()):
+        raise FileNotFoundError(f"there is no {only}/ folder")
     total = 0
     skipped: list[str] = []
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-        for full in walk_files(base, skip_dirs=_NOT_EXPORTED_DIRS, skipped=skipped):
-            rel = full.relative_to(base).as_posix()
+        for full in walk_files(root, skip_dirs=_NOT_EXPORTED_DIRS, skipped=skipped):
+            rel = full.relative_to(root).as_posix()
             # Links aren't followed out of the workspace.
             if full.name.endswith((".tg-edit-tmp", ".tg-tmp")):
                 continue
@@ -2142,7 +2148,7 @@ def zip_workspace(base: Path, limit: int, out: IO[bytes]) -> None:
                         f"the project is over {limit // (1024 * 1024)} MB"
                     )
                 info = zipfile.ZipInfo(
-                    _shown_name((Path(base.name) / full.relative_to(base)).as_posix()),
+                    _shown_name((Path(root.name) / full.relative_to(root)).as_posix()),
                     date_time=_zip_time(st.st_mtime),
                 )
                 info.compress_type = zipfile.ZIP_DEFLATED
@@ -2158,7 +2164,7 @@ def zip_workspace(base: Path, limit: int, out: IO[bytes]) -> None:
                 os.close(fd)
         if skipped:
             zf.writestr(
-                f"{base.name}/{SKIPPED_NOTE}",
+                f"{root.name}/{SKIPPED_NOTE}",
                 "Left out of this export by TaskGenie:\n\n"
                 + "\n".join(f"- {s}" for s in skipped)
                 + "\n",

@@ -601,11 +601,11 @@ class WebApp:
         if scope == "release" and not has_release:
             raise web.HTTPNotFound(text="there is no release/ folder with files yet")
         release = has_release and scope != "all"
-        if release:
-            base = base / RELEASE_DIR
         # Written to a file and streamed: built in memory, an export held
         # up to EXPORT_LIMIT per request in the process every session uses.
-        build = asyncio.ensure_future(asyncio.to_thread(_zip_dir, base))
+        build = asyncio.ensure_future(
+            asyncio.to_thread(_zip_dir, base, RELEASE_DIR if release else None)
+        )
         try:
             path = await asyncio.shield(build)
         except asyncio.CancelledError:
@@ -618,9 +618,7 @@ class WebApp:
                 headers={
                     "Content-Type": "application/zip",
                     "Content-Disposition": _attachment(
-                        f"{base.parent.name}-release.zip"
-                        if release
-                        else f"{base.name}.zip"
+                        f"{base.name}-release.zip" if release else f"{base.name}.zip"
                     ),
                     **DOWNLOAD_HEADERS,
                 }
@@ -819,7 +817,7 @@ def _drop_export(done: asyncio.Future[Path]) -> None:
         done.result().unlink(missing_ok=True)
 
 
-def _zip_dir(base: Path) -> Path:
+def _zip_dir(base: Path, only: str | None = None) -> Path:
     """The export, in a file under the data dir (its caller streams and
     deletes it). Not the system temp: in the container that's memory."""
     folder = Path(CONFIG.data_dir).resolve() / "exports"
@@ -836,7 +834,7 @@ def _zip_dir(base: Path) -> Path:
     path = Path(name)
     try:
         with os.fdopen(fd, "wb") as out:
-            zip_workspace(base, EXPORT_LIMIT, out)
+            zip_workspace(base, EXPORT_LIMIT, out, only)
         return path
     except FileNotFoundError as e:
         path.unlink(missing_ok=True)
