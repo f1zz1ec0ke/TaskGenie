@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import shutil
 import signal
 import sys
@@ -466,6 +467,24 @@ def _show_stats(session_id: str) -> int:
     return 0
 
 
+def _check_session(session_id: str, *, as_json: bool) -> int:
+    """Replay a past session's harness refusals against the current code
+    (read-only; no model, no lock: safe on a running session)."""
+    from taskgenie import check
+
+    console = Console()
+    try:
+        report = check.check_session(session_id)
+    except (FileNotFoundError, ValueError) as e:
+        console.print(f"[red]{escape(str(e))}[/]")
+        return 1
+    if as_json:
+        print(json.dumps(report.to_json(), indent=2, default=str))
+    else:
+        check.render(report, console)
+    return 0
+
+
 def _show_tree(session_id: str) -> int:
     """Print the agent hierarchy for a past session and exit."""
     from rich.tree import Tree as RTree
@@ -535,6 +554,8 @@ def cli() -> None:
   taskgenie --list --filter "game"          # search sessions
   taskgenie --stats <session-id>            # view past run stats
   taskgenie --tree <session-id>             # view agent hierarchy
+  taskgenie --check <session-id> [--json]   # replay its harness refusals
+                                            #   against the current code
   taskgenie --delete <session-id>           # delete a session
   taskgenie --delete <session-id> --force   # delete without confirmation
   taskgenie --headless "Summarize X"        # no web UI, no prompts (CI)
@@ -625,6 +646,17 @@ def cli() -> None:
         help="Print the agent hierarchy for a past session and exit.",
     )
     parser.add_argument(
+        "--check",
+        type=str,
+        default=None,
+        metavar="SESSION_ID",
+        help=(
+            "Find the harness's refusals and errors in a past session's agents' "
+            "histories and re-run the current checks on the deterministic ones "
+            "(read-only; safe on a running session). --json for machine output."
+        ),
+    )
+    parser.add_argument(
         "-o",
         "--output",
         type=Path,
@@ -696,6 +728,10 @@ def cli() -> None:
     if args.stats is not None:
         sys.exit(_show_stats(args.stats))
 
+    # --check: early return
+    if args.check is not None:
+        sys.exit(_check_session(args.check, as_json=args.json_output))
+
     # --tree: early return
     if args.tree is not None:
         sys.exit(_show_tree(args.tree))
@@ -711,7 +747,7 @@ def cli() -> None:
         parser.error("--serve doesn't take a task; start sessions from the browser")
     if not args.serve and args.resume is None and not args.task:
         parser.error(
-            "provide a task, --serve, --resume, --list, --stats, --tree, or --delete"
+            "provide a task, --serve, --resume, --list, --stats, --tree, --check, or --delete"
         )
     if args.port is not None and not (0 < args.port < 65536):
         parser.error("--port must be between 1 and 65535")
