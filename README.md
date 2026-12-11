@@ -99,6 +99,12 @@ tg --list --filter "game"
 tg --stats <session-id>
 tg --tree <session-id>
 
+# Replay a session's harness refusals (a `complete` turned back, a bad
+# argument, an unknown tool, an overwrite of an unread file ...) against the
+# current code: which are still refused, which would now pass. Read-only, no
+# model, safe on a running session. --json for machine output.
+tg --check <session-id>
+
 # Delete a session
 tg --delete <session-id>
 ```

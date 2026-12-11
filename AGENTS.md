@@ -36,6 +36,7 @@ Two storage zones per session:
 | `taskgenie/archivist.py` | History compaction: the agent summarises itself in its own conversation (default), the Archivist only after an overflow; splices summary + fact sheet + pinned instruction. Pure async function (no bus emits) raising `CompactionSkipped` / `CompactionTransientFailure` so the agent caller distinguishes outcomes. |
 | `taskgenie/session.py` | Save / load / list. Per agent under `agents/`: a head file and an append-only message journal (`.jsonl`); a save appends what's new. `state.json` is the commit point (agent index with each journal's committed size). Atomic writes; `save_async` writes in a thread. `session.lock` keeps a session to one process. |
 | `taskgenie/replay.py` | Rebuilding a session's `ViewModel` from `events.jsonl` without reading it all: `EventIndex` (row offsets), `view.json` checkpoints, `build_view`, `update_checkpoint`. |
+| `taskgenie/check.py` | `--check <session-id>`: finds the harness's own replies (refusals, bad-argument errors, unknown tool ...) in a saved session's agents' histories, sorts them by kind, and re-runs the current check on the deterministic kinds (`complete` validators, schema fit, tool set). Read-only, no lock, no model. |
 | `taskgenie/event_logger.py` | Background JSONL writer; bounded per-field truncation; `Queue.join()`-based drain. |
 | `taskgenie/stats.py` | Deterministic post-run aggregation over `events.jsonl`. Skips replay events (`data["replay"] is True`). |
 | `taskgenie/mcp_client.py` | MCP server subprocess management; per-call `wait_for` timeout. |
@@ -346,6 +347,11 @@ Two storage zones per session:
 - Tests don't read `.env` (`tests/__init__.py` sets `TASKGENIE_ENV_FILE`
   empty; a subprocess a test starts inherits it): a developer's own
   settings must not change what's tested.
+- After changing a harness check (a validator, a refusal's wording), replay
+  a live session's refusals with `taskgenie --check <session-id>`: it counts
+  each kind of refusal in the session's histories and says which the current
+  code still refuses. A new refusal text needs a kind in `check.classify`
+  (and a re-run in `check._rerun` if its verdict depends only on the call).
 - Tests never talk to a real model. Mock `agent_module.LLM`, and turn
   the narrator off (`CONFIG.narrator`) in anything that starts a
   session through `SessionManager` -- it calls the configured endpoint.
