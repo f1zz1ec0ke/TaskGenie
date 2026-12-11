@@ -320,6 +320,14 @@ def print_workspace(console: Console, project_dir: Path) -> None:
     )
 
 
+def print_release(console: Console, project_dir: Path) -> None:
+    """Where the delivery is: the release/ folder."""
+    body = Text()
+    body.append("Release: ", style="bold")
+    body.append(f"{clean(project_dir / 'release')}", style="green")
+    console.print(Text.assemble(body))
+
+
 def print_artifacts(
     console: Console, paths: dict[str, Any], readme: Path | None
 ) -> None:

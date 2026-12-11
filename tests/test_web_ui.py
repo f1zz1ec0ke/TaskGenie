@@ -1127,6 +1127,48 @@ async def test_workspace_endpoints_are_safe(tmp_path: Path) -> None:
     print("[workspace_endpoints_are_safe] OK")
 
 
+async def test_export_is_the_release_folder_when_there_is_one(tmp_path: Path) -> None:
+    """Nothing selected: release/ (as <project>-release.zip) if it has files,
+    else the whole project; scope= picks one, and `release` 404s without."""
+    import io
+    import zipfile
+
+    with isolated(tmp_path):
+        session = Session.create("release task")
+        (session.project_dir / "notes.md").write_text("draft", encoding="utf-8")
+        session.save()
+        sid = session.session_id
+        name = session.project_dir.name
+
+        async def names(r: Any) -> set[str]:
+            return set(zipfile.ZipFile(io.BytesIO(await r.read())).namelist())
+
+        async with web_client(_FakeManager()) as (client, _hub, _broker):
+            await _sign_in(client)
+            r = await client.get(f"/api/export?session={sid}")
+            assert r.status == 200 and f"{name}.zip" in r.headers["Content-Disposition"]
+            assert await names(r) == {f"{name}/notes.md"}
+            assert (
+                await client.get(f"/api/export?session={sid}&scope=release")
+            ).status == 404
+            # An empty release/ is no release.
+            (session.project_dir / "release").mkdir()
+            r = await client.get(f"/api/export?session={sid}")
+            assert f"{name}.zip" in r.headers["Content-Disposition"]
+            (session.project_dir / "release" / "app.py").write_text(
+                "x", encoding="utf-8"
+            )
+            for query in ("", "&scope=release"):
+                r = await client.get(f"/api/export?session={sid}{query}")
+                assert r.status == 200
+                assert f"{name}-release.zip" in r.headers["Content-Disposition"]
+                assert await names(r) == {"release/app.py"}, query
+            r = await client.get(f"/api/export?session={sid}&scope=all")
+            assert f"{name}.zip" in r.headers["Content-Disposition"]
+            assert await names(r) == {f"{name}/notes.md", f"{name}/release/app.py"}
+    print("[export_is_the_release_folder_when_there_is_one] OK")
+
+
 async def test_a_big_workspace_isnt_walked_and_sent_every_poll(tmp_path: Path) -> None:
     """A 380-agent run's project: 7,855 files on Docker Desktop's shared
     folder took 4 s to list, every 4 s per open Files tab, and 1.7 MB went
@@ -1493,6 +1535,7 @@ async def _async_tests(root: Path) -> None:
     await test_run_mode_refuses_session_management(root / "runmode")
     await test_workspace_endpoints_are_safe(root / "files")
     await test_workspace_pictures_are_shown_safely(root / "pictures")
+    await test_export_is_the_release_folder_when_there_is_one(root / "release")
     await test_a_big_workspace_isnt_walked_and_sent_every_poll(root / "listing")
     await test_session_driven_from_a_websocket_client(root / "e2e")
     await test_session_manager_runs_one_session_at_a_time(root / "one")

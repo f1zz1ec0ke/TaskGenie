@@ -11,7 +11,8 @@ REST endpoints (all under /api, all require auth):
   GET workspace?session=          deliverable files + which agent wrote them
   GET workspace/file?path=&session=      text preview
   GET workspace/download?path=&session=  download (attachment, never rendered)
-  GET export?session=             zip of the project directory
+  GET export?session=             zip of release/ if it has files, else of the project
+                                  (scope=all / scope=release say which)
   GET stats?session=              deterministic run stats
 WebSocket: /ws (see web/hub.py).
 """
@@ -51,6 +52,8 @@ from taskgenie.tools.work import (
     _safe_path,
     _shown_name,
     walk_files,
+    RELEASE_DIR,
+    release_files,
     zip_workspace,
 )
 from taskgenie.viewmodel import ViewModel
@@ -590,6 +593,16 @@ class WebApp:
 
     async def _export(self, request: web.Request) -> web.StreamResponse:
         base = await self._project_dir(request)
+        # Nothing selected: the release/ folder if there is one, else the
+        # whole project. ?scope=all / ?scope=release says which, for a
+        # button that labelled one (release: 404 if there's none).
+        scope = request.query.get("scope")
+        has_release = await asyncio.to_thread(release_files, base)
+        if scope == "release" and not has_release:
+            raise web.HTTPNotFound(text="there is no release/ folder with files yet")
+        release = has_release and scope != "all"
+        if release:
+            base = base / RELEASE_DIR
         # Written to a file and streamed: built in memory, an export held
         # up to EXPORT_LIMIT per request in the process every session uses.
         build = asyncio.ensure_future(asyncio.to_thread(_zip_dir, base))
@@ -604,7 +617,11 @@ class WebApp:
             response = web.StreamResponse(
                 headers={
                     "Content-Type": "application/zip",
-                    "Content-Disposition": _attachment(f"{base.name}.zip"),
+                    "Content-Disposition": _attachment(
+                        f"{base.parent.name}-release.zip"
+                        if release
+                        else f"{base.name}.zip"
+                    ),
                     **DOWNLOAD_HEADERS,
                 }
             )

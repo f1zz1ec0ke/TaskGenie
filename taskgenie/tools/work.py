@@ -2095,6 +2095,18 @@ def _shown_name(name: str) -> str:
     return name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
+RELEASE_DIR = "release"
+
+
+def release_files(base: Path) -> bool:
+    """Whether `base/release/` (the folder the CEO delivers into) is a real
+    folder, not a link, with at least one file in it."""
+    folder = base / RELEASE_DIR
+    if is_link(folder) or not folder.is_dir():
+        return False
+    return next(walk_files(folder), None) is not None
+
+
 def zip_workspace(base: Path, limit: int, out: IO[bytes]) -> None:
     """The project dir as a zip, written to `out`, without following links
     out of it. Each file is opened like an agent's read (`_safe_open`): a

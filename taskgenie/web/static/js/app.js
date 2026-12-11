@@ -931,6 +931,7 @@ function ChatEntry({ e, openQuestion, onOption, busy }) {
             ? html`<div class=${`markdown report-excerpt ${e.full || (e.text || "").split("\n").length > 12 ? "fade" : ""}`} dangerouslySetInnerHTML=${{ __html: e.html }}></div>`
             : html`<div class="pre report-excerpt">${e.text}</div>`}
           <div class="row gap"><button class="btn small" onClick=${() => setView("report")}>${e.full ? "Read the full report" : "Open the report"}</button>
+            ${e.release && html`<a class="btn small" href=${`/api/export?scope=release&${sessionQuery()}`} download><${Icon} name="download" />Download release</a>`}
             <button class="btn small" onClick=${() => setView("files")}>Files</button></div>${time}</div></div>`;
     case "mail":
       return html`<div class="chat-mail" title=${e.text}>
@@ -1350,10 +1351,12 @@ function FilesView() {
   if (err) return html`<${Empty} title="No workspace">${err}</${Empty}>`;
   if (!data) return html`<p class="muted pane">Loading…</p>`;
   const file = data.files.find((f) => f.path === sel);
+  const hasRelease = data.files.some((f) => f.path.startsWith("release/"));
   return html`<div class=${`files ${sel ? "has-sel" : ""}`}>
     <div class="filelist">
       <div class="row between files-head"><span class="small muted mono" title=${data.root}>${clip(data.root, 60)}</span>
-        <a class="btn small" href=${`/api/export?${q}`} download><${Icon} name="download" />Zip</a></div>
+        <a class="btn small" href=${`/api/export?scope=${hasRelease ? "release" : "all"}&${q}`} download
+          title=${hasRelease ? "A zip of the release/ folder: what the CEO delivered" : "A zip of the whole project"}><${Icon} name="download" />${hasRelease ? "Download release" : "Download all"}</a></div>
       ${data.files.length === 0 && html`<${Empty} title="No files yet">Workers write deliverables here with write_workspace.</${Empty}>`}
       ${data.files.map((f) => {
         const last = f.writes?.[f.writes.length - 1];
@@ -1548,6 +1551,7 @@ function ReportView() {
   const htmlBody = report?.report_html || s.replay?.finalReportHtml;
   if (!htmlBody) return html`<${Empty} title="No report yet">The CEO's final report appears here when a turn finishes.</${Empty}>`;
   return html`<div class="report">
+    ${report?.release && html`<p class="small"><a class="btn small" href=${`/api/export?scope=release&${sessionQuery()}`} download><${Icon} name="download" />Download release</a></p>`}
     ${report?.artifacts && Object.keys(report.artifacts).length > 0 && html`<details class="artifacts small muted"><summary>Saved copies</summary>
       ${[...Object.values(report.artifacts), report.readme].filter(Boolean).map((p) => html`<div class="mono">${p}</div>`)}</details>`}
     <article class="markdown" dangerouslySetInnerHTML=${{ __html: htmlBody }}></article>

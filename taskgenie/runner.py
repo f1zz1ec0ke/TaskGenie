@@ -59,6 +59,7 @@ from taskgenie.tools.registry import REGISTRY
 from taskgenie.tools.work import (
     _safe_open,
     is_link,
+    release_files,
     replace_safe,
     walk_files,
     zip_workspace,
@@ -1085,8 +1086,10 @@ class SessionRunner:
         # Rendered here, in a thread, once: the web UI's loop (every
         # session's view) stalled seconds on a long report.
         report_html, excerpt_html = await asyncio.to_thread(render_report, report)
+        has_release = await asyncio.to_thread(release_files, self.session.project_dir)
         self._publish(
             "report",
+            release=has_release,
             report=report,
             report_html=report_html,
             excerpt_html=excerpt_html,
@@ -1113,6 +1116,8 @@ class SessionRunner:
         await asyncio.to_thread(
             terminal.print_workspace, self.console, self.session.project_dir
         )
+        if has_release:
+            terminal.print_release(self.console, self.session.project_dir)
         if paths:
             terminal.print_artifacts(self.console, paths, readme)
         self.console.print(
