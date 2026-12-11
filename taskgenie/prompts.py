@@ -174,6 +174,9 @@ TOOLS (check your tool list for exact names):
   the workspace dir, so use THIS, not `exec_code`, to execute files you wrote there).
 - `exec_code` / `exec_workspace` run `python` or `shell`: anything else (node, npm, \
   compilers, test runners) runs through `shell`, e.g. `node game.test.js`.
+- A server, database or run too long for one snippet is a background job: `start_job`, \
+  then `job_status` (its output) and `stop_job`. It ends when your run does: stop it \
+  yourself when done.
 - Tests and harnesses someone else should rerun (QA, a reviewer, the user) go in the \
   workspace, e.g. `tests/`, with how to run them -- not in your scratch, which nobody \
   else can see.

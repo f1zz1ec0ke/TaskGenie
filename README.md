@@ -315,6 +315,8 @@ full list with comments. Key vars:
 | `TASKGENIE_WORKSPACE_VERSIONS` | `true` | Keep the workspace's history: TaskGenie commits it (git, in its data dir, never the workspace's own `.git`) each time a worker finishes a task; agents read it with `workspace_history` / `workspace_diff` and put files back with `restore_workspace` |
 | `TASKGENIE_AUTOSAVE_SECONDS` | `30` | Save this often while a session runs, when something changed -- during turns and while the CEO waits on you (`0` = only between turns) |
 | `TASKGENIE_EXEC_TIMEOUT` | `600` | Seconds a worker's `exec_code` / `exec_workspace` may run (a test harness of 25 minutes: `1800`). Waiting for a free runner (`TASKGENIE_EXEC_CONCURRENCY`) doesn't count; a long run holds one of those the whole time |
+| `TASKGENIE_JOB_MAX_SECONDS` | `14400` | Longest a background job (`start_job`: a dev server, a database, a long test run that keeps going between snippets) lives: it is stopped then. Jobs also end when their agent's run does, on a pause, a stop and at shutdown |
+| `TASKGENIE_JOBS_PER_AGENT`, `TASKGENIE_JOBS_TOTAL` | `3`, `16` | Most background jobs one agent may have running, and all agents of every session together (`0` = none). Jobs hold no `TASKGENIE_EXEC_CONCURRENCY` slot |
 | `TASKGENIE_RUNNER_MEMORY` | `8g` | Memory all agents' code together may use (the runner container's limit; compose.yaml) |
 | `TASKGENIE_RUNNER_PIDS` | `2048` | Processes all agents' code together may have (the runner's limit) |
 | `TASKGENIE_MEMORY` | `4g` | TaskGenie's own container's memory limit |
@@ -392,7 +394,10 @@ What all agents' code together may use is the runner's limit
 a fork bomb, a swarm of browsers -- hits that, not TaskGenie, and the
 kernel's out-of-memory killer takes snippets first (and the agent is told
 its snippet was killed for memory). Nothing a snippet starts outlives the
-call: each run has a supervisor that everything it starts stays under --
+call (a server, a database or a long test run is a background job:
+`start_job`, `job_status`, `stop_job` -- also in the runner, also under a
+supervisor, and always ended with its agent's run, a pause, a stop,
+shutdown or `TASKGENIE_JOB_MAX_SECONDS`): each run has a supervisor that everything it starts stays under --
 even what daemonizes, starts a new session or clears its environment --
 and when the run ends (or times out, or its agent is stopped) it's all
 killed, and the agent told if something was still running.
