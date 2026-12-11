@@ -1558,6 +1558,22 @@ class Agent:
         self._wake()
         return "when they next run"
 
+    def _mail_blocker_to_parent(self, reason: str, needs: str, partial: str) -> None:
+        """A blocker reaches the lead as mail, so a manager waiting on
+        something else (or idle) hears of it now, not when it next looks. The
+        result `await_results` hands back says the same."""
+        parent = self.parent
+        if parent is None or parent.status == "fired":
+            return
+        text = f"[Blocker] {self.name} is blocked: {reason}"
+        if needs:
+            text += f"\nIt needs: {needs}"
+        if partial:
+            text += f"\nDone so far: {partial}"
+        text = text[:MAX_MESSAGE_CHARS]
+        self._emit("mail", to_id=parent.id, to_name=parent.name, text=text)
+        parent.receive_mail(text, self)
+
     def _cancel_side_tasks(self) -> None:
         """Stop a reply this agent is in the middle of (it was fired)."""
         for t in list(self.side_tasks):
@@ -2522,6 +2538,7 @@ class Agent:
                         needs=needs,
                         partial_progress=partial,
                     )
+                    self._mail_blocker_to_parent(reason, needs, partial)
                     self._seal_tool_batch(tool_calls, i, "Blocker reported to parent.")
                     return self._result(
                         kind="blocked",
