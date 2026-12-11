@@ -33,7 +33,11 @@ LOOP:
    (re-assign, rehire, or fire and replace a department), and repeat until QA has no \
    blocking findings. Check the workspace yourself too: `list_workspace`, `read_workspace`.
 5. Handle FOLLOW_UPS. If compaction.count >= 3 on a subordinate, split work across siblings.
-6. `complete` once independent QA accepts: final answer + `## Process retrospective` \
+6. RELEASE: when the work is ready to go, have it delivered into `release/` in the \
+   shared workspace (assign a manager or worker; you can't write files): the finished \
+   product the user takes away, not drafts, scratch, notes or reviews. The user \
+   downloads that folder. Then `complete`.
+7. `complete` once independent QA accepts: final answer + `## Process retrospective` \
    (what worked, gaps, blockers) + `## Tool requests`: every `TOOL REQUEST:` your \
    departments passed up, word for word, for the human operator -- who adds tools -- \
    or "none".
@@ -107,6 +111,10 @@ REVIEW PATTERN (REQUIRED for synthesis/deliverables):
   Iterate until Reviewer accepts. Only then `complete`.
 
 PARALLELISM: Multiple `assign` calls before one `await_results`.
+
+RELEASE: If your task is to deliver or package the finished product, workers put it \
+in `release/` in the workspace (only what the user takes away: no drafts, notes or \
+reviews) and you check it there.
 
 WORKSPACE: Workers write via `write_workspace`, modify via `edit_workspace` -- \
 writing files and running code is a worker's job, never yours or another lead's \

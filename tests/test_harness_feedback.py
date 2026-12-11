@@ -373,6 +373,32 @@ async def _async_tests() -> None:
     test_agents_are_told_the_exec_limit()
     test_sharp_edges()
     await test_the_workspace_has_a_history()
+    await test_the_ceo_is_asked_once_for_a_release()
+
+
+async def test_the_ceo_is_asked_once_for_a_release() -> None:
+    restore = _install(ScriptLLM({}))
+    try:
+        ceo, mgr, _dev = _team()
+        ws = _ws()
+        # No files: a plain answer completes.
+        assert await ceo._release_refusal() is None
+        (ws / "README.md").write_text("TaskGenie's own", encoding="utf-8")
+        assert await ceo._release_refusal() is None
+        (ws / "game.py").write_text("print(1)\n", encoding="utf-8")
+        assert await mgr._release_refusal() is None  # CEO only
+        refusal = await ceo._release_refusal()
+        assert refusal and "release/" in refusal, refusal
+        assert await ceo._release_refusal() is None  # once per run: the same task
+        ceo._release_refused_in = None
+        (ws / "release").mkdir()
+        assert await ceo._release_refusal() is not None  # empty folder
+        ceo._release_refused_in = None
+        (ws / "release" / "game.py").write_text("print(1)\n", encoding="utf-8")
+        assert await ceo._release_refusal() is None
+    finally:
+        restore()
+    print("[the_ceo_is_asked_once_for_a_release] OK")
 
 
 def main() -> int:

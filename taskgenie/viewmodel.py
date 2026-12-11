@@ -955,6 +955,7 @@ class ViewModel:
             text=excerpt,
             html=excerpt_html,
             full=len(excerpt) < len(text),
+            release=bool(data.get("release")),
         )
 
     def _on_chat(self, event: Event, data: dict[str, Any]) -> None:

@@ -39,7 +39,12 @@ from taskgenie.prompts import (
 from taskgenie.result import RunResult
 from taskgenie.scheduler import lane_for_role
 from taskgenie.tools import REGISTRY
-from taskgenie.tools.work import scratch_for
+from taskgenie.tools.work import (
+    _UNLISTED_DIRS,
+    release_files,
+    scratch_for,
+    walk_files,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -842,6 +847,7 @@ class Agent:
         # The run whose report was refused for naming missing files (see
         # _missing_files_refusal).
         self._missing_refused_in: asyncio.Task[Any] | None = None
+        self._release_refused_in: asyncio.Task[Any] | None = None
         # Holding at a turn boundary now (paused, or its session is: see
         # settled()).
         self._held = False
@@ -1806,6 +1812,38 @@ class Agent:
             "call `complete` again as it is."
         )
 
+    async def _release_refusal(self) -> str | None:
+        """An error for the CEO's `complete` while the workspace has files
+        but release/ has none: what the user downloads is release/. Once per
+        run; a task with no files (an answer, a report) completes as it is."""
+        if self._run_answering or self.role_type != "ceo" or not self.workspace_dir:
+            return None
+        run = asyncio.current_task()
+        if run is not None and run is self._release_refused_in:
+            return None
+        base = Path(self.workspace_dir)
+
+        def work_without_release() -> bool:
+            if release_files(base):
+                return False
+            # (Not the project's README.md: TaskGenie writes that itself.)
+            return any(
+                not p.name.endswith((".tg-edit-tmp", ".tg-tmp"))
+                and p.relative_to(base).as_posix() != "README.md"
+                for p in walk_files(base, skip_dirs=_UNLISTED_DIRS)
+            )
+
+        if not await asyncio.to_thread(work_without_release):
+            return None
+        self._release_refused_in = run
+        return (
+            "[error] The workspace has files but `release/` has none, and release/ is "
+            "what the user takes away. Have a manager or worker put the finished "
+            "deliverables there (copy_to_workspace / write_workspace into `release/`: "
+            "not drafts, scratch, notes or reviews), then `complete`. If nothing "
+            "here is meant as a download, call `complete` again as it is."
+        )
+
     def _unread_mail_refusal(self, tool: str) -> str | None:
         """An error for ending the turn (`complete`, `stand_by`,
         `report_blocker`) while mail that came during it is unread: mail is
@@ -2470,6 +2508,7 @@ class Agent:
                     continue
                 if name == "complete" and (
                     refusal := await self._missing_files_refusal(args)
+                    or await self._release_refusal()
                 ):
                     self.messages.append(
                         {"role": "tool", "tool_call_id": tc["id"], "content": refusal}

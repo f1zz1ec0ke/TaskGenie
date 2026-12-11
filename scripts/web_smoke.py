@@ -246,6 +246,10 @@ class Smoke:
             expect(page.locator(".files").get_by_text("physics.py")).to_be_visible(
                 timeout=15_000
             )
+            # No release/ folder: the zip button says it's the whole project.
+            expect(page.locator(".files-head a.btn")).to_have_text(
+                "Download all", timeout=5_000
+            )
             # A screenshot in the workspace is shown, not "download it to open".
             root = page.locator(".files-head span").first.get_attribute("title")
             assert root, "the Files tab doesn't say where the workspace is"

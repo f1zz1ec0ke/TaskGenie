@@ -131,7 +131,8 @@ Prompts can be answered in the browser **or** typed in the terminal.
   from here.
 - **Log** (search; problems / you / milestones; one agent or a lead's
   whole team), **Files** (every file with the agent that wrote it, a
-  preview of text and of the pictures agents save, download, zip export),
+  preview of text and of the pictures agents save, download, and a zip button: "Download release" when the project has a
+  `release/` folder, else "Download all"),
   **Story**,
   **Stats** (including time each agent spent generating vs. waiting for a
   slot), **Report**, **Sessions** (start / pause / resume / stop / replay
@@ -259,6 +260,10 @@ in `.env`):
 ```
 ./TaskGenie-projects/build-a-physics-game/   ← open this folder (TASKGENIE_PROJECTS_HOST_DIR)
   game.py, entities.py, ...                  ← worker-produced deliverables
+  release/                                   ← what the CEO delivers: the finished
+                                               product only (no drafts or notes).
+                                               The Files zip and the report's
+                                               "Download release" take this folder
   README.md                                  ← CEO's report (TASKGENIE_REPORT.md if
                                                the team wrote a README of its own)
 
@@ -274,6 +279,12 @@ taskgenie-work volume: /work/<auto-id>/      ← shared with the runner
   home/                                ← the session's home: what its snippets
                                          pip / npm install
 ```
+
+The CEO is told to have the finished deliverables put into `release/` before
+it completes (it asks once if the workspace has files but `release/` has none).
+With nothing selected, the Files view downloads `release/` as
+`<project>-release.zip`; with no `release/` folder it downloads the whole
+project. The terminal's end-of-turn panel names the folder.
 
 ## Configuration
 
