@@ -82,6 +82,9 @@ class Job:
     exit_code: int | None = None
     stopped_by: str | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
+    # Its span in the workspace's history (versions.CodeRun): what changes
+    # while it runs is its agent's.
+    code_run: Any = None
 
     def running(self) -> bool:
         return self.ended is None and self.stopped_by is None
@@ -105,6 +108,8 @@ def _reap(job: Job) -> bool:
         return False
     job.ended = time.monotonic()
     job.exit_code = code
+    if job.code_run is not None:
+        job.code_run.ended()
     if job.log_fd >= 0:
         try:
             os.close(job.log_fd)
@@ -499,6 +504,9 @@ async def _start_job(agent: Any, args: dict[str, Any]) -> str:
         home = work.session_home(agent) if getattr(agent, "scratch_dir", None) else None
         env = work._scrubbed_env(agent)
         full = work.runner_argv(cwd, argv, home)
+        versions = getattr(getattr(agent, "org", None), "versions", None)
+        if versions is not None:
+            job.code_run = versions.code_started(agent, code)
         job.proc = subprocess.Popen(  # (the runner's client, as a snippet's)
             full,
             cwd="/",
@@ -511,6 +519,8 @@ async def _start_job(agent: Any, args: dict[str, Any]) -> str:
     except BaseException as e:
         with _LOCK:
             if job.proc is None:
+                if job.code_run is not None:
+                    job.code_run.ended()
                 if job.log_fd >= 0:
                     os.close(job.log_fd)
                     job.log_fd = -1

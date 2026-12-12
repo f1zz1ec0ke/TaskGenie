@@ -17,10 +17,18 @@ a work tree (it stores them as links).
 
 Commits are slow on a big shared folder (git stats every file: seconds for
 thousands on Docker Desktop's mount), so one committer per repository runs
-them in the background, one at a time. Runs that end while one is going are
-handled together, but each worker's own files (the workspace files its tools
-wrote) are committed under its name; what no one claims (a snippet's output)
-is one more commit.
+them in the background, one at a time, when a worker's run ends.
+
+Each changed file is committed under the agent that changed it, whoever's
+run ended: a commit is one author's files. A tool's write is recorded with
+its path and time (`note_write`); code an agent runs (a snippet, a
+background job) as a time span (`code_started`), and a file whose time
+falls in one agent's span is that agent's. Spans of several agents' code
+overlapping: the one whose code names the file, or a commit of TaskGenie's
+naming them all. What nothing accounts for (changes while TaskGenie was
+down) is TaskGenie's. (A music run rendered every stem with snippets: the
+first worker to finish was committed as the author of 152 files others
+wrote.)
 """
 
 from __future__ import annotations
@@ -29,12 +37,16 @@ import asyncio
 import hashlib
 import logging
 import os
+import posixpath
 import re
 import shutil
 import subprocess
 import threading
+import time
+import uuid
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from taskgenie.config import CONFIG
 
@@ -67,10 +79,38 @@ _GIT_TIMEOUT = 900
 # Most output a history or diff hands back (the framework spills more to a
 # file, but a diff of a big generated file helps nobody).
 _MAX_OUTPUT = 60_000
+# A file's time against a run's span: this much either way (timestamps on a
+# shared folder are coarse; the folder's clock is measured, see _clock_skew).
+_SLACK = 2.0
+# Of a run's code, what's kept to tell which run wrote a file.
+_CODE_KEPT = 200_000
 # One commit at a time per repository, across sessions (two can share a
 # project) and threads.
 _LOCKS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
+
+
+@dataclass
+class CodeRun:
+    """An agent's code running (a snippet, a background job): what changes
+    in the workspace meanwhile is its, unless another agent's ran too."""
+
+    name: str
+    agent_id: str
+    task: str
+    code: str
+    start: float
+    end: float | None = None
+
+    def ended(self) -> None:
+        if self.end is None:
+            self.end = time.time()
+
+
+def _first_line(text: Any) -> str:
+    if not isinstance(text, str):
+        return "work"
+    return next((s.strip() for s in text.splitlines() if s.strip()), "work")[:200]
 
 
 def git_dir_for(project_dir: Path) -> Path:
@@ -93,6 +133,13 @@ class WorkspaceVersions:
         self._pending: list[tuple[str, str, str, frozenset[str]]] = []
         self._pending_guard = threading.Lock()
         self._task: asyncio.Task[None] | None = None
+        # Who changed what (see the module docstring): a tool's writes by
+        # path -> (name, id, task, time); agents' code as spans.
+        self._writes: dict[str, tuple[str, str, str, float]] = {}
+        self._runs: list[CodeRun] = []
+        self._who = threading.Lock()
+        # When the last commit looked (a deletion has no time of its own).
+        self._looked = time.time()
 
     @classmethod
     def open(cls, work_tree: Path) -> WorkspaceVersions | None:
@@ -171,84 +218,203 @@ class WorkspaceVersions:
             )
         self._kick()
 
-    def _commit_now(
-        self,
-        name: str,
-        email: str,
-        message: str,
-        files: frozenset[str] | None = None,
-    ) -> str | None:
-        """Commit what changed (only under `files`, if given); the new
-        commit's id, or None if nothing did. (In a thread.)"""
-        with self._lock:
-            return self._commit_locked(name, email, message, files)
+    def commit_changes(self) -> None:
+        """Commit what changed now, each file under who changed it (a
+        restore keeps the file as it is first). (In a thread.)"""
+        self._commit_batch([])
 
-    def _changed(self) -> list[str]:
-        """Paths that differ from HEAD (untracked ones too)."""
+    def _status(self) -> list[tuple[str, bool]]:
+        """Paths that differ from HEAD, each with whether it's gone."""
         out = self.git("status", "--porcelain=v1", "-z", "--untracked-files=all")
         parts = out.split("\0")
-        paths: list[str] = []
+        changed: list[tuple[str, bool]] = []
         i = 0
         while i < len(parts):
             entry = parts[i]
             i += 1
             if len(entry) < 4:
                 continue
-            paths.append(entry[3:])
-            if entry[0] in "RC":  # (a staged rename: the old name follows)
+            changed.append((entry[3:], "D" in entry[:2]))
+            if entry[0] in "RC":
                 i += 1
-        return paths
+        return changed
 
-    def _commit_locked(
+    def _clock_skew(self) -> float:
+        """The shared folder's clock less TaskGenie's: a file written there
+        now, its time. (Docker Desktop's VM clock drifts from Windows' after
+        a sleep.) 0 if it can't be measured."""
+        from taskgenie.tools.work import _remove_safe, _safe_open
+
+        probe = self.work_tree / f".tg-clock-{uuid.uuid4().hex[:8]}.tg-tmp"
+        try:
+            before = time.time()
+            fd = _safe_open(
+                probe, self.work_tree, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+            )
+            try:
+                os.write(fd, b"t")
+                stamp = os.fstat(fd).st_mtime
+            finally:
+                os.close(fd)
+            after = time.time()
+            _remove_safe(probe, self.work_tree)
+        except OSError:
+            return 0.0
+        return stamp - (before + after) / 2
+
+    def _author_of(
         self,
-        name: str,
-        email: str,
-        message: str,
-        files: frozenset[str] | None,
-    ) -> str | None:
-        if files is None:
-            self.git("add", "--all", "--", ".")
+        path: str,
+        gone: bool,
+        writes: dict[str, tuple[str, str, str, float]],
+        runs: list[CodeRun],
+        claims: dict[str, tuple[str, str, str]],
+        skew: float,
+        now: float,
+    ) -> tuple[str, ...]:
+        """("agent", name, id, task), ("several", "A", "B" ...) or ("none",)."""
+        when: float | None = None
+        if not gone:
+            try:
+                st = os.lstat(self.work_tree / path)
+                # (A move keeps the time it was written; its ctime is now.)
+                when = max(st.st_mtime, st.st_ctime) - skew
+            except OSError:
+                gone = True
+        wrote = writes.get(path)
+        if wrote is not None and (when is None or abs(wrote[3] - when) <= _SLACK):
+            return ("agent", wrote[0], wrote[1], wrote[2])
+        if when is None:  # gone: whoever's code ran since the last look
+            lo, hi = self._looked - _SLACK, now
         else:
-            wanted = [
-                c
-                for c in self._changed()
-                if any(c == f or c.startswith(f.rstrip("/") + "/") for f in files)
-            ]
-            if not wanted:
-                return None
-            for i in range(0, len(wanted), 200):
-                self.git(
-                    "--literal-pathspecs", "add", "--all", "--", *wanted[i : i + 200]
-                )
+            lo = hi = when
+        running = [
+            r
+            for r in runs
+            if r.start - _SLACK <= hi
+            and lo <= (r.end if r.end is not None else now) + _SLACK
+        ]
+        who = {r.agent_id: r for r in running}
+        if len(who) > 1:
+            name = path.rsplit("/", 1)[-1]
+            naming = {r.agent_id: r for r in running if path in r.code}
+            if not naming:
+                naming = {r.agent_id: r for r in running if name in r.code}
+            if len(naming) == 1:
+                who = naming
+        if len(who) == 1:
+            r = next(iter(who.values()))
+            return ("agent", r.name, r.agent_id, r.task)
+        if len(who) > 1:
+            return ("several", *sorted({r.name for r in who.values()}))
+        if wrote is not None:  # a tool's copy that kept an old time
+            return ("agent", wrote[0], wrote[1], wrote[2])
+        claim = claims.get(path)
+        if claim is not None:
+            return ("agent", *claim)
+        return ("none",)
+
+    def _commit_batch(self, batch: list[tuple[str, str, str, frozenset[str]]]) -> None:
+        """Commit what changed, each file under the agent that changed it
+        (see the module docstring), one commit per author. (In a thread.)"""
+        with self._lock:
+            now = time.time()
+            changed = self._status()
+            if not changed:
+                self._looked = now
+                return
+            skew = self._clock_skew()
+            with self._who:
+                writes = dict(self._writes)
+                runs = list(self._runs)
+            # What a run that ended says its tools wrote (when nothing else
+            # tells): the run's own task names its commit.
+            claims: dict[str, tuple[str, str, str]] = {}
+            tasks: dict[str, str] = {}
+            for name, aid, first, files in batch:
+                tasks[aid] = first
+                for f in files:
+                    claims.setdefault(f.rstrip("/"), (name, aid, first))
+            groups: dict[tuple[str, ...], list[str]] = {}
+            for path, gone in changed:
+                key = self._author_of(path, gone, writes, runs, claims, skew, now)
+                groups.setdefault(key, []).append(path)
+            started = any(b[1] == "taskgenie" for b in batch)
+            for key in sorted(groups, key=lambda k: (k[0] != "agent", k)):
+                paths = groups[key]
+                if key[0] == "agent":
+                    _, name, aid, task = key
+                    author, email = name, aid
+                    message = f"{name}: {tasks.get(aid, task)}"
+                elif key[0] == "several":
+                    names = key[1:]
+                    author, email = "TaskGenie", "taskgenie"
+                    message = (
+                        f"TaskGenie: changed by code {', '.join(names)[:200]} ran at "
+                        f"the same time ({len(paths)} files)\n\n"
+                        + "\n".join(
+                            f"Co-authored-by: {n} <agent@taskgenie>" for n in names
+                        )
+                    )
+                else:
+                    author, email = "TaskGenie", "taskgenie"
+                    message = (
+                        "TaskGenie: The workspace as the session (re)started"
+                        if started
+                        else "TaskGenie: changes no agent's run accounts for"
+                    )
+                self._commit_paths(author, email, message, paths)
+            self._looked = now
+            # What this commit accounted for isn't needed again.
+            with self._who:
+                for path, (_n, _i, _t, t) in list(self._writes.items()):
+                    if t < now - 2 * _SLACK:
+                        del self._writes[path]
+                self._runs = [
+                    r for r in self._runs if r.end is None or r.end >= now - 2 * _SLACK
+                ]
+
+    def _commit_paths(
+        self, name: str, email: str, message: str, paths: list[str]
+    ) -> None:
+        for i in range(0, len(paths), 200):
+            self.git("--literal-pathspecs", "add", "--all", "--", *paths[i : i + 200])
         if not self.git("status", "--porcelain", "--untracked-files=no").strip():
-            return None
+            return
         self.git(
             "-c", f"user.name={name}",
             "-c", f"user.email={email}@taskgenie",
             "commit", "--quiet", "--no-verify", "-m", message,
         )  # fmt: skip
-        return self.git("rev-parse", "--short=10", "HEAD").strip()
 
-    def _commit_batch(self, batch: list[tuple[str, str, str, frozenset[str]]]) -> None:
-        """Runs that ended together: each one's files under its name, then
-        whatever is left (changes no one's tools wrote) in one more commit.
-        (In a thread.)"""
-        with self._lock:
-            for name, aid, first, files in batch:
-                if files:
-                    self._commit_locked(name, aid, f"{name}: {first}", files)
-            if len(batch) == 1:
-                name, aid, first, _ = batch[0]
-                message = f"{name}: {first}"
-                author, email = name, aid
-            else:
-                names = sorted({b[0] for b in batch})
-                author, email = "TaskGenie", "taskgenie"
-                message = (
-                    f"{len(batch)} runs ended: {', '.join(names)[:200]}\n\n"
-                    + "\n".join(f"- {b[0]}: {b[2]}" for b in batch)
-                )
-            self._commit_locked(author, email, message, None)
+    # -- who changed what -------------------------------------------------------
+
+    def note_write(self, agent: Any, path: str) -> None:
+        """A tool of `agent`'s wrote `path` (workspace-relative) just now."""
+        rel = posixpath.normpath(path.replace("\\", "/")).lstrip("/") if path else ""
+        if not rel or rel == "." or rel.startswith(".."):
+            return
+        with self._who:
+            self._writes[rel] = (
+                agent.name,
+                agent.id,
+                _first_line(getattr(agent, "current_task", "")),
+                time.time(),
+            )
+
+    def code_started(self, agent: Any, code: str) -> CodeRun:
+        """`agent`'s code starts running (a snippet, a job): call `.ended()`
+        on what this returns when it stops."""
+        run = CodeRun(
+            agent.name,
+            agent.id,
+            _first_line(getattr(agent, "current_task", "")),
+            code[:_CODE_KEPT],
+            time.time(),
+        )
+        with self._who:
+            self._runs.append(run)
+        return run
 
     # -- the committer ---------------------------------------------------------
 

@@ -423,6 +423,112 @@ async def test_a_burst_of_finished_workers_is_committed_per_author() -> None:
     print("[a_burst_of_finished_workers_is_committed_per_author] OK")
 
 
+def _authors(versions: Any) -> dict[str, set[str]]:
+    """Each commit author's files, over the whole history."""
+    by_author: dict[str, set[str]] = {}
+    author = ""
+    for line in versions.git("log", "--format=@%an", "--name-only").splitlines():
+        if line.startswith("@"):
+            author = line[1:]
+        elif line.strip():
+            by_author.setdefault(author, set()).add(line.strip())
+    return by_author
+
+
+async def test_each_file_is_committed_under_the_agent_that_changed_it() -> None:
+    """A music run rendered every stem with snippets (exec_workspace), so no
+    tool recorded who wrote them, and the first worker to finish was the
+    author of everything changed since the last commit: 152 files, and
+    SteelPanWorker "clobbered" stems/drums.wav. Code an agent runs is a time
+    span; a file that changed in one agent's span is that agent's, whoever's
+    run ends; overlapping spans go to the code that names the file, else to
+    a commit of TaskGenie's naming them all."""
+    import tempfile
+
+    from taskgenie import versions as versions_module
+    from taskgenie.versions import WorkspaceVersions
+
+    restore = _install(ScriptLLM({}))
+    saved = CONFIG.data_dir, versions_module._SLACK
+    object.__setattr__(CONFIG, "data_dir", tempfile.mkdtemp(prefix="tg-versions-"))
+    versions_module._SLACK = 0.3
+    try:
+        _ceo, mgr, drummer = _team()
+        steel = Agent(
+            name="SteelPan",
+            role_type="worker",
+            system_prompt="You are SteelPan, a worker",
+            parent=mgr,
+            depth=2,
+        )
+        keys = Agent(
+            name="Keys", role_type="worker", system_prompt="Keys", parent=mgr, depth=2
+        )
+        ws = _ws()
+        (ws / "stems").mkdir(exist_ok=True)
+        (ws / "stems" / "drums.wav").write_bytes(b"old drums")
+        (ws / "stems" / "gone.wav").write_bytes(b"to be deleted")
+        versions = WorkspaceVersions.open(ws)
+        assert versions is not None
+        drummer.org.versions = versions
+        versions.begin()
+        await versions.flush()
+        await asyncio.sleep(0.7)
+
+        # Real snippets, through the runner: the drummer re-renders the
+        # drums and deletes a stem; the steel pan writes its own.
+        drummer.current_task = "Render the drums stem"
+        steel.current_task = "Render the steel pan stem"
+        out = await work._exec_workspace(
+            drummer,
+            {
+                "language": "python",
+                "code": "import os\n"
+                "open('stems/drums.wav', 'wb').write(b'new drums')\n"
+                "os.remove('stems/gone.wav')\n",
+            },
+        )
+        assert "error" not in out.lower(), out
+        await asyncio.sleep(0.7)
+        out = await work._exec_workspace(
+            steel,
+            {"language": "python", "code": "open('steel.wav', 'wb').write(b'pan')"},
+        )
+        assert "error" not in out.lower(), out
+        # A tool's write is its writer's even while others' code runs.
+        overlap = versions.code_started(keys, "render('keys.wav'); render('mix.wav')")
+        overlap2 = versions.code_started(steel, "render('mix.wav'); touch('both.txt')")
+        (ws / "keys.wav").write_bytes(b"keys")  # only Keys's code names it
+        (ws / "both.txt").write_text("?", encoding="utf-8")  # only SteelPan's
+        (ws / "mix.wav").write_bytes(b"mix")  # both name it: can't tell
+        (ws / "notes.md").write_text("n", encoding="utf-8")
+        versions.note_write(mgr, "notes.md")  # (a lead's tool write)
+        overlap.ended()
+        overlap2.ended()
+        await asyncio.sleep(0.7)
+        (ws / "stray.txt").write_text("nobody's", encoding="utf-8")
+        # Only SteelPan's run ends: the drums are still the drummer's.
+        versions.request(steel, "Render the steel pan stem")
+        await versions.flush()
+
+        by = _authors(versions)
+        text = versions.git("log", "--format=%an | %s%n%b", "--name-status")
+        assert by["Dev"] == {"stems/drums.wav", "stems/gone.wav"}, text
+        assert by["SteelPan"] == {"steel.wav", "both.txt"}, text
+        assert by["Keys"] == {"keys.wav"}, text
+        assert by["Eng"] == {"notes.md"}, text
+        assert {"mix.wav", "stray.txt"} <= by["TaskGenie"], text
+        assert "Co-authored-by: Keys" in text and "Co-authored-by: SteelPan" in text
+        assert "Dev: Render the drums stem" in text, text
+        assert "SteelPan: Render the steel pan stem" in text, text
+        assert not list(ws.glob("*.tg-tmp")), "the clock probe was left behind"
+    finally:
+        object.__setattr__(CONFIG, "data_dir", saved[0])
+        versions_module._SLACK = saved[1]
+        restore()
+    print("[each_file_is_committed_under_the_agent_that_changed_it] OK")
+
+
 async def _async_tests() -> None:
     await test_reads_say_which_version_and_take_line_ranges()
     await test_search_list_and_file_info()
@@ -433,6 +539,7 @@ async def _async_tests() -> None:
     test_sharp_edges()
     await test_the_workspace_has_a_history()
     await test_a_burst_of_finished_workers_is_committed_per_author()
+    await test_each_file_is_committed_under_the_agent_that_changed_it()
     await test_the_ceo_is_asked_once_for_a_release()
 
 

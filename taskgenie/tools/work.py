@@ -1354,7 +1354,7 @@ async def _write_workspace(agent: Any, args: dict[str, Any]) -> str:
         args,
         args.get("path"),
     )
-    _record_seen(agent, args.get("path"), stamp)
+    _record_written(agent, args.get("path"), stamp)
     return result
 
 
@@ -1403,6 +1403,15 @@ def _record_seen(agent: Any, rel: Any, stamp: tuple[int, int] | None) -> None:
     stamps = getattr(agent, "workspace_stamps", None)
     if stamp is not None and isinstance(stamps, dict) and isinstance(rel, str):
         stamps[_normalize_workspace_path(rel)] = stamp
+
+
+def _record_written(agent: Any, rel: Any, stamp: tuple[int, int] | None) -> None:
+    """`_record_seen` for a write, which the workspace's history also notes:
+    the file is this agent's (versions.py). (No stamp: it wasn't written.)"""
+    _record_seen(agent, rel, stamp)
+    versions = getattr(getattr(agent, "org", None), "versions", None)
+    if stamp is not None and versions is not None and isinstance(rel, str):
+        versions.note_write(agent, _normalize_workspace_path(rel))
 
 
 def _written(content: str) -> str:
@@ -1508,7 +1517,7 @@ async def _edit_workspace(agent: Any, args: dict[str, Any]) -> str:
         args,
         args.get("path"),
     )
-    _record_seen(agent, args.get("path"), stamp)
+    _record_written(agent, args.get("path"), stamp)
     return result
 
 
@@ -1760,10 +1769,9 @@ async def _restore_workspace(agent: Any, args: dict[str, Any]) -> str:
             return f"ERROR: {e}", None
         except RuntimeError as e:
             return f"ERROR: {rel} is not in that commit ({e})", None
-        # The file as it is now goes into the history first: nothing lost.
-        versions._commit_now(
-            agent.name, agent.id, f"{agent.name}: before restoring {rel} to {commit}"
-        )
+        # The file as it is now goes into the history first (each change
+        # under whoever made it): nothing lost.
+        versions.commit_changes()
         base = Path(agent.workspace_dir)
         p = _safe_path(str(base), rel, "workspace")
         _make_parents(p, base)
@@ -1777,7 +1785,7 @@ async def _restore_workspace(agent: Any, args: dict[str, Any]) -> str:
         ), _stamp_rel(agent, rel)
 
     result, stamp = await asyncio.to_thread(_under_file_lock, restore, agent, args, rel)
-    _record_seen(agent, rel, stamp)
+    _record_written(agent, rel, stamp)
     return result
 
 
@@ -2214,7 +2222,7 @@ async def _copy_to_workspace(agent: Any, args: dict[str, Any]) -> str:
         args,
         args.get("workspace_path"),
     )
-    _record_seen(agent, args.get("workspace_path"), stamp)
+    _record_written(agent, args.get("workspace_path"), stamp)
     return result
 
 
@@ -2581,6 +2589,22 @@ def _resolve_file_argv(language: str, path: str) -> list[str] | None:
 
 
 async def _run_subprocess(
+    agent: Any, args: dict[str, Any], cwd: str, label: str
+) -> str:
+    # What the workspace's history gives this agent: what changes while
+    # its code runs (versions.py).
+    versions = getattr(getattr(agent, "org", None), "versions", None)
+    run = (
+        versions.code_started(agent, str(args.get("code") or "")) if versions else None
+    )
+    try:
+        return await _run_subprocess_inner(agent, args, cwd, label)
+    finally:
+        if run is not None:
+            run.ended()
+
+
+async def _run_subprocess_inner(
     agent: Any, args: dict[str, Any], cwd: str, label: str
 ) -> str:
     code = args["code"]
