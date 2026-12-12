@@ -1169,6 +1169,67 @@ async def test_export_is_the_release_folder_when_there_is_one(tmp_path: Path) ->
     print("[export_is_the_release_folder_when_there_is_one] OK")
 
 
+async def test_downloads_have_no_size_cap_and_say_why_they_cant(tmp_path: Path) -> None:
+    """A 1.6 GB release (audio) came back as "release.txt": the export's
+    500 MB cap (and the 200 MB one on a file) answered with an error the
+    browser saved as a file. Exports are streamed as they're zipped (already
+    compressed files stored), files sent whole whatever their size, and
+    check=1 answers first, as JSON, so the UI says why one can't be had."""
+    import io
+    import zipfile
+
+    from taskgenie.web import server as server_module
+
+    assert not hasattr(server_module, "EXPORT_LIMIT")
+    assert not hasattr(server_module, "DOWNLOAD_LIMIT")
+    with isolated(tmp_path):
+        session = Session.create("big release task")
+        rel = session.project_dir / "release"
+        rel.mkdir(parents=True)
+        big = os.urandom(3 << 20)  # (more than the zip's 1 MB write buffer)
+        (rel / "stems.zip").write_bytes(big)
+        (rel / "notes.md").write_text("hello " * 1000, encoding="utf-8")
+        session.save()
+        sid = session.session_id
+        name = session.project_dir.name
+        async with web_client(_FakeManager()) as (client, _hub, _broker):
+            await _sign_in(client)
+            listing = await (await client.get(f"/api/workspace?session={sid}")).json()
+            assert listing["release"] is True
+            r = await client.get(f"/api/export?session={sid}&check=1")
+            assert r.status == 200
+            assert await r.json() == {"ok": True, "name": f"{name}-release.zip"}
+            r = await client.get(f"/api/export?session={sid}")
+            assert r.status == 200 and "Content-Length" not in r.headers  # streamed
+            zf = zipfile.ZipFile(io.BytesIO(await r.read()))
+            assert zf.read("release/stems.zip") == big
+            assert zf.getinfo("release/stems.zip").compress_type == zipfile.ZIP_STORED
+            assert zf.getinfo("release/notes.md").compress_type == zipfile.ZIP_DEFLATED
+            assert zf.testzip() is None
+            r = await client.get(
+                f"/api/workspace/download?path=release/stems.zip&session={sid}&check=1"
+            )
+            assert await r.json() == {"ok": True, "size": len(big)}
+            r = await client.get(
+                f"/api/workspace/download?path=release/stems.zip&session={sid}"
+            )
+            assert r.status == 200 and await r.read() == big
+            # What can't be had says so before the browser goes to it.
+            r = await client.get(
+                f"/api/workspace/download?path=gone.wav&session={sid}&check=1"
+            )
+            assert r.status == 404 and "gone.wav" in await r.text()
+            r = await client.get(f"/api/export?session={sid}&scope=all&check=1")
+            assert (await r.json())["name"] == f"{name}.zip"
+            for f in rel.iterdir():
+                f.unlink()
+            r = await client.get(f"/api/export?session={sid}&scope=release&check=1")
+            assert r.status == 404 and "release" in await r.text()
+            listing = await (await client.get(f"/api/workspace?session={sid}")).json()
+            assert listing["release"] is False
+    print("[downloads_have_no_size_cap_and_say_why_they_cant] OK")
+
+
 async def test_a_big_workspace_isnt_walked_and_sent_every_poll(tmp_path: Path) -> None:
     """A 380-agent run's project: 7,855 files on Docker Desktop's shared
     folder took 4 s to list, every 4 s per open Files tab, and 1.7 MB went
@@ -1536,6 +1597,7 @@ async def _async_tests(root: Path) -> None:
     await test_workspace_endpoints_are_safe(root / "files")
     await test_workspace_pictures_are_shown_safely(root / "pictures")
     await test_export_is_the_release_folder_when_there_is_one(root / "release")
+    await test_downloads_have_no_size_cap_and_say_why_they_cant(root / "big-release")
     await test_a_big_workspace_isnt_walked_and_sent_every_poll(root / "listing")
     await test_session_driven_from_a_websocket_client(root / "e2e")
     await test_session_manager_runs_one_session_at_a_time(root / "one")

@@ -2109,8 +2109,17 @@ def release_files(base: Path) -> bool:
     return next(walk_files(folder), None) is not None
 
 
+# Already compressed: stored in a zip as they are (deflating them again is
+# slow -- a release of audio or video is gigabytes -- and saves nothing).
+_STORED_EXTS = frozenset(
+    ".zip .gz .tgz .bz2 .xz .zst .7z .rar .jar .whl .apk .png .jpg .jpeg .gif "
+    ".webp .avif .heic .mp3 .m4a .aac .ogg .opus .flac .mp4 .m4v .mov .mkv "
+    ".webm .avi .woff .woff2 .pdf .docx .xlsx .pptx".split()
+)
+
+
 def zip_workspace(
-    base: Path, limit: int, out: IO[bytes], only: str | None = None
+    base: Path, limit: int | None, out: IO[bytes], only: str | None = None
 ) -> None:
     """The project dir (or its folder `only`, e.g. release/: still opened
     from the project dir, through no link) as a zip, written to `out`, without following links
@@ -2119,7 +2128,8 @@ def zip_workspace(
     saw it -- is left out, never followed or waited on; so are dependency
     and cache folders (node_modules, .venv...). What was left out is listed
     in the zip (TASKGENIE_SKIPPED.txt). Raises FileNotFoundError if it
-    doesn't exist, ExportTooLarge past `limit` bytes of files."""
+    doesn't exist, ExportTooLarge past `limit` bytes of files (None: no
+    limit). `out` may be unseekable (a response being streamed)."""
     if not base.exists():
         raise FileNotFoundError("the project directory doesn't exist yet")
     root = base / only if only else base
@@ -2145,7 +2155,7 @@ def zip_workspace(
             try:
                 st = os.fstat(fd)
                 total += st.st_size
-                if total > limit:
+                if limit is not None and total > limit:
                     raise ExportTooLarge(
                         f"the project is over {limit // (1024 * 1024)} MB"
                     )
@@ -2153,7 +2163,14 @@ def zip_workspace(
                     _shown_name((Path(root.name) / full.relative_to(root)).as_posix()),
                     date_time=_zip_time(st.st_mtime),
                 )
-                info.compress_type = zipfile.ZIP_DEFLATED
+                info.compress_type = (
+                    zipfile.ZIP_STORED
+                    if full.suffix.lower() in _STORED_EXTS
+                    else zipfile.ZIP_DEFLATED
+                )
+                # Its size up front: past 2 GB the entry needs zip64, which
+                # zipfile decides from this when it opens it.
+                info.file_size = st.st_size
                 info.external_attr = (st.st_mode & 0xFFFF) << 16
                 with zf.open(info, "w") as dst:
                     # At most its size when opened: a file still being

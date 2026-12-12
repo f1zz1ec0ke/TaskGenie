@@ -274,10 +274,6 @@ def write_project_readme(
     return target, digest
 
 
-# /export: the largest project zipped (the web UI's export has the same).
-EXPORT_LIMIT = 500 * 1024 * 1024
-
-
 def export_project(session: Session) -> Path:
     """Zip the project directory next to it; returns the archive path. The
     same as the web UI's export: links aren't followed out of the workspace.
@@ -297,7 +293,7 @@ def export_project(session: Session) -> Path:
     folder = os.open(archive.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         with os.fdopen(fd, "wb") as out:
-            zip_workspace(project_dir, EXPORT_LIMIT, out)
+            zip_workspace(project_dir, None, out)  # (no cap, as the web UI's)
             out.flush()
             os.fchmod(out.fileno(), 0o644)
             os.fsync(out.fileno())

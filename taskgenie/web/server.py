@@ -12,7 +12,9 @@ REST endpoints (all under /api, all require auth):
   GET workspace/file?path=&session=      text preview
   GET workspace/download?path=&session=  download (attachment, never rendered)
   GET export?session=             zip of release/ if it has files, else of the project
-                                  (scope=all / scope=release say which)
+                                  (scope=all / scope=release say which), streamed
+  (Both take check=1: the same checks, answered as JSON, before the browser
+  is sent to the download -- an error saved as a file is no answer.)
   GET stats?session=              deterministic run stats
 WebSocket: /ws (see web/hub.py).
 """
@@ -22,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import html
+import io
 import ipaddress
 import logging
 import os
@@ -29,7 +32,6 @@ import re
 import socket
 import ssl
 import stat
-import tempfile
 import time
 import webbrowser
 from pathlib import Path
@@ -47,7 +49,6 @@ from taskgenie.runner import ActiveSession
 from taskgenie.session import Session
 from taskgenie.tools.work import (
     _UNLISTED_DIRS,
-    ExportTooLarge,
     _safe_open,
     _safe_path,
     _shown_name,
@@ -77,8 +78,9 @@ STATIC_DIR = Path(__file__).parent / "static"
 PREVIEW_LIMIT = 512 * 1024
 # The biggest picture the Files tab shows (a 4K screenshot is a few MB).
 IMAGE_PREVIEW_LIMIT = 25 * 1024 * 1024
-DOWNLOAD_LIMIT = 200 * 1024 * 1024
-EXPORT_LIMIT = 500 * 1024 * 1024
+# How long one piece of a streamed zip may wait for the browser to take it
+# before the export is given up (a tab closed mid-download).
+EXPORT_WRITE_TIMEOUT = 300.0
 WORKSPACE_LIST_LIMIT = 5000
 # The shortest a workspace listing is reused for (seconds): see _listing.
 LISTING_MIN_AGE = 2.0
@@ -468,6 +470,9 @@ class WebApp:
         files, truncated, skipped = await self._listing(base)
         body = {
             "root": str(base),
+            # From the folder, not the listing: past its cap, release/ may
+            # not be in it.
+            "release": await asyncio.to_thread(release_files, base),
             "files": [
                 {**entry, "writes": attribution.get(entry["path"], [])}
                 for entry in files
@@ -555,11 +560,10 @@ class WebApp:
     async def _workspace_download(self, request: web.Request) -> web.StreamResponse:
         target, fd = await self._open_workspace_file(request)
         try:
+            # No size cap: it's sent in pieces, never held whole.
             size = os.fstat(fd).st_size
-            if size > DOWNLOAD_LIMIT:
-                raise web.HTTPRequestEntityTooLarge(
-                    max_size=DOWNLOAD_LIMIT, actual_size=size
-                )
+            if request.query.get("check"):
+                return web.json_response({"ok": True, "size": size})
             return await _send_file(
                 request,
                 fd,
@@ -601,38 +605,42 @@ class WebApp:
         if scope == "release" and not has_release:
             raise web.HTTPNotFound(text="there is no release/ folder with files yet")
         release = has_release and scope != "all"
-        # Written to a file and streamed: built in memory, an export held
-        # up to EXPORT_LIMIT per request in the process every session uses.
-        build = asyncio.ensure_future(
-            asyncio.to_thread(_zip_dir, base, RELEASE_DIR if release else None)
+        if not await asyncio.to_thread(base.is_dir):
+            raise web.HTTPNotFound(text="the project directory doesn't exist yet")
+        name = f"{base.name}-release.zip" if release else f"{base.name}.zip"
+        if request.query.get("check"):
+            return web.json_response({"ok": True, "name": name})
+        # Streamed as it's zipped (in a thread): no size cap, no copy on
+        # disk, and the browser's download starts at once. No length, so no
+        # percentage; a failure part-way breaks the connection, and the
+        # browser says the download failed (not a short zip that "worked").
+        response = web.StreamResponse(
+            headers={
+                "Content-Type": "application/zip",
+                "Content-Disposition": _attachment(name),
+                **DOWNLOAD_HEADERS,
+            }
         )
+        _harden(response, request)  # sent with prepare(), before the middleware
+        await response.prepare(request)
+        sink = _ResponseSink(asyncio.get_running_loop(), response)
+        only = RELEASE_DIR if release else None
+
+        def build() -> None:
+            with io.BufferedWriter(sink, 1 << 20) as out:
+                zip_workspace(base, None, out, only)
+
         try:
-            path = await asyncio.shield(build)
-        except asyncio.CancelledError:
-            # (The browser went.) The thread finishes the zip: it's deleted
-            # then, not left in the data dir (up to EXPORT_LIMIT each).
-            build.add_done_callback(_drop_export)
-            raise
-        try:
-            response = web.StreamResponse(
-                headers={
-                    "Content-Type": "application/zip",
-                    "Content-Disposition": _attachment(
-                        f"{base.name}-release.zip" if release else f"{base.name}.zip"
-                    ),
-                    **DOWNLOAD_HEADERS,
-                }
-            )
-            response.content_length = path.stat().st_size
-            _harden(response, request)  # sent with prepare(), before the middleware
-            await response.prepare(request)
-            with path.open("rb") as f:
-                while chunk := await asyncio.to_thread(f.read, 1 << 20):
-                    await response.write(chunk)
-            await response.write_eof()
+            await asyncio.to_thread(build)
+        except Exception as e:  # (the browser went, a disk error ...)
+            logger.info("export of %s stopped: %s", base.name, e)
+            if request.transport is not None:
+                request.transport.close()
             return response
         finally:
-            path.unlink(missing_ok=True)
+            sink.gone = True  # a thread still writing (we were cancelled) stops
+        await response.write_eof()
+        return response
 
     async def _stats(self, request: web.Request) -> web.Response:
         """A session's stats, kept per session and fed only the log rows
@@ -812,41 +820,30 @@ def _picture_placeholders(messages: list[dict[str, Any]]) -> list[dict[str, Any]
     return out
 
 
-def _drop_export(done: asyncio.Future[Path]) -> None:
-    if not done.cancelled() and done.exception() is None:
-        done.result().unlink(missing_ok=True)
+class _ResponseSink(io.RawIOBase):
+    """A write-only, unseekable file over a streamed response, for a thread
+    (zipfile writes a stream with data descriptors). Each write waits until
+    the loop has sent it: the browser's pace is the zip's."""
 
+    def __init__(self, loop: asyncio.AbstractEventLoop, response: web.StreamResponse):
+        self.loop = loop
+        self.response = response
+        self.gone = False
 
-def _zip_dir(base: Path, only: str | None = None) -> Path:
-    """The export, in a file under the data dir (its caller streams and
-    deletes it). Not the system temp: in the container that's memory."""
-    folder = Path(CONFIG.data_dir).resolve() / "exports"
-    folder.mkdir(parents=True, exist_ok=True)
-    # Exports a crash (or a kill) left behind: an hour old is no one's.
-    cutoff = time.time() - 3600
-    for old in folder.glob("*.zip"):
+    def writable(self) -> bool:
+        return True
+
+    def write(self, b: Any) -> int:
+        if self.gone:
+            raise ConnectionResetError("the download was stopped")
+        data = bytes(b)
+        done = asyncio.run_coroutine_threadsafe(self.response.write(data), self.loop)
         try:
-            if old.stat().st_mtime < cutoff:
-                old.unlink()
-        except OSError:
-            pass
-    fd, name = tempfile.mkstemp(dir=folder, suffix=".zip")
-    path = Path(name)
-    try:
-        with os.fdopen(fd, "wb") as out:
-            zip_workspace(base, EXPORT_LIMIT, out, only)
-        return path
-    except FileNotFoundError as e:
-        path.unlink(missing_ok=True)
-        raise web.HTTPNotFound(text=str(e)) from e
-    except ExportTooLarge as e:
-        path.unlink(missing_ok=True)
-        raise web.HTTPRequestEntityTooLarge(
-            max_size=EXPORT_LIMIT, actual_size=EXPORT_LIMIT + 1, text=str(e)
-        ) from e
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
+            done.result(EXPORT_WRITE_TIMEOUT)
+        except TimeoutError:
+            done.cancel()
+            raise
+        return len(data)
 
 
 def lan_addresses() -> list[str]:

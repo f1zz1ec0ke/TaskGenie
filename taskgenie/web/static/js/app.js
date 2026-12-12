@@ -124,6 +124,31 @@ function Empty({ title, children }) {
 
 let dialogResolve = null;
 
+// A download button. It asks the server first (?check=1): a download it
+// refuses (gone, no release yet) is said here -- sent straight to the link,
+// the browser saves the error text as a file. download="" (never a bare
+// `download`: htm makes that download="true", and some browsers name the
+// file "true"): the server's name is used.
+function DownloadLink({ href, title, children }) {
+  const onClick = async (e) => {
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    try {
+      await api(`${href}&check=1`);
+    } catch (err) {
+      toast(`Can't download: ${err.message}`, "warn");
+      return;
+    }
+    const a = document.createElement("a");
+    a.href = href;
+    a.download = "";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+  return html`<a class="btn small" href=${href} download="" title=${title} onClick=${onClick}>${children}</a>`;
+}
+
 export function confirmDialog(opts) {
   return new Promise((resolve) => {
     dialogResolve = resolve;
@@ -931,7 +956,7 @@ function ChatEntry({ e, openQuestion, onOption, busy }) {
             ? html`<div class=${`markdown report-excerpt ${e.full || (e.text || "").split("\n").length > 12 ? "fade" : ""}`} dangerouslySetInnerHTML=${{ __html: e.html }}></div>`
             : html`<div class="pre report-excerpt">${e.text}</div>`}
           <div class="row gap"><button class="btn small" onClick=${() => setView("report")}>${e.full ? "Read the full report" : "Open the report"}</button>
-            ${e.release && html`<a class="btn small" href=${`/api/export?scope=release&${sessionQuery()}`} download=""><${Icon} name="download" />Download release</a>`}
+            ${e.release && html`<${DownloadLink} href=${`/api/export?scope=release&${sessionQuery()}`}><${Icon} name="download" />Download release</${DownloadLink}>`}
             <button class="btn small" onClick=${() => setView("files")}>Files</button></div>${time}</div></div>`;
     case "mail":
       return html`<div class="chat-mail" title=${e.text}>
@@ -1099,7 +1124,7 @@ function ChatView() {
       ${prompt?.kind === "followup" && html`<div class="row gap wrap chat-actions">
         <button class="btn small" onClick=${() => runCommand("retry")} title="Replay your last follow-up">Retry last</button>
         <button class="btn small" onClick=${() => runCommand("reset", RESET_CONFIRM)}>Reset team</button>
-        <a class="btn small" href=${`/api/export?${sessionQuery()}`} download="">Export zip</a>
+        <${DownloadLink} href=${`/api/export?${sessionQuery()}`}>Export zip</${DownloadLink}>
         <button class="btn small danger-ghost" onClick=${() => runCommand("done", END_SESSION_CONFIRM(runMode))}>End session</button>
       </div>`}
       ${(prompt?.kind === "question" || prompt?.kind === "blocker") && html`<div class="row gap chat-actions">
@@ -1186,7 +1211,7 @@ function PromptCard() {
         ${p.kind === "followup" && html`
           <button class="btn small" disabled=${busy} onClick=${() => command("retry")} title="Replay your last follow-up">Retry last</button>
           <button class="btn small" disabled=${busy} onClick=${() => command("reset", RESET_CONFIRM)}>Reset team</button>
-          <a class="btn small" href=${`/api/export?${sessionQuery()}`} download="">Export zip</a>
+          <${DownloadLink} href=${`/api/export?${sessionQuery()}`}>Export zip</${DownloadLink}>
           <button class="btn small danger-ghost" disabled=${busy} onClick=${() => command("done", END_SESSION_CONFIRM(runMode))}>End session</button>`}
       </div>
       <button class="btn primary" disabled=${busy || !text.trim()} onClick=${() => send(text.trim())}>${p.kind === "question" ? "Answer" : p.kind === "blocker" ? "Resume" : "Send follow-up"} <span class="kbd-hint">Ctrl+Enter</span></button>
@@ -1351,12 +1376,12 @@ function FilesView() {
   if (err) return html`<${Empty} title="No workspace">${err}</${Empty}>`;
   if (!data) return html`<p class="muted pane">Loading…</p>`;
   const file = data.files.find((f) => f.path === sel);
-  const hasRelease = data.files.some((f) => f.path.startsWith("release/"));
+  const hasRelease = Boolean(data.release);
   return html`<div class=${`files ${sel ? "has-sel" : ""}`}>
     <div class="filelist">
       <div class="row between files-head"><span class="small muted mono" title=${data.root}>${clip(data.root, 60)}</span>
-        <a class="btn small" href=${`/api/export?scope=${hasRelease ? "release" : "all"}&${q}`} download=""
-          title=${hasRelease ? "A zip of the release/ folder: what the CEO delivered" : "A zip of the whole project"}><${Icon} name="download" />${hasRelease ? "Download release" : "Download all"}</a></div>
+        <${DownloadLink} href=${`/api/export?scope=${hasRelease ? "release" : "all"}&${q}`}
+          title=${hasRelease ? "A zip of the release/ folder: what the CEO delivered" : "A zip of the whole project"}><${Icon} name="download" />${hasRelease ? "Download release" : "Download all"}</${DownloadLink}></div>
       ${data.files.length === 0 && html`<${Empty} title="No files yet">Workers write deliverables here with write_workspace.</${Empty}>`}
       ${data.files.map((f) => {
         const last = f.writes?.[f.writes.length - 1];
@@ -1372,7 +1397,7 @@ function FilesView() {
       ${!sel && html`<${Empty} title="Pick a file">Every file shows which agent wrote it. Files written by running code (exec_workspace) have no writer recorded.</${Empty}>`}
       ${sel && html`<div class="row between preview-head"><button class="icon-btn only-sm" aria-label="Back" onClick=${() => setSel(null)}><${Icon} name="back" /></button>
         <span class="mono small">${sel}</span>
-        ${!file?.bad_name && html`<a class="btn small" href=${`/api/workspace/download?path=${enc(sel)}&${q}`} download=""><${Icon} name="download" />Download</a>`}</div>`}
+        ${!file?.bad_name && html`<${DownloadLink} href=${`/api/workspace/download?path=${enc(sel)}&${q}`}><${Icon} name="download" />Download</${DownloadLink}>`}</div>`}
       ${file?.writes?.length > 0 && html`<div class="writes small">${file.writes.map((w) => html`<span class="write"><a href="#" onClick=${(e) => { e.preventDefault(); selectAgent(w.agent_id); }}>${w.agent_name}</a> ${w.tool}${w.mode ? ` (${w.mode})` : ""} · ${fmtTime(w.ts)}</span>`)}</div>`}
       ${preview?.loading && html`<p class="muted">Loading…</p>`}
       ${preview?.error && html`<p class="error">${preview.error}</p>`}
@@ -1551,7 +1576,7 @@ function ReportView() {
   const htmlBody = report?.report_html || s.replay?.finalReportHtml;
   if (!htmlBody) return html`<${Empty} title="No report yet">The CEO's final report appears here when a turn finishes.</${Empty}>`;
   return html`<div class="report">
-    ${report?.release && html`<p class="small"><a class="btn small" href=${`/api/export?scope=release&${sessionQuery()}`} download=""><${Icon} name="download" />Download release</a></p>`}
+    ${report?.release && html`<p class="small"><${DownloadLink} href=${`/api/export?scope=release&${sessionQuery()}`}><${Icon} name="download" />Download release</${DownloadLink}></p>`}
     ${report?.artifacts && Object.keys(report.artifacts).length > 0 && html`<details class="artifacts small muted"><summary>Saved copies</summary>
       ${[...Object.values(report.artifacts), report.readme].filter(Boolean).map((p) => html`<div class="mono">${p}</div>`)}</details>`}
     <article class="markdown" dangerouslySetInnerHTML=${{ __html: htmlBody }}></article>

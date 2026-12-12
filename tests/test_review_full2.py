@@ -30,7 +30,7 @@ from taskgenie.tools import work
 from taskgenie.viewmodel import ViewModel
 from taskgenie.web.hub import CommandError, Connection, WebHub
 from taskgenie.web.security import parse_networks
-from taskgenie.web.server import WebApp, _list_files, _zip_dir
+from taskgenie.web.server import WebApp, _list_files
 from tests.helpers import ThreadEvent, quiet_console
 from tests.test_review_full1 import _team
 from tests.test_review_rt4 import ScriptLLM, _install, reply, tc
@@ -347,15 +347,19 @@ def test_links_arent_followed_out_of_the_workspace() -> None:
         assert names == ["real.txt"], names
         files, _, _ = _list_files(base)
         assert [f["path"] for f in files] == ["real.txt"], files
+        import io
         import zipfile
 
-        archive = _zip_dir(base)  # a file (streamed, then deleted)
-        try:
-            with zipfile.ZipFile(archive) as zf:
-                zipped = zf.namelist()
-        finally:
-            archive.unlink()
+        out = io.BytesIO()
+        work.zip_workspace(base, None, out)  # what the export streams
+        zipped = zipfile.ZipFile(io.BytesIO(out.getvalue())).namelist()
         assert all("secret" not in n for n in zipped), zipped
+        # And of a folder in it (release/) swapped for a link: not followed.
+        try:
+            work.zip_workspace(base, None, io.BytesIO(), only="linked")
+            raise AssertionError("zipped a linked folder")
+        except FileNotFoundError:
+            pass
     finally:
         link.unlink()
     print("[links_arent_followed_out_of_the_workspace] OK")

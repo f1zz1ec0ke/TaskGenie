@@ -283,6 +283,25 @@ class Smoke:
                 "links => links.map(a => a.getAttribute('download'))"
             )
             assert named and all(n == "" for n in named), named
+            # One that can't be had says why, instead of saving the error.
+            downloads: list[object] = []
+
+            def saw(d: object) -> None:
+                downloads.append(d)
+
+            page.on("download", saw)
+            errors_before = len(self.console_errors)
+            Path(root, "shot.png").unlink()
+            page.locator(".preview a.btn", has_text="Download").click()
+            expect(page.locator(".toast", has_text="Can't download")).to_be_visible(
+                timeout=5_000
+            )
+            assert not downloads, "an error was saved as a file"
+            page.remove_listener("download", saw)
+            # (The browser logs the check's 404, and the preview's: expected.)
+            self.console_errors[errors_before:] = [
+                m for m in self.console_errors[errors_before:] if "404" not in m
+            ]
             page.locator("button.tab", has_text="Report").click()
             expect(page.locator(".report table")).to_be_visible()
 
