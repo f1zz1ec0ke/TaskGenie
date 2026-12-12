@@ -266,6 +266,23 @@ class Smoke:
             )
             page.locator(".preview .file-image").click()
             expect(page.locator(".preview .file-image.full")).to_be_visible()
+            # Downloads arrive under their own names, as what they are.
+            with page.expect_download() as got:
+                page.locator(".preview a.btn", has_text="Download").click()
+            one = got.value
+            assert one.suggested_filename == "shot.png", one.suggested_filename
+            assert Path(one.path()).read_bytes() == _png(64, 48), "the file differs"
+            with page.expect_download() as got:
+                page.locator(".files-head a.btn").click()
+            whole = got.value
+            assert whole.suggested_filename.endswith(".zip"), whole.suggested_filename
+            assert Path(whole.path()).read_bytes()[:2] == b"PK", "not a zip"
+            # A bare `download` in htm is download="true": Chromium takes the
+            # server's name, Firefox and Safari save the file as "true".
+            named = page.locator("a[download]").evaluate_all(
+                "links => links.map(a => a.getAttribute('download'))"
+            )
+            assert named and all(n == "" for n in named), named
             page.locator("button.tab", has_text="Report").click()
             expect(page.locator(".report table")).to_be_visible()
 
