@@ -153,6 +153,7 @@ def test_classify() -> None:
         "[tool_args_error] Invalid arguments for x: boom. You sent: {": "bad_args_json",
         "[tool_args_error] x: missing `y`. Call it again": "bad_args_schema",
         "[unknown_tool] x is not one of your tools.": "unknown_tool",
+        "[paused] The session was paused during this search, so": "paused",
         "[tool_error] OSError: boom": "tool_exception",
         "ERROR: refused -- workspace/a exists and you haven't seen this version": "overwrite_unseen",
         "ERROR: refused to follow symlink at 'a'": "path_unsafe",

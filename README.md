@@ -35,7 +35,7 @@ the hood.
 - **Web UI** -- Chat, live org chart, per-agent live generation (including the model's "thinking"), activity, history, files with who-wrote-what, stats, a Story Mode narrator in ten voices (or two taking turns, as a commentary duo), replay of past sessions. Works on a phone.
 - **Leads talk to each other** -- Any manager messages any other lead directly (a `directory` says who owns what): the CEO isn't everyone's relay.
 - **Steer any agent** -- Message an agent, pause it, or fire it (its manager is told).
-- **Pause a whole session** -- Every agent finishes the turn it's in (the reply it's writing, the code it's running), then holds; it's saved once they all have. Resume goes on from there, and a Stop then loses nothing in progress. Paused, stopped and resumed (say, around an update), the session picks up in place: agents that were working carry on, those waiting on their team wait again, and nobody has to be woken or re-assigned.
+- **Pause a whole session** -- Every agent finishes the turn it's in (the reply it's writing, the code it's running; a search is stopped, and made again after), then holds; it's saved once they all have. Resume goes on from there, and a Stop then loses nothing in progress. Paused, stopped and resumed (say, around an update), the session picks up in place: agents that were working carry on, those waiting on their team wait again, and nobody has to be woken or re-assigned.
 - **Blockers + questions** -- Agents `report_blocker` up the chain; only the CEO asks you (`ask_user`).
 - **MCP tools** -- Drop a `mcp.json` and workers get external tools automatically.
 
@@ -313,6 +313,7 @@ full list with comments. Key vars:
 | `TASKGENIE_CTX_WINDOW` | `128000` | Context window per agent (tokens): set it to your server's |
 | `TASKGENIE_COMPACT_AT_PCT` | `0.8` | Agents compact themselves at this fraction of the window |
 | `TASKGENIE_WORKSPACE_VERSIONS` | `true` | Keep the workspace's history: TaskGenie commits it (git, in its data dir, never the workspace's own `.git`) each time a worker finishes a task, each file under the agent that changed it (its tools' writes, or the code it was running then); agents read it with `workspace_history` / `workspace_diff` and put files back with `restore_workspace` |
+| `TASKGENIE_SEARCH_CACHE_MB` | `512` | Memory for the files `search_workspace` has read (compressed, all sessions together), so a search of a big project only reads what changed. `0` = read everything every time |
 | `TASKGENIE_AUTOSAVE_SECONDS` | `30` | Save this often while a session runs, when something changed -- during turns and while the CEO waits on you (`0` = only between turns) |
 | `TASKGENIE_EXEC_TIMEOUT` | `600` | Seconds a worker's `exec_code` / `exec_workspace` may run (a test harness of 25 minutes: `1800`). Waiting for a free runner (`TASKGENIE_EXEC_CONCURRENCY`) doesn't count; a long run holds one of those the whole time |
 | `TASKGENIE_JOB_MAX_SECONDS` | `14400` | Longest a background job (`start_job`: a dev server, a database, a long test run that keeps going between snippets) lives: it is stopped then. Jobs also end when their agent's run does, on a pause, a stop and at shutdown |

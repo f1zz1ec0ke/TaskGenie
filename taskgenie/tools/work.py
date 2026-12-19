@@ -1670,7 +1670,11 @@ async def _list_workspace(agent: Any, args: dict[str, Any]) -> str:
     depth = max(1, int(depth)) if depth is not None else None
     # In a thread: a workspace with tens of thousands of files (say after
     # an `npm install` in it) takes seconds to walk.
-    return await asyncio.to_thread(_workspace_listing, base, folder, depth)
+    return await _unless_paused(
+        agent,
+        "listing",
+        lambda stopped: _workspace_listing(base, folder, depth, stopped),
+    )
 
 
 def _workspace_folder(base: Path, rel: Any) -> Path | str:
@@ -1729,7 +1733,8 @@ async def _workspace_history(agent: Any, args: dict[str, Any]) -> str:
         out = await asyncio.to_thread(versions.history, rel, args.get("limit") or 20)
     except (ValueError, RuntimeError) as e:
         return f"ERROR: {e}"
-    return out or "No commits yet" + (f" touching {rel}" if rel else "") + "."
+    none = "No commits yet" + (f" touching {rel}" if rel else "") + "."
+    return versions.warning() + (out or none)
 
 
 async def _workspace_diff(agent: Any, args: dict[str, Any]) -> str:
@@ -1810,47 +1815,154 @@ async def _search_workspace(agent: Any, args: dict[str, Any]) -> str:
         return f"ERROR: bad regex ({e}): fix it, or search plain text (regex: false)"
     limit = max(1, min(int(args.get("max_matches") or 50), _SEARCH_MAX_MATCHES))
     where = str(args.get("path") or "").strip().strip("/")
-    return await asyncio.to_thread(_search_io, base, where, rx, limit)
+    return await _unless_paused(
+        agent, "search", lambda stopped: _search_io(base, where, rx, limit, stopped)
+    )
 
 
-def _search_io(base: Path, where: str, rx: re.Pattern[str], limit: int) -> str:
-    target: Path | str
-    files: list[Path]
-    if where and not where.endswith("/") and _is_workspace_file(base, where):
-        target, files = base / where, [_safe_path(str(base), where, "workspace")]
-    else:
-        target = _workspace_folder(base, where)
-        if isinstance(target, str):
-            return target
-        files = list(walk_files(target, skip_dirs=_UNLISTED_DIRS))
-    shown: list[str] = []
-    total = in_files = 0
-    for p in files:
-        if p.name.endswith((".tg-edit-tmp", ".tg-tmp")):
-            continue
-        try:
-            data, _st = _read_bytes_safe(p, base, _SEARCH_MAX_FILE)
-        except OSError:
-            continue  # a link, a hardlink, too big, gone meanwhile
-        if b"\0" in data[:8192]:
-            continue
-        text = data.decode("utf-8", errors="replace")
-        hit = False
-        for n, line in enumerate(text.splitlines(), 1):
+# A pause lets a search or listing that's nearly done finish.
+_PAUSE_GRACE_SECONDS = 2.0
+
+
+async def _unless_paused(
+    agent: Any, what: str, run: Callable[[Callable[[], bool]], str]
+) -> str:
+    """`run(stopped)` in a thread, given up when the agent's session is
+    paused (a search of a big project took minutes, and the pause waited for
+    it) or its run ends. Only for what changes nothing: the agent is told to
+    call it again."""
+    began = time.monotonic()
+    over = threading.Event()
+    holding = getattr(agent, "_holding_here", None)
+
+    def stopped() -> bool:
+        return over.is_set() or (
+            holding is not None
+            and holding()
+            and time.monotonic() - began > _PAUSE_GRACE_SECONDS
+        )
+
+    try:
+        return await asyncio.to_thread(run, stopped)
+    except wsindex.StoppedError:
+        return (
+            f"[paused] The session was paused during this {what}, so it was stopped "
+            "part-way and has no result. Nothing was changed: make the same call again."
+        )
+    finally:
+        over.set()  # (cancelled: the thread stops too)
+
+
+def _needles(pattern: str, flags: int) -> list[str] | None:
+    """Texts one of which is in every line `pattern` (a regex) matches, or
+    None if there's no telling: most files are ruled out by looking for
+    those, at memory speed, before any line is matched."""
+    from re import _constants as ops  # type: ignore[attr-defined]
+    from re import _parser  # type: ignore[attr-defined]
+
+    def needed(items: Any) -> list[str] | None:
+        options: list[list[str]] = []
+        run = ""
+        for op, value in items:
+            if op is ops.LITERAL:
+                run += chr(value)
+                continue
+            if run:
+                options.append([run])
+                run = ""
+            inner: list[str] | None = None
+            if op is ops.SUBPATTERN and not value[1] and not value[2]:
+                inner = needed(value[3])
+            elif op is ops.BRANCH:
+                each = [needed(branch) for branch in value[1]]
+                if all(each):
+                    inner = [text for one in each for text in one or []]
+            elif op in (ops.MAX_REPEAT, ops.MIN_REPEAT) and value[0] >= 1:
+                inner = needed(value[2])
+            if inner:
+                options.append(inner)
+        if run:
+            options.append([run])
+        return max(options, key=lambda o: min(map(len, o)), default=None)
+
+    try:
+        return needed(_parser.parse(pattern, flags))
+    except (re.error, RecursionError):
+        return None
+
+
+def _line_finder(
+    rx: re.Pattern[str], limit: int
+) -> Callable[[str, bytes], tuple[int, list[str]] | None]:
+    """What a search does with a file's bytes: (matching lines, the first
+    `limit` of them as `path:line: text`), or None."""
+    fold = bool(rx.flags & re.IGNORECASE)
+    texts = _needles(rx.pattern, rx.flags & re.IGNORECASE)
+    needles: list[bytes] | None = None
+    # (U+FFFD stands for bytes that aren't UTF-8: not found as its own. And
+    # beyond ASCII, upper and lower case aren't a matter of bytes.)
+    if texts and not any("\ufffd" in t or (fold and not t.isascii()) for t in texts):
+        needles = [
+            (t.lower() if fold else t).encode("utf-8", "surrogatepass") for t in texts
+        ]
+
+    def look(rel: str, data: bytes) -> tuple[int, list[str]] | None:
+        if needles is not None and (not fold or data.isascii()):
+            there = data.lower() if fold else data
+            if not any(n in there for n in needles):
+                return None
+        total = 0
+        shown: list[str] = []
+        for n, line in enumerate(
+            data.decode("utf-8", errors="replace").splitlines(), 1
+        ):
             m = rx.search(line)
             if m is None:
                 continue
             total += 1
-            hit = True
             if len(shown) < limit:
-                rel = p.relative_to(base).as_posix()
                 shown.append(f"{rel}:{n}: {_clip_line(line, m)}")
-        in_files += hit
-    if not total:
+        return (total, shown) if total else None
+
+    return look
+
+
+def _search_io(
+    base: Path,
+    where: str,
+    rx: re.Pattern[str],
+    limit: int,
+    stopped: Callable[[], bool] = lambda: False,
+) -> str:
+    look = _line_finder(rx, limit)
+    found: list[tuple[int, list[str]]]
+    if where and not where.endswith("/") and _is_workspace_file(base, where):
+        p = _safe_path(str(base), where, "workspace")
+        try:
+            data, _st = _read_bytes_safe(p, base, _SEARCH_MAX_FILE)
+        except OSError:
+            data = b"\0"  # a hardlink, too big, gone meanwhile
+        one = (
+            None
+            if b"\0" in data[:8192]
+            else look(p.relative_to(base.resolve()).as_posix(), data)
+        )
+        found = [one] if one else []
+    else:
+        target = _workspace_folder(base, where)
+        if isinstance(target, str):
+            return target
+        start = target.relative_to(base if target == base else base.resolve()).parts
+        found = wsindex.search(
+            base, wsindex.snapshot(base, start, stopped), look, stopped
+        )
+    if not found:
         return (
             f"No matches for {rx.pattern!r}" + (f" in {where}" if where else "") + "."
         )
-    head = f"{total:,} matching line(s) in {in_files:,} file(s)"
+    total = sum(n for n, _lines in found)
+    shown = [line for _n, lines in found for line in lines][:limit]
+    head = f"{total:,} matching line(s) in {len(found):,} file(s)"
     if total > len(shown):
         head += f" (the first {len(shown)}; narrow `path` or the pattern for the rest)"
     return head + ":\n" + "\n".join(shown)
@@ -1981,6 +2093,8 @@ _UNLISTED_DIRS = frozenset(
         ".gradle",
     }
 )
+# TaskGenie's temp files (replace_safe): left only by a kill mid-write.
+_TEMP_SUFFIXES = (".tg-edit-tmp", ".tg-tmp")
 # Most files a listing shows; the rest are counted. Per directory too, so
 # one folder of thousands (data, generated files) can't hide the others.
 _LIST_MAX_FILES = 2000
@@ -1988,78 +2102,47 @@ _LIST_DIR_FILES = 200
 
 
 def _workspace_listing(
-    base: Path, start: Path | None = None, depth: int | None = None
+    base: Path,
+    start: Path | None = None,
+    depth: int | None = None,
+    stopped: Callable[[], bool] = lambda: False,
 ) -> str:
     """The files under `start` (the workspace root by default); with
     `depth`, folders deeper than that many levels below it are summed up
     (their file count and size) instead of listed."""
     start = start or base
+    below = start.relative_to(base if start == base else base.resolve()).parts
     entries: list[tuple[str, str]] = []  # (relative_path, annotation)
+    # Links are shown, not followed: a planted one is visible rather than
+    # blending in as a file, and can't confirm its target is readable.
     symlinks: list[tuple[str, str]] = []
     skipped_dirs: list[str] = []
     folded: dict[str, list[int]] = {}  # a folder past `depth` -> [files, bytes]
     more = 0
-    for root, dirs, files, _fd in os.fwalk(start, follow_symlinks=False):
-        here = Path(root)
-        level = len(here.relative_to(start).parts)
-        keep = []
-        for d in sorted(dirs):
-            full = here / d
-            if is_link(full):
-                symlinks.append(
-                    (str(full.relative_to(base)), "(linked directory, not followed)")
-                )
-            elif d in _UNLISTED_DIRS:
-                skipped_dirs.append(str(full.relative_to(base)))
-            else:
-                keep.append(d)
-        dirs[:] = keep
-        in_dir = 0
-        dir_more = 0
-        for name in sorted(files):
-            # TaskGenie's temp files (replace_safe): left only by a kill
-            # mid-write.
-            if name.endswith((".tg-edit-tmp", ".tg-tmp")):
-                continue
-            p = here / name
-            rel = p.relative_to(base)
-            # lstat avoids following symlinks; surface them explicitly so a
-            # planted link is visible rather than blending in as a regular
-            # file. Also recon-resistant -- the agent can't use list_workspace
-            # to confirm a planted symlink's target is readable.
-            try:
-                st = p.lstat()
-            except OSError:
-                continue
-            if is_link(p):
-                try:
-                    target = os.readlink(str(p))
-                except OSError:
-                    target = "?"
-                symlinks.append((str(rel), f"→ {target}"))
-                continue
-            if stat.S_ISREG(st.st_mode) and depth is not None and level >= depth:
-                key = str(
-                    Path(
-                        *here.relative_to(base).parts[
-                            : len(start.relative_to(base).parts) + depth
-                        ]
-                    )
-                )
+    for parts, here in wsindex.snapshot(base, below, stopped).walk():
+        level = len(parts) - len(below)
+        for name, (to_folder, target) in sorted(here.links.items()):
+            note = "(linked directory, not followed)" if to_folder else f"→ {target}"
+            symlinks.append((str(Path(*parts, name)), note))
+        skipped_dirs.extend(str(Path(*parts, d)) for d in sorted(here.skipped))
+        if depth is not None and level >= depth:
+            if here.files:
+                key = str(Path(*parts[: len(below) + depth]))
                 counts = folded.setdefault(key, [0, 0])
-                counts[0] += 1
-                counts[1] += st.st_size
-            elif stat.S_ISREG(st.st_mode):
-                if len(entries) >= _LIST_MAX_FILES:
-                    more += 1
-                elif in_dir >= _LIST_DIR_FILES:
-                    dir_more += 1
-                else:
-                    in_dir += 1
-                    entries.append((str(rel), f"{st.st_size} bytes"))
-            # Sockets / pipes / etc. are ignored for the listing.
+                counts[0] += len(here.files)
+                counts[1] += sum(st.size for st in here.files.values())
+            continue
+        in_dir = dir_more = 0
+        for name, st in sorted(here.files.items()):
+            if len(entries) >= _LIST_MAX_FILES:
+                more += 1
+            elif in_dir >= _LIST_DIR_FILES:
+                dir_more += 1
+            else:
+                in_dir += 1
+                entries.append((str(Path(*parts, name)), f"{st.size} bytes"))
         if dir_more:
-            where = str(here.relative_to(base)) if here != base else "."
+            where = str(Path(*parts)) if parts else "."
             entries.append((f"{where}{os.sep}...", f"and {dir_more:,} more files here"))
     for folder, (count, size) in folded.items():
         entries.append((f"{folder}{os.sep}", f"{count:,} files, {size:,} bytes"))
@@ -2954,3 +3037,7 @@ register_builtin_work_tools()
 # Background jobs (start_job ...): register themselves; they build on this
 # module, so they're imported last.
 from taskgenie.tools import jobs as _jobs  # noqa: E402,F401
+
+# The scan and contents search_workspace / list_workspace share (it builds on
+# this module too).
+from taskgenie.tools import wsindex  # noqa: E402

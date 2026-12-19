@@ -711,6 +711,11 @@ class SessionRunner:
         # a paused session's agents were (`paused_runs`), so it isn't saved
         # as that.
         self._stopping = False
+        if ceo.org.versions is not None:
+            ceo.org.versions.on_trouble = self._history_trouble
+
+    def _history_trouble(self, text: str, failing: bool) -> None:
+        self.notice(text, "warn" if failing else "info")
 
     # -- publishing ----------------------------------------------------------
 

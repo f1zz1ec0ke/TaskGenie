@@ -26,7 +26,17 @@ background job) as a time span (`code_started`), and a file whose time
 falls in one agent's span is that agent's. Spans of several agents' code
 overlapping: the one whose code names the file, or a commit of TaskGenie's
 naming them all. What nothing accounts for (changes while TaskGenie was
-down) is TaskGenie's. (A music run rendered every stem with snippets: the
+down) is TaskGenie's.
+
+Whoever commits holds the repository's writer lock, which the kernel lets go
+of when its process dies. A git killed half-way (TaskGenie restarted) leaves
+its own lock files, and refuses to work while they're there -- one project's
+history stood still for nine days on an empty `index.lock`. With the writer
+lock held nobody else's git is writing, so such a file is a dead one's: it's
+removed. Commits that fail are said so: to the user (`on_trouble`) and in
+what the agents' history tools answer.
+
+(A music run rendered every stem with snippets: the
 first worker to finish was committed as the author of 152 files others
 wrote.)
 """
@@ -34,6 +44,9 @@ wrote.)
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import errno
+import fcntl
 import hashlib
 import logging
 import os
@@ -44,6 +57,7 @@ import subprocess
 import threading
 import time
 import uuid
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -82,6 +96,12 @@ _MAX_OUTPUT = 60_000
 # A file's time against a run's span: this much either way (timestamps on a
 # shared folder are coarse; the folder's clock is measured, see _clock_skew).
 _SLACK = 2.0
+# What one `git add` takes on: so many files and bytes, well inside
+# _GIT_TIMEOUT (a first commit can be tens of GB of traces).
+_ADD_FILES = 200
+_ADD_BYTES = 1024 * 1024 * 1024
+# Spans of code kept while nothing can be committed.
+_RUNS_KEPT = 5000
 # Of a run's code, what's kept to tell which run wrote a file.
 _CODE_KEPT = 200_000
 # One commit at a time per repository, across sessions (two can share a
@@ -140,6 +160,10 @@ class WorkspaceVersions:
         self._who = threading.Lock()
         # When the last commit looked (a deletion has no time of its own).
         self._looked = time.time()
+        # Commits failing: (since when, why), and who's told when that starts
+        # and ends (on the session's loop).
+        self.trouble: tuple[float, str] | None = None
+        self.on_trouble: Callable[[str, bool], None] | None = None
 
     @classmethod
     def open(cls, work_tree: Path) -> WorkspaceVersions | None:
@@ -157,8 +181,16 @@ class WorkspaceVersions:
 
     # -- git ---------------------------------------------------------------
 
-    def git(self, *args: str, check: bool = True, timeout: float = _GIT_TIMEOUT) -> str:
-        """Run git on this repository (in a thread: it blocks)."""
+    def git(
+        self,
+        *args: str,
+        check: bool = True,
+        timeout: float = _GIT_TIMEOUT,
+        writing: bool = False,
+    ) -> str:
+        """Run git on this repository (in a thread: it blocks). Unless
+        `writing` (with the writer lock), it takes no lock of its own: a
+        `git diff` would write the index it refreshed."""
         home = self.git_dir / "home"
         home.mkdir(parents=True, exist_ok=True)
         env = {
@@ -167,6 +199,7 @@ class WorkspaceVersions:
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_TERMINAL_PROMPT": "0",
+            "GIT_OPTIONAL_LOCKS": "1" if writing else "0",
             "LC_ALL": "C",
         }
         cmd = [
@@ -223,9 +256,58 @@ class WorkspaceVersions:
         restore keeps the file as it is first). (In a thread.)"""
         self._commit_batch([])
 
+    @contextlib.contextmanager
+    def _writer(self) -> Iterator[None]:
+        """Be the one process writing to the repository (see the module
+        docstring), with what a killed git left cleared away."""
+        fd = os.open(
+            self.git_dir / "taskgenie-writer",
+            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC,
+            0o600,
+        )
+        try:
+            deadline = time.monotonic() + _GIT_TIMEOUT
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as e:
+                    if e.errno not in (errno.EAGAIN, errno.EACCES):
+                        raise
+                    if time.monotonic() > deadline:
+                        raise RuntimeError(
+                            "another TaskGenie is writing to this history"
+                        ) from None
+                    time.sleep(0.2)
+            for left in (
+                *self.git_dir.glob("*.lock"),
+                *(self.git_dir / "refs").rglob("*.lock"),
+            ):
+                with contextlib.suppress(FileNotFoundError):
+                    age = time.time() - left.stat().st_mtime
+                    left.unlink()
+                    logger.warning(
+                        "workspace history: removed %s, left %.0f s ago by a git "
+                        "that was killed",
+                        left,
+                        age,
+                    )
+            yield
+        finally:
+            os.close(fd)  # (lets go of the lock)
+
     def _status(self) -> list[tuple[str, bool]]:
         """Paths that differ from HEAD, each with whether it's gone."""
-        out = self.git("status", "--porcelain=v1", "-z", "--untracked-files=all")
+        # (A commit cut off after its `add` left files staged: the next
+        # author's commit would take them along.)
+        if self.git("rev-parse", "--verify", "--quiet", "HEAD", check=False).strip():
+            if self._staged():
+                self.git("reset", "--quiet", writing=True)
+        elif self.git("ls-files", "-z"):
+            self.git("read-tree", "--empty", writing=True)
+        out = self.git(
+            "status", "--porcelain=v1", "-z", "--untracked-files=all", writing=True
+        )
         parts = out.split("\0")
         changed: list[tuple[str, bool]] = []
         i = 0
@@ -317,7 +399,7 @@ class WorkspaceVersions:
     def _commit_batch(self, batch: list[tuple[str, str, str, frozenset[str]]]) -> None:
         """Commit what changed, each file under the agent that changed it
         (see the module docstring), one commit per author. (In a thread.)"""
-        with self._lock:
+        with self._lock, self._writer():
             now = time.time()
             changed = self._status()
             if not changed:
@@ -377,15 +459,48 @@ class WorkspaceVersions:
     def _commit_paths(
         self, name: str, email: str, message: str, paths: list[str]
     ) -> None:
-        for i in range(0, len(paths), 200):
-            self.git("--literal-pathspecs", "add", "--all", "--", *paths[i : i + 200])
-        if not self.git("status", "--porcelain", "--untracked-files=no").strip():
+        chunk: list[str] = []
+        size = 0
+        for path in paths:
+            chunk.append(path)
+            with contextlib.suppress(OSError):
+                size += os.lstat(self.work_tree / path).st_size
+            if len(chunk) >= _ADD_FILES or size >= _ADD_BYTES:
+                self._add(chunk)
+                chunk, size = [], 0
+        if chunk:
+            self._add(chunk)
+        if not self._staged():
             return
-        self.git(
+        # What `git commit` does, without its look at every file of the work
+        # tree first (minutes per author on a big shared folder).
+        head = self.git("rev-parse", "--verify", "--quiet", "HEAD", check=False).strip()
+        tree = self.git("write-tree", writing=True).strip()
+        commit = self.git(
             "-c", f"user.name={name}",
             "-c", f"user.email={email}@taskgenie",
-            "commit", "--quiet", "--no-verify", "-m", message,
-        )  # fmt: skip
+            "commit-tree", tree, *(("-p", head) if head else ()), "-m", message,
+            writing=True,
+        ).strip()  # fmt: skip
+        self.git("update-ref", "HEAD", commit, writing=True)
+
+    def _staged(self) -> bool:
+        """Whether the index differs from HEAD (no look at the work tree)."""
+        if not self.git(
+            "rev-parse", "--verify", "--quiet", "HEAD", check=False
+        ).strip():
+            return bool(self.git("ls-files", "-z"))
+        return bool(self.git("diff", "--cached", "--name-only", "-z", "--no-renames"))
+
+    def _add(self, paths: list[str]) -> None:
+        add = ("--literal-pathspecs", "add", "--all", "--")
+        try:
+            self.git(*add, *paths, writing=True)
+        except RuntimeError as e:
+            if "did not match any files" not in str(e):
+                raise
+            for path in paths:  # (one was deleted since the look: not the rest)
+                self.git(*add, path, check=False, writing=True)
 
     # -- who changed what -------------------------------------------------------
 
@@ -414,6 +529,7 @@ class WorkspaceVersions:
         )
         with self._who:
             self._runs.append(run)
+            del self._runs[:-_RUNS_KEPT]
         return run
 
     # -- the committer ---------------------------------------------------------
@@ -446,6 +562,29 @@ class WorkspaceVersions:
                 await asyncio.to_thread(self._commit_batch, batch)
             except (OSError, subprocess.SubprocessError, RuntimeError) as e:
                 logger.warning("workspace commit failed: %s", e)
+                new = self.trouble is None
+                self.trouble = (self.trouble or (time.time(), ""))[0], str(e)[:300]
+                if new and self.on_trouble is not None:
+                    self.on_trouble(
+                        "The workspace's history isn't being recorded: a commit "
+                        f"failed ({str(e)[:300]}). It's tried again each time a "
+                        "worker finishes.",
+                        True,
+                    )
+            else:
+                if self.trouble is not None and self.on_trouble is not None:
+                    self.on_trouble("The workspace's history is recorded again.", False)
+                self.trouble = None
+
+    def warning(self) -> str:
+        """What an answer about the history has to say first: "" if nothing."""
+        if self.trouble is None:
+            return ""
+        since = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(self.trouble[0]))
+        return (
+            f"[WARNING: commits have failed since {since}: changes after that are not "
+            "in this history. The user has been told.]\n"
+        )
 
     async def flush(self) -> None:
         """Wait for the commits asked for so far (a session ending)."""

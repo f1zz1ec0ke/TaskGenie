@@ -134,6 +134,8 @@ def classify(content: str) -> str | None:
         if text.startswith("[tool_args_error] Invalid arguments for"):
             return "bad_args_json"
         return "bad_args_schema"
+    if text.startswith("[paused] "):
+        return "paused"
     if text.startswith("[unknown_tool]"):
         return "unknown_tool"
     if text.startswith(("[tool_error]", "[tool_pipeline_error]")):

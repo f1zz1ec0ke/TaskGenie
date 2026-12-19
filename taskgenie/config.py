@@ -179,6 +179,9 @@ class Config:
     # The workspace's history: the harness commits it (git, in the data dir)
     # each time a worker's run ends; agents read and restore from it.
     workspace_versions: bool = _env_bool("TASKGENIE_WORKSPACE_VERSIONS", True)
+    # Memory for the files search_workspace has read (compressed, all
+    # sessions together): a file is read again only once it changed.
+    search_cache_mb: int = _env_int("TASKGENIE_SEARCH_CACHE_MB", 512)
     # The request field that names an agent's conversation (session/agent),
     # for engines that keep a cache per conversation by id ("" = don't send
     # one). Engines that match prompt prefixes (llama.cpp, vLLM) ignore it.
@@ -247,6 +250,10 @@ class Config:
         if self.max_turns_per_agent < 1:
             errors.append(
                 f"max_turns_per_agent must be >= 1, got {self.max_turns_per_agent}"
+            )
+        if self.search_cache_mb < 0:
+            raise ValueError(
+                f"search_cache_mb must be >= 0, got {self.search_cache_mb}"
             )
         if self.max_concurrent_llm < 1:
             errors.append(

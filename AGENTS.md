@@ -56,9 +56,10 @@ Two storage zones per session:
 | `taskgenie/tools/work.py` | Worker tool schemas + dispatchers (read/write/edit/exec on scratch + workspace). File safety: `_safe_path`, `_safe_open` / `_open_dir` (every folder from a trusted root, through no link), `replace_safe`. Snippets: `_run_argv` (the process-wide cap, the scrubbed environment), `_run_confined` (the runner's client: output cap, timeout). |
 | `taskgenie/execd.py` | The runner: the daemon in the runner container (agents' code) and in the mcp container (MCP servers): a Unix socket, one run per connection, its stdio passed as file descriptors. Root in the container, with only SETUID / SETGID / KILL: it refuses connections from its own descendants (runs asking for runs), and runs each run under a `supervise` process (root: a run can't signal it) -- a subreaper, so everything the run starts stays its descendant and is killed when it ends or the client goes -- whose `start` step drops to uid 1000, prepares the home and becomes the run. And the client TaskGenie starts for each (`python -I execd.py run`). Standard library only. |
 | `taskgenie/tools/jobs.py` | Background jobs: `start_job` / `job_status` / `stop_job`. A job is the runner's client (`runner_argv`, like a snippet) kept running in its own process group, its output in a log in scratch, no exec slot. Registry + reaper thread (lifetime, log size); `stop_agent` / `stop_all` are called when an agent's run ends (`Agent.run`), at a pause (`Agent._checkpoint`) and at shutdown. Killing the client ends the run in the runner. |
+| `taskgenie/tools/wsindex.py` | What `search_workspace` and `list_workspace` share: a parallel scan of the workspace (one at a time per folder; calls that arrive meanwhile share the next, so each sees what was written before it) and the text files' contents, compressed, until their stat changes (`TASKGENIE_SEARCH_CACHE_MB`). Every wait checks the caller's `stopped()`. |
 | `Dockerfile`, `compose.yaml` | All of TaskGenie in a container. |
 | `taskgenie/tools/management.py` | Manager + CEO tool schemas (hire/assign/await/review/rehire/fire/ask_user/complete/...). Dispatched directly by `Agent._execute_tool`. |
-| `taskgenie/versions.py` | The workspace's history: `WorkspaceVersions` (git whose git dir is in TaskGenie's data dir, the workspace only its work tree), a background committer per project fed when a worker's run ends (`Agent.run`), and what `workspace_history` / `workspace_diff` / `restore_workspace` read. Each changed file is committed under the agent that changed it, whoever's run ended: tool writes are noted with their time (`note_write`, from `work._record_written`), agents' code as time spans (`code_started`: snippets in `_run_subprocess`, jobs while they run); a file's time in one agent's span is that agent's, overlapping spans go to the code that names the file, else to a TaskGenie commit naming them all. The folder's clock is measured against TaskGenie's each commit. |
+| `taskgenie/versions.py` | The workspace's history: `WorkspaceVersions` (git whose git dir is in TaskGenie's data dir, the workspace only its work tree), a background committer per project fed when a worker's run ends (`Agent.run`), and what `workspace_history` / `workspace_diff` / `restore_workspace` read. Each changed file is committed under the agent that changed it, whoever's run ended: tool writes are noted with their time (`note_write`, from `work._record_written`), agents' code as time spans (`code_started`: snippets in `_run_subprocess`, jobs while they run); a file's time in one agent's span is that agent's, overlapping spans go to the code that names the file, else to a TaskGenie commit naming them all. The folder's clock is measured against TaskGenie's each commit. Commits are made with the repository's writer lock (`_writer`, a flock): with it held, a `*.lock` of git's is a killed git's, and is removed; any git that writes passes `writing=True`, under it. Failing commits are told to the user (`on_trouble`) and in `workspace_history`. |
 | `taskgenie/tools/registry.py` | Tool registration, signature hashing for resume-time diff. |
 
 ## Conventions you MUST keep
@@ -163,6 +164,12 @@ Two storage zones per session:
   until the wait ends. A wait that returns early must leave its unfinished
   work resumable (`await_results` doesn't mark `still_running` handles
   delivered). Mail is read only at the turn boundary (`_deliver_mail`).
+
+- **A pause doesn't wait for a slow read.** A tool that only reads but can
+  take long on a big workspace runs through `work._unless_paused`, whose
+  `stopped()` it checks as it goes: paused, it gives up with a `[paused]`
+  reply that says to make the same call again. Never for a tool that
+  changes anything.
 
 - **One run per agent, claimed when it's scheduled.** Start an
   agent's run only through a task registered with `_own_run`, and check
