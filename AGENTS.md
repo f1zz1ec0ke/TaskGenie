@@ -243,7 +243,7 @@ Two storage zones per session:
 - **Overwrites only of a version seen.** `write_workspace` /
   `copy_to_workspace` replace an existing file whole only if this agent's
   `workspace_stamps` has its current (mtime, size) -- it read it
-  (`read_workspace`, `file_info`) or wrote it. A read result starts with a
+  (`read_workspace`, `file_info`, `copy_from_workspace`) or wrote it. A read result starts with a
   line naming the version (bytes, lines, sha256, mtime).
 
 - **Workspace writes hold the file's lock.** A tool that reads, changes

@@ -407,9 +407,10 @@ _FILE_INFO_SCHEMA = {
             "Identify workspace files without reading them: bytes, lines, md5, sha256 "
             "and modified time of each -- or, for a folder, every file in it with its "
             "sha256 and one digest of the whole folder (to check a tree didn't change "
-            'between two moments). Use it to verify a gate or a claim ("the file is '
-            '650220ed...") directly, instead of asking someone to run md5sum. Instant '
-            "and free."
+            "between two moments; a file it couldn't read is named: the digest doesn't "
+            'cover that one). Use it to verify a gate or a claim ("the file is '
+            '650220ed...") directly, instead of asking someone to run md5sum. Files of '
+            "any size; a big folder takes a while (every byte is read)."
         ),
         "parameters": {
             "type": "object",
@@ -535,10 +536,12 @@ _COPY_TO_WORKSPACE_SCHEMA = {
             "  - 'create' (DEFAULT): FAILS if workspace/<dest_workspace_path> already "
             "exists. Catches accidental clobbers. If you genuinely intend to replace, "
             "retry with mode='overwrite'.\n"
-            "  - 'overwrite': replaces the workspace file. If you previously "
-            "read_workspace'd the destination, the response carries the same "
-            "lost-update warning write_workspace emits -- read-then-overwrite is the "
-            "anti-pattern. Use `edit_workspace` for surgical changes."
+            "  - 'overwrite': replaces the workspace file -- only a version you have "
+            "seen: you took it with `copy_from_workspace`, read it (`read_workspace` or "
+            "`file_info`) or wrote it, and nobody changed it since. Otherwise it's "
+            "refused ('you haven't seen this version'): look at it as it is now, bring "
+            "what changed into your copy, then overwrite. Use `edit_workspace` for "
+            "surgical changes."
         ),
         "parameters": {
             "type": "object",
@@ -573,9 +576,9 @@ _COPY_FROM_WORKSPACE_SCHEMA = {
             "a file as exec_code input) without going through `read_workspace` -> "
             "`write_file` -- bytes stay off the LLM context.\n\n"
             "Always replaces the scratch destination if it exists (your scratch is "
-            "private, no clobber-warning needed). Records the source path the same way "
-            "`read_workspace` does, so a later `copy_to_workspace(..., mode='overwrite')` "
-            "back to the same workspace path still surfaces the lost-update warning."
+            "private). Counts as having seen the file: change your copy, then "
+            "`copy_to_workspace(..., mode='overwrite')` puts it back -- unless someone "
+            "changed the workspace's file meanwhile, which refuses it."
         ),
         "parameters": {
             "type": "object",
@@ -961,15 +964,17 @@ def _write_text_safe(p: Path, base: Path, content: str, mode: str) -> None:
     else:
         raise ValueError(f"unknown write mode: {mode!r}")
 
+    # (Before there's a file: text that can't be encoded -- half an emoji --
+    # left an empty one, and the retry was told it exists.)
+    data = content.encode("utf-8")
     if mode == "overwrite":
         # Replaced whole (like an edit), never truncated in place: a snippet
         # read half a file meanwhile, and a write that failed (a full disk)
         # had already lost the old one. Its mode kept.
-        replace_safe(p, base, content.encode("utf-8"), _existing_mode(p, base))
+        replace_safe(p, base, data, _existing_mode(p, base))
         return
     fd = _safe_open(p, base, flags)
     try:
-        data = content.encode("utf-8")
         view = memoryview(data)
         while view:
             n = os.write(fd, view)
@@ -1181,6 +1186,7 @@ def _normalize_workspace_path(p: str) -> str:
     return os.path.normpath(p)
 
 
+@_workspace_paths("path")
 async def _read_workspace(agent: Any, args: dict[str, Any]) -> str:
     def read_and_stamp(agent: Any, args: dict[str, Any]) -> tuple[str, bool, Any]:
         text, read = _read_workspace_io(agent, args)
@@ -1388,20 +1394,25 @@ def _agent_read_workspace_paths(agent: Any) -> set[str]:
     return {_normalize_workspace_path(p) for p in explicit}
 
 
+@_workspace_paths("path")
 async def _write_workspace(agent: Any, args: dict[str, Any]) -> str:
-    result, stamp = await asyncio.to_thread(
-        _under_file_lock,
-        _stamped(_write_workspace_io, "wrote"),
-        agent,
-        args,
-        args.get("path"),
+    def write(agent: Any, args: dict[str, Any]) -> tuple[str, Any, bool]:
+        # (Adding to a file it hasn't seen doesn't show it the rest.)
+        seen = args.get("mode") != "append" or _may_replace(agent, args["path"])
+        done = ("wrote", "appended")
+        return *_stamped(_write_workspace_io, done)(agent, args), seen
+
+    result, stamp, seen = await asyncio.to_thread(
+        _under_file_lock, write, agent, args, args.get("path")
     )
-    _record_written(agent, args.get("path"), stamp)
+    _record_written(agent, args.get("path"), stamp, seen=seen)
     return result
 
 
 def _stamped(
-    fn: Callable[[Any, dict[str, Any]], str], done: str, key: str = "path"
+    fn: Callable[[Any, dict[str, Any]], str],
+    done: str | tuple[str, ...],
+    key: str = "path",
 ) -> Callable[[Any, dict[str, Any]], tuple[str, Any]]:
     """`fn`, then -- in the same call, under the file's lock -- the file's
     stamp if it went through (its reply starts with `done`)."""
@@ -1447,10 +1458,14 @@ def _record_seen(agent: Any, rel: Any, stamp: tuple[int, int] | None) -> None:
         stamps[_normalize_workspace_path(rel)] = stamp
 
 
-def _record_written(agent: Any, rel: Any, stamp: tuple[int, int] | None) -> None:
-    """`_record_seen` for a write, which the workspace's history also notes:
-    the file is this agent's (versions.py). (No stamp: it wasn't written.)"""
-    _record_seen(agent, rel, stamp)
+def _record_written(
+    agent: Any, rel: Any, stamp: tuple[int, int] | None, seen: bool = True
+) -> None:
+    """`_record_seen` for a write (not if there's more in the file than the
+    agent has `seen`), which the workspace's history also notes: the file is
+    this agent's (versions.py). (No stamp: it wasn't written.)"""
+    if seen:
+        _record_seen(agent, rel, stamp)
     versions = getattr(getattr(agent, "org", None), "versions", None)
     if stamp is not None and versions is not None and isinstance(rel, str):
         versions.note_write(agent, _normalize_workspace_path(rel))
@@ -1483,6 +1498,18 @@ def _unseen_version(agent: Any, p: Path, norm_path: str, rel: str) -> str | None
         "`edit_workspace`. To replace it whole, `read_workspace` (or `file_info`) it "
         "first, then overwrite."
     )
+
+
+def _may_replace(agent: Any, rel: str) -> bool:
+    """Whether the file at `rel` is new, or a version this agent has seen."""
+    base = getattr(agent, "workspace_dir", None)
+    if not base:
+        return False
+    try:
+        p = _safe_path(str(base), rel, "workspace")
+    except ValueError:
+        return False
+    return _unseen_version(agent, p, _normalize_workspace_path(rel), rel) is None
 
 
 def _write_workspace_io(agent: Any, args: dict[str, Any]) -> str:
@@ -1551,6 +1578,7 @@ def _write_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     return f"ERROR: unknown mode {mode!r}; expected one of create / overwrite / append"
 
 
+@_workspace_paths("path")
 async def _edit_workspace(agent: Any, args: dict[str, Any]) -> str:
     result, stamp = await asyncio.to_thread(
         _under_file_lock,
@@ -1631,6 +1659,9 @@ def _edit_once(
         old = old.replace("\n", "\r\n")
         new = new.replace("\r\n", "\n").replace("\n", "\r\n")
         count = current.count(old)
+    if "\r\n" in current and current.count("\n") == current.count("\r\n"):
+        # (All its lines end that way: so do the new ones.)
+        new = new.replace("\r\n", "\n").replace("\n", "\r\n")
     if count == 0:
         return f"ERROR: old_text not found in {shown}. {stale}"
     if count > 1:
@@ -1701,6 +1732,7 @@ def walk_files(
             yield here / name
 
 
+@_workspace_paths("path")
 async def _list_workspace(agent: Any, args: dict[str, Any]) -> str:
     base = _workspace_or_error(agent)
     if isinstance(base, str):
@@ -2119,6 +2151,7 @@ _INFO_MAX_PATHS = 50
 _INFO_DIR_FILES = 200
 
 
+@_workspace_paths("paths")
 async def _file_info(agent: Any, args: dict[str, Any]) -> str:
     base = _workspace_or_error(agent)
     if isinstance(base, str):
@@ -2128,7 +2161,10 @@ async def _file_info(agent: Any, args: dict[str, Any]) -> str:
         return "ERROR: give the files or folders to identify (`paths`)"
     if len(paths) > _INFO_MAX_PATHS:
         return f"ERROR: at most {_INFO_MAX_PATHS} paths per call"
-    text, seen = await asyncio.to_thread(_file_info_io, base, paths)
+    seen: list[tuple[str, tuple[int, int]]] = []
+    text = await _unless_paused(
+        agent, "file_info", lambda stopped: _file_info_io(base, paths, seen, stopped)
+    )
     # Seen: an overwrite of that exact version is allowed (see _unseen_version).
     for rel, stamp in seen:
         _record_seen(agent, rel, stamp)
@@ -2136,10 +2172,13 @@ async def _file_info(agent: Any, args: dict[str, Any]) -> str:
 
 
 def _file_info_io(
-    base: Path, paths: list[str]
-) -> tuple[str, list[tuple[str, tuple[int, int]]]]:
+    base: Path,
+    paths: list[str],
+    seen: list[tuple[str, tuple[int, int]]],
+    stopped: Callable[[], bool] = lambda: False,
+) -> str:
+    """What `paths` are; the version of each file goes into `seen`."""
     out: list[str] = []
-    seen: list[tuple[str, tuple[int, int]]] = []
     for rel in paths:
         rel = rel.strip().strip("/")
         try:
@@ -2148,56 +2187,102 @@ def _file_info_io(
             out.append(f"{rel}: ERROR: {e}")
             continue
         if p.is_dir() and not is_link(p):
-            out.append(_folder_info(base, rel))
+            out.append(_folder_info(base, rel, stopped))
             continue
+        md5 = hashlib.md5(usedforsecurity=False)
         try:
-            data, st = _read_bytes_safe(p, base, RANGE_MAX_BYTES)
+            digest, size, st, data = _digest_file(p, base, stopped, md5)
         except FileNotFoundError:
             out.append(f"{rel}: no such file or folder")
             continue
         except OSError as e:
             out.append(f"{rel}: {_path_safety_error(rel, e) or e}")
             continue
-        lines = _text_lines(data)
+        lines = _text_lines(data) if data is not None else None
+        what = "too big to count its lines" if data is None else "binary"
         when = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(st.st_mtime))
         out.append(
-            f"{rel}: {len(data):,} bytes"
-            + (f", {lines:,} lines" if lines is not None else ", binary")
-            + f", md5 {hashlib.md5(data, usedforsecurity=False).hexdigest()}, "
-            f"sha256 {_sha(data)}, modified {when} UTC"
+            f"{rel}: {size:,} bytes, "
+            + (f"{lines:,} lines" if lines is not None else what)
+            + f", md5 {md5.hexdigest()}, sha256 {digest}, modified {when} UTC"
         )
         seen.append((rel, (st.st_mtime_ns, st.st_size)))
-    return "\n".join(out), seen
+    return "\n".join(out)
 
 
-def _folder_info(base: Path, rel: str) -> str:
+def _digest_file(
+    p: Path, base: Path, stopped: Callable[[], bool], *also: Any
+) -> tuple[str, int, os.stat_result, bytes | None]:
+    """A file's sha256 (`also`: more digests to feed), its size, its stat as
+    opened, and its bytes (None past RANGE_MAX_BYTES: of any size, it's read a
+    piece at a time)."""
+    sha = hashlib.sha256()
+    size = 0
+    kept: list[bytes] = []
+    fd = _safe_open(p, base, os.O_RDONLY)
+    try:
+        st = os.fstat(fd)
+        while chunk := os.read(fd, 1 << 20):
+            if stopped():
+                raise wsindex.StoppedError
+            size += len(chunk)
+            for digest in (sha, *also):
+                digest.update(chunk)
+            if size <= RANGE_MAX_BYTES:
+                kept.append(chunk)
+            else:
+                kept.clear()
+    finally:
+        os.close(fd)
+    data = b"".join(kept) if size <= RANGE_MAX_BYTES else None
+    return sha.hexdigest(), size, st, data
+
+
+def _folder_info(base: Path, rel: str, stopped: Callable[[], bool]) -> str:
     """Every file in a folder with its sha256, and one digest of them all
-    (paths and contents): the same digest means the same tree."""
+    (paths and contents): the same digest means the same tree -- but for the
+    files it names as not in it."""
     folder = _workspace_folder(base, rel)
     if isinstance(folder, str):
         return f"{rel}/: {folder}"
     tree = hashlib.sha256()
     rows: list[str] = []
-    count = size = 0
+    out: list[str] = []
+    count = total = 0
     for p in walk_files(folder, skip_dirs=_UNLISTED_DIRS):
-        try:
-            data, _st = _read_bytes_safe(p, base, RANGE_MAX_BYTES)
-        except OSError:
-            continue
+        if stopped():
+            raise wsindex.StoppedError
         sub = p.relative_to(folder).as_posix()
-        digest = _sha(data)
-        tree.update(f"{sub}\0{digest}\n".encode())
+        try:
+            digest, size, _st, _data = _digest_file(p, base, stopped)
+        except OSError as e:
+            out.append(f"{_shown_name(sub)} ({_not_read(e)})")
+            continue
+        tree.update(f"{sub}\0{digest}\n".encode("utf-8", "surrogateescape"))
         count += 1
-        size += len(data)
+        total += size
         if len(rows) < _INFO_DIR_FILES:
-            rows.append(f"  {sub}  {len(data):,} bytes  sha256 {digest[:16]}")
+            rows.append(f"  {_shown_name(sub)}  {size:,} bytes  sha256 {digest[:16]}")
     more = f"\n  ... and {count - len(rows):,} more" if count > len(rows) else ""
+    named = ", ".join(out[:_SEARCH_NAMED])
+    if len(out) > _SEARCH_NAMED:
+        named += f", {len(out) - _SEARCH_NAMED:,} more"
     return (
-        f"{rel or '.'}/: {count:,} files, {size:,} bytes, tree sha256 "
+        f"{rel or '.'}/: {count:,} files, {total:,} bytes, tree sha256 "
         f"{tree.hexdigest()} (dependency and cache folders left out)\n"
+        + (f"  NOT READ, so not in that digest: {named}\n" if out else "")
         + "\n".join(rows)
         + more
     )
+
+
+def _not_read(e: OSError) -> str:
+    """Why a file couldn't be opened, in a word or two."""
+    if e.errno == errno.EMLINK:
+        return "a hard link"
+    if e.errno == errno.ELOOP:
+        return "a link"
+    return "not a file" if e.errno in (errno.EINVAL, errno.ENXIO) else e.strerror
 
 
 # Dependency, VCS and cache directories: named in a listing, not walked
@@ -2423,6 +2508,7 @@ def _stream_copy(src_fd: int, dst_fd: int) -> int:
     return total
 
 
+@_workspace_paths("workspace_path")
 async def _copy_to_workspace(agent: Any, args: dict[str, Any]) -> str:
     result, stamp = await asyncio.to_thread(
         _under_file_lock,
@@ -2482,7 +2568,6 @@ def _copy_to_workspace_io(agent: Any, args: dict[str, Any]) -> str:
         refused = _unseen_version(agent, dst, norm_dst, workspace_rel)
         if refused:
             return refused
-    previously_read = False
 
     # Open source first; if it doesn't exist or is a symlink/hardlink we
     # want to fail before we've created the destination.
@@ -2511,7 +2596,7 @@ def _copy_to_workspace_io(agent: Any, args: dict[str, Any]) -> str:
                 if m is not None:
                     return m
                 raise
-            return _copied(total, scratch_rel, workspace_rel, previously_read)
+            return _copied(total, scratch_rel, workspace_rel)
         dst_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         try:
             dst_fd = _safe_open(dst, ws_base, dst_flags)
@@ -2533,43 +2618,37 @@ def _copy_to_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     finally:
         os.close(src_fd)
 
-    return _copied(total, scratch_rel, workspace_rel, previously_read)
+    return _copied(total, scratch_rel, workspace_rel)
 
 
-def _copied(total: int, scratch_rel: str, workspace_rel: str, warn: bool) -> str:
-    msg = (
+def _copied(total: int, scratch_rel: str, workspace_rel: str) -> str:
+    return (
         f"copied {total} bytes from scratch/{scratch_rel} to workspace/{workspace_rel}"
     )
-    if warn:
-        msg += (
-            "\nWARNING: you previously read this workspace file and then "
-            "overwrote it via copy_to_workspace. If you intended to modify "
-            "rather than replace, you may have lost another agent's "
-            "concurrent changes. Use `edit_workspace(old_text, new_text)` "
-            "for read-then-modify cycles."
-        )
-    return msg
 
 
+@_workspace_paths("workspace_path")
 async def _copy_from_workspace(agent: Any, args: dict[str, Any]) -> str:
-    result = await asyncio.to_thread(_copy_from_workspace_io, agent, args)
-    if result.startswith("copied "):
-        # Recorded as _read_workspace does (here, on the agent's loop), so a
-        # later copy_to_workspace(mode='overwrite') back to the same path
-        # gets the lost-update warning.
+    result, stamp = await asyncio.to_thread(_copy_from_workspace_io, agent, args)
+    if stamp is not None:
+        # Recorded as _read_workspace does (here, on the agent's loop): the
+        # copy can go back over the version it was made from.
+        _record_seen(agent, args["workspace_path"], stamp)
         paths = getattr(agent, "read_workspace_paths", None)
         if paths is not None:
             paths.add(_normalize_workspace_path(args["workspace_path"]))
     return result
 
 
-def _copy_from_workspace_io(agent: Any, args: dict[str, Any]) -> str:
+def _copy_from_workspace_io(
+    agent: Any, args: dict[str, Any]
+) -> tuple[str, tuple[int, int] | None]:
     workspace_rel = args["workspace_path"]
     scratch_rel = args["scratch_path"]
 
     ws_base = _workspace_or_error(agent)
     if isinstance(ws_base, str):
-        return ws_base
+        return ws_base, None
     src = _safe_path(str(ws_base), workspace_rel, "workspace")
     scratch_base = Path(agent.scratch_dir)
     dst = _safe_path(str(scratch_base), scratch_rel)
@@ -2578,14 +2657,16 @@ def _copy_from_workspace_io(agent: Any, args: dict[str, Any]) -> str:
     try:
         src_fd = _safe_open(src, ws_base, os.O_RDONLY)
     except FileNotFoundError:
-        return f"ERROR: workspace source file does not exist: {workspace_rel}"
+        return f"ERROR: workspace source file does not exist: {workspace_rel}", None
     except OSError as e:
         m = _path_safety_error(f"workspace/{workspace_rel}", e)
         if m is not None:
-            return m
+            return m, None
         raise
 
     try:
+        # (As opened: changed since, it isn't the version that was copied.)
+        st = os.fstat(src_fd)
         # Scratch is private to this agent -- always overwrite the dest
         # without the "file exists" handshake. No clobber risk because
         # nobody else writes to this agent's scratch.
@@ -2595,7 +2676,7 @@ def _copy_from_workspace_io(agent: Any, args: dict[str, Any]) -> str:
         except OSError as e:
             m = _path_safety_error(scratch_rel, e)
             if m is not None:
-                return m
+                return m, None
             raise
         try:
             total = _stream_copy(src_fd, dst_fd)
@@ -2605,7 +2686,8 @@ def _copy_from_workspace_io(agent: Any, args: dict[str, Any]) -> str:
         os.close(src_fd)
 
     return (
-        f"copied {total} bytes from workspace/{workspace_rel} to scratch/{scratch_rel}"
+        f"copied {total} bytes from workspace/{workspace_rel} to scratch/{scratch_rel}",
+        (st.st_mtime_ns, st.st_size),
     )
 
 
@@ -3107,7 +3189,7 @@ def register_builtin_work_tools() -> None:
         dispatcher=_search_workspace,
     )
     REGISTRY.register(
-        _FILE_INFO_SCHEMA, kind="both", version="1.0", dispatcher=_file_info
+        _FILE_INFO_SCHEMA, kind="both", version="1.1", dispatcher=_file_info
     )
     REGISTRY.register(
         _WORKSPACE_HISTORY_SCHEMA,
@@ -3147,13 +3229,13 @@ def register_builtin_work_tools() -> None:
     REGISTRY.register(
         _COPY_TO_WORKSPACE_SCHEMA,
         kind="work",
-        version="1.0",
+        version="1.1",
         dispatcher=_copy_to_workspace,
     )
     REGISTRY.register(
         _COPY_FROM_WORKSPACE_SCHEMA,
         kind="work",
-        version="1.0",
+        version="1.1",
         dispatcher=_copy_from_workspace,
     )
 
