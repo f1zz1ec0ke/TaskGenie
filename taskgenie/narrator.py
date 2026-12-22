@@ -218,6 +218,11 @@ def _format_events(events: list[Event]) -> str:
         elif e.kind == "review":
             verdict = "approved" if d.get("accepted") else "rejected"
             detail = f"{verdict} work"
+        elif e.kind == "deliverables":
+            done = [i["title"] for i in d.get("items") or [] if i["state"] == "done"]
+            if not done or d.get("replay"):
+                continue
+            detail = f"accepted: {', '.join(done)[:150]} ({d['done']} of {d['total']} deliverables done)"
         elif e.kind == "rehire":
             who = d.get("agent_name") or "someone"
             detail = f"gave {who} a second chance, with a new charter"

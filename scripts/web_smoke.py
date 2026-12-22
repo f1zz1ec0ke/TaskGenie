@@ -350,6 +350,22 @@ class Smoke:
             problems = page.evaluate(_BIG_CHART_JS)
             assert not problems, "1,600 agents:\n" + "\n".join(problems)
 
+            step("follow the deliverables above the org chart")
+            page.keyboard.press("2")
+            items = page.locator(".items")
+            expect(items.locator(".items-head")).to_contain_text("2 of 2")
+            engine = items.locator(".item", has_text="The game engine")
+            expect(engine).to_contain_text("EngineManager")
+            expect(engine).to_contain_text("3 of 3")
+            expect(items.locator(".item")).to_have_count(2)
+            engine.locator(".item-fold").click()
+            expect(items.locator(".item")).to_have_count(5)
+            expect(items.locator(".item", has_text="Controls")).to_contain_text("Done")
+            engine.locator(".item-name").click()  # its team: a manager and four
+            expect(page.locator(".find-n")).to_have_text("5")
+            engine.locator(".item-name").click()
+            expect(page.locator(".find-n")).to_have_count(0)
+
             step("write to an idle agent: it answers in the conversation")
             page.locator("#org-search").fill("EngineManager")
             page.locator("#org-search").press("Enter")
@@ -440,6 +456,9 @@ class Smoke:
             page.reload()
             page.locator(".mobilenav button", has_text="Org").click()
             self.agent_count()
+            # (Only their count: the list would take the chart's room.)
+            expect(page.locator(".items-head")).to_contain_text("2 of 2")
+            expect(page.locator(".items-list")).to_have_count(0)
             zoom = page.evaluate(
                 "() => { const g = window.__tgGraph; g.fit(false); return g.zoom; }"
             )

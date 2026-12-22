@@ -4,6 +4,7 @@
 // messages; this module folds them into `store`. Components re-render on
 // `store.version` changes (batched per animation frame).
 
+import { mergeLists, readLists } from "./deliverables.js";
 import { clip, enc, storageGet, storageSet } from "./util.js";
 
 const LOG_CAP = 2000;
@@ -20,6 +21,8 @@ export const store = {
   // identity and length, so views memoising on it need this.
   logSeq: 0,
   chat: [], // the conversation with the CEO (live session)
+  deliverables: new Map(), // each lead's list: agent id -> Map of its items
+  listRev: 0, // bumped when `deliverables` changes
   pinned: null, // the session this tab stays on (see onSnapshot)
   live: new Set(), // agent ids currently asking the model (queued or generating)
   sched: null, // the model queue: {slots, reserved, running, waiting, queue: [...]}
@@ -74,6 +77,7 @@ export function view() {
       log: snap.log || [],
       logSeq: 0,
       chat: snap.chat || [],
+      deliverables: store.replay.deliverables,
       live: new Set(),
     };
   }
@@ -84,6 +88,7 @@ export function view() {
     log: store.log,
     logSeq: store.logSeq,
     chat: store.chat,
+    deliverables: store.deliverables,
     live: store.live,
   };
 }
@@ -333,19 +338,22 @@ function onSnapshot(msg) {
     const sess = msg.session;
     const newSession = (sess?.session_id || null) !== (s.session?.session_id || null);
     if (sess) {
-      const { agents, log, chat, ...rest } = sess;
+      const { agents, log, chat, deliverables, ...rest } = sess;
       s.session = rest;
       s.agents = new Map(Object.entries(agents || {}));
       s.log = (log || []).slice(-LOG_CAP);
       s.logSeq += 1;
       s.chat = (chat || []).slice(-CHAT_CAP);
+      s.deliverables = readLists(deliverables);
     } else {
       s.session = null;
       s.agents = new Map();
       s.log = [];
       s.logSeq += 1;
       s.chat = [];
+      s.deliverables = new Map();
     }
+    s.listRev += 1;
     s.live = new Set(msg.live || []);
     s.graphRev += 1;
     s.sched = msg.sched || null;
@@ -384,6 +392,10 @@ function onPatch(msg) {
   update((s) => {
     for (const a of msg.agents || []) s.agents.set(a.id, a);
     if (msg.agents?.length) s.graphRev += 1;
+    if (Object.keys(msg.deliverables || {}).length) {
+      mergeLists(s.deliverables, msg.deliverables);
+      s.listRev += 1;
+    }
     if (msg.chat?.length) {
       s.chat.push(...msg.chat);
       if (s.chat.length > CHAT_CAP) s.chat.splice(0, s.chat.length - CHAT_CAP);
@@ -575,6 +587,7 @@ export async function openReplay(sid, until) {
         status: data.status,
         snapshot: data.snapshot,
         agents: new Map(Object.entries(data.snapshot.agents || {})),
+        deliverables: readLists(data.snapshot.deliverables),
         files: data.files,
         finalReportHtml: data.final_report_html || null,
         playing: keepPlaying,

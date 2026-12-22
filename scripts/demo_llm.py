@@ -51,6 +51,7 @@ from aiohttp import web
 
 DEPARTMENTS = {
     "EngineManager": {
+        "delivers": "The game engine",
         "charter": "Own the game engine: physics, rendering and input.",
         "doers": {
             "PhysicsWorker": ("src/physics.py", "Implement gravity and collisions."),
@@ -60,12 +61,20 @@ DEPARTMENTS = {
         "reviewer": "EngineReviewer",
     },
     "DocsManager": {
+        "delivers": "Player documentation",
         "charter": "Own the documentation and the how-to-play guide.",
         "doers": {
             "GuideWriter": ("docs/how-to-play.md", "Write the player guide."),
         },
         "reviewer": "DocsReviewer",
     },
+}
+# What each doer's work is on its manager's list of deliverables.
+PARTS = {
+    "PhysicsWorker": "Gravity and collisions",
+    "RenderWorker": "Drawing the world",
+    "InputWorker": "Controls",
+    "GuideWriter": "How-to-play guide",
 }
 ALL_DOERS = {
     name: spec for d in DEPARTMENTS.values() for name, spec in d["doers"].items()
@@ -267,6 +276,7 @@ def _plan(who: str, messages: list[dict[str, Any]], ask: bool) -> dict[str, Any]
                             "assign",
                             agent_id=engine,
                             task=task.replace("USER FOLLOW-UP: ", ""),
+                            deliverables=[DEPARTMENTS["EngineManager"]["delivers"]],
                         )
                     ],
                 }
@@ -277,7 +287,10 @@ def _plan(who: str, messages: list[dict[str, Any]], ask: bool) -> dict[str, Any]
                 }
             return {
                 "content": "Engine finished the follow-up.",
-                "calls": [_call("complete", report=_report(followup=True))],
+                "calls": [
+                    *_accept(handles),
+                    _call("complete", report=_report(followup=True)),
+                ],
             }
         if turns == 0 or (ask and turns == 0):
             return {
@@ -288,6 +301,12 @@ def _plan(who: str, messages: list[dict[str, Any]], ask: bool) -> dict[str, Any]
                 "calls": [
                     _call("hire", name=n, role_type="manager", role_prompt=d["charter"])
                     for n, d in DEPARTMENTS.items()
+                ]
+                + [
+                    _call(
+                        "deliverables",
+                        add=[d["delivers"] for d in DEPARTMENTS.values()],
+                    )
                 ],
             }
         if turns == 1:
@@ -299,6 +318,7 @@ def _plan(who: str, messages: list[dict[str, Any]], ask: bool) -> dict[str, Any]
                         "assign",
                         agent_id=hired[n],
                         task=f"{d['charter']} Deliver into the workspace.",
+                        deliverables=[d["delivers"]],
                     )
                     for n, d in DEPARTMENTS.items()
                     if n in hired
@@ -321,6 +341,7 @@ def _plan(who: str, messages: list[dict[str, Any]], ask: bool) -> dict[str, Any]
                             "assign",
                             agent_id=hired[n],
                             task=f"{DEPARTMENTS[n]['charter']} Deliver into the workspace.",
+                            deliverables=[DEPARTMENTS[n]["delivers"]],
                         )
                         for n in missing
                     ],
@@ -333,7 +354,7 @@ def _plan(who: str, messages: list[dict[str, Any]], ask: bool) -> dict[str, Any]
         if turns == 3:
             return {
                 "content": "Both reported back. Let me check the workspace myself.",
-                "calls": [_call("list_workspace")],
+                "calls": [_call("list_workspace"), *_accept(handles)],
             }
         return {
             "reasoning": "Everything is in place and reviewed. Time to write it up.",
@@ -364,7 +385,9 @@ def _plan(who: str, messages: list[dict[str, Any]], ask: bool) -> dict[str, Any]
                         role_prompt="Review the department's files and ACCEPT or list fixes.",
                     )
                 )
-            if not calls:
+            if calls:
+                calls.append(_call("deliverables", add=[PARTS[n] for n in doers]))
+            else:
                 calls = [_call("list_workspace")]
             return {
                 "reasoning": f"{len(doers)} doers and a reviewer; the doers can run in parallel.",
@@ -381,6 +404,7 @@ def _plan(who: str, messages: list[dict[str, Any]], ask: bool) -> dict[str, Any]
                         "assign",
                         agent_id=known[n],
                         task=f"{dept['doers'][n][1]} Write {dept['doers'][n][0]}.",
+                        deliverables=[PARTS[n]],
                     )
                     for n in doers
                 ],
@@ -409,14 +433,7 @@ def _plan(who: str, messages: list[dict[str, Any]], ask: bool) -> dict[str, Any]
         if turns == 5 and handles:
             return {
                 "content": prefix + "The reviewer accepted. Recording the review.",
-                "calls": [
-                    _call(
-                        "review",
-                        task_handle=handles[-1],
-                        accepted=True,
-                        feedback="Reviewer accepted every file on the first pass.",
-                    )
-                ],
+                "calls": _accept(handles),
             }
         return {
             "content": prefix + "Reviewer accepted. Reporting up.",
@@ -742,6 +759,13 @@ _ERROR_PREFIXES = (
 )
 
 
+def _accept(handles: list[str]) -> list[dict[str, Any]]:
+    return [
+        _call("review", task_handle=h, accepted=True, feedback="Accepted.")
+        for h in handles
+    ]
+
+
 class Company:
     """Shape of a generated org of about `size` agents."""
 
@@ -836,12 +860,22 @@ def _company_plan(
     kids = company.children(who)
     known = _known(messages)
     missing = [k for k in kids if k not in known]
+    # (Its list, once: also in what a compaction left of the history.)
+    listed = any(
+        re.search(r"\b\d+ of \d+ done|is that already", str(m.get("content") or ""))
+        for m in messages
+        if m.get("role") != "system"
+    )
+    items = [] if listed else [_call("deliverables", add=[f"{k} part" for k in kids])]
+    if items and not missing:
+        return {"content": prefix + "Listing what's due.", "calls": items}
     if missing:
         role = "worker" if company.is_worker(missing[0]) else "manager"
         return {
             "reasoning": f"{len(kids)} reports under me; {len(missing)} still to hire.",
             "content": prefix + f"Hiring {len(missing)}.",
-            "calls": [
+            "calls": items
+            + [
                 _call(
                     "hire",
                     name=k,
@@ -865,6 +899,7 @@ def _company_plan(
                     "assign",
                     agent_id=known[k],
                     task=f"Deliver the {k} part of: {task[:100]}",
+                    deliverables=[f"{k} part"],
                 )
                 for k in todo
             ],
@@ -875,6 +910,15 @@ def _company_plan(
         return {
             "content": f"Waiting on {len(handles)}.",
             "calls": [_call("await_results", task_handles=list(handles.values()))],
+        }
+    judged = " ".join(
+        str(m.get("content") or "") for m in after if m.get("role") == "tool"
+    )
+    unread = [h for h in handles.values() if f"ACCEPTED for {h}" not in judged]
+    if unread:
+        return {
+            "content": prefix + f"Accepting {len(unread)}.",
+            "calls": _accept(unread),
         }
     if who == "CEO":
         rows = "\n".join(f"| {k} | delivered |" for k in kids)

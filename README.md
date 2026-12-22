@@ -28,6 +28,7 @@ the hood.
 - **Agents message each other** -- Any agent can `message` anyone below it or its own manager. A message wakes an agent that's waiting, and an idle one just to answer. So does one from you: write to any agent from its card, and an idle one answers in the conversation.
 - **Recursive hierarchy** -- CEO, manager and worker are one class with different prompts and tools. Managers hire sub-managers as deep as the work needs.
 - **Parallel teams, real review** -- Independent work runs concurrently; teams hire a Reviewer for their deliverables and iterate until it signs off.
+- **Deliverables you can follow** -- The CEO keeps a list of what it has to deliver, and managers with many parts keep their own. Items move by themselves: in progress when someone is assigned, done when their lead *accepts* the result, not when someone says so. The plan can change: items get added, dropped (with why) and reopened.
 - **Shared workspace** -- Workers write real files via `write_workspace`, modify via `edit_workspace` with conflict detection. Files land in `./TaskGenie/<project>/`.
 - **Its own model queue** -- Never sends your server more requests than it has slots, and serves the CEO and managers first: a lead is never stuck behind hundreds of workers.
 - **Long-running agents** -- Agents compact themselves near the end of their context window, in their own conversation, so a server that caches conversations reads almost nothing new. A fact sheet from the harness (running tasks, team, files) rides along. Large tool outputs go to files.
@@ -136,6 +137,10 @@ Prompts can be answered in the browser **or** typed in the terminal.
   `6/8 slots · 37 queued`, and the inspector its place in line). *Waits*
   outlines those someone is waiting for. Double-click a team to collapse it.
   *Follow* keeps the inspector on whatever just happened.
+- **Deliverables** (above the org chart) -- what the CEO has to deliver, with
+  who's on each item, its state and how many of its parts are done. Unfold an
+  item for the parts its managers list; click one to see its team on the
+  chart. "Awaiting review" means finished, but not yet accepted by its lead.
 - **Inspector** (click an agent) -- *Live* (the reply streaming in, its
   "thinking", tool calls as they are written), *Activity*, *History* (the
   full message history), *Charter* (system prompt), *Details* (task,

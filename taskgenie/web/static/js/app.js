@@ -3,6 +3,7 @@
 import {
   html, render, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
 } from "../vendor/preact-htm-3.1.1.module.js";
+import { ITEM_STATE, deliverablesTree, findRow, teamOf } from "./deliverables.js";
 import { OrgGraph } from "./graph.js";
 import {
   api, closeReplay, isRunning, loadSessions, openReplay, queuePositions, renameSession, runningSessions, selectAgent,
@@ -25,6 +26,7 @@ import {
   isTyping,
   prettyArgs,
   statusLabel,
+  storageGet,
   storageSet,
   enc,
 } from "./util.js";
@@ -118,6 +120,7 @@ function Icon({ name }) {
     waits: "M4 6h7a5 5 0 015 5v8M12 15l4 4 4-4",
     collapse: "M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7",
     expand: "M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7",
+    chevron: "M9 6l6 6-6 6",
     theme: "M12 3a9 9 0 100 18 7 7 0 010-18z",
   };
   return html`<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d=${paths[name] || ""} /></svg>`;
@@ -505,6 +508,10 @@ function OrgView() {
   const [hover, setHover] = useState(null);
   const [find, setFind] = useState("");
   const [only, setOnly] = useState(null); // the filter picked
+  const [pick, setPick] = useState(null); // the deliverable whose team is shown
+  const lists = useMemo(() => deliverablesTree(v.deliverables, v.session?.root_id), [v.deliverables, s.listRev, v.session?.root_id]);
+  const picked = pick && findRow(lists.rows, pick);
+  const team = picked && teamOf(picked, v.agents);
 
   useEffect(() => {
     graph.current = new OrgGraph(box.current, {
@@ -531,9 +538,10 @@ function OrgView() {
   const filter = filters.find((f) => f.id === only && f.n);
   const words = find.trim().toLowerCase().split(/\s+/).filter(Boolean);
   let marked = null;
-  if (filter || words.length) {
+  if (filter || words.length || team?.size) {
     marked = new Set();
     for (const a of v.agents.values()) {
+      if (team?.size && !team.has(a.id)) continue;
       if (filter && !filter.has.includes(a.status)) continue;
       const text = words.length ? `${a.name} ${a.task || ""}`.toLowerCase() : "";
       if (words.every((w) => text.includes(w))) marked.add(a.id);
@@ -555,7 +563,7 @@ function OrgView() {
       marked,
     });
   }, [s.graphRev, v.agents, v.session?.root_id, s.selected, s.showFired, s.showWaits,
-    [...s.collapsed].sort().join(","), s.sched, s.replay?.sid, s.replay?.until, find, only]);
+    [...s.collapsed].sort().join(","), s.sched, s.replay?.sid, s.replay?.until, find, only, pick, s.listRev]);
 
   // Enter goes through what the search found, one agent at a time.
   const next = (step) => {
@@ -575,10 +583,20 @@ function OrgView() {
       e.target.blur();
     }
   };
+  const onPick = (row) => {
+    if (row.key === pick) {
+      setPick(null);
+      graph.current.fit();
+    } else {
+      setPick(row.key);
+      graph.current.show(teamOf(row, v.agents));
+    }
+  };
   const hovered = hover && v.agents.get(hover.id);
   const below = hover && hover.y < 150;
   const tool = (icon, label, title, onClick, on) => html`<button class=${`tool ${on ? "on" : ""}`} title=${title} aria-label=${label} aria-pressed=${on === undefined ? undefined : !!on} onClick=${onClick}><${Icon} name=${icon} /><span>${label}</span></button>`;
   return html`<div class="org">
+    <${Deliverables} lists=${lists} agents=${v.agents} picked=${picked?.key} onPick=${onPick} />
     ${v.agents.size > 0 && html`<div class="graph-tools">
       <div class="find">
         <${Icon} name="search" />
@@ -618,6 +636,77 @@ function OrgView() {
       </div>`}
     </div>
   </div>`;
+}
+
+// -- deliverables: what the CEO has to deliver, above the chart ------------------
+
+function Deliverables({ lists, agents, picked, onPick }) {
+  const small = useMedia("(max-width: 760px)");
+  const [open, setOpen] = useState(() => storageGet("tg.deliverables", null));
+  const [unfolded, setUnfolded] = useState(() => new Set());
+  const { rows, sum } = lists;
+  if (!rows.length) return null;
+  const shown = open ?? !small;
+  const toggle = () => {
+    setOpen(!shown);
+    storageSet("tg.deliverables", !shown);
+  };
+  const unfold = (key) => setUnfolded((was) => {
+    const now = new Set(was);
+    if (!now.delete(key)) now.add(key);
+    return now;
+  });
+  const stuck = (sum.by.blocked || 0) + rows.reduce((n, r) => n + r.stuck, 0);
+  const more = [
+    stuck && html`<span class="item-stuck">${stuck} blocked</span>`,
+    sum.by.review && `${sum.by.review} awaiting review`,
+    sum.later && `${sum.later} added`,
+    sum.dropped && `${sum.dropped} dropped`,
+  ].filter(Boolean);
+  const line = (row, level) => html`<${DeliverableRow} key=${row.key} row=${row} level=${level} agents=${agents}
+      open=${unfolded.has(row.key)} picked=${picked === row.key} onUnfold=${unfold} onPick=${onPick} />
+    ${unfolded.has(row.key) && row.parts.map((p) => line(p, level + 1))}`;
+  return html`<section class="items" aria-label="Deliverables">
+    <button class="items-head" aria-expanded=${shown} onClick=${toggle} title=${shown ? "Hide the list" : "Show the list"}>
+      <span class=${`fold ${shown ? "open" : ""}`}><${Icon} name="chevron" /></span>
+      <b>Deliverables</b>
+      <${Progress} sum=${sum} />
+      <span class="items-more">${more.map((m, i) => html`${i > 0 && " · "}${m}`)}</span>
+    </button>
+    ${shown && html`<ul class="items-list">${rows.map((r) => line(r, 0))}</ul>`}
+  </section>`;
+}
+
+function Progress({ sum }) {
+  const review = sum.by.review || 0;
+  const part = (what, n) => html`<i class=${`is-${what}`} style=${`width:${sum.total ? (100 * n) / sum.total : 0}%`}></i>`;
+  return html`<span class="progress" title=${`${sum.done} of ${sum.total} done${review ? `, ${review} finished and awaiting review` : ""}`}>
+    <span class="progress-bar" aria-hidden="true">${part("done", sum.done)}${part("review", review)}${part("active", sum.total - sum.done - review - (sum.by.todo || 0))}</span>
+    <span>${sum.done} of ${sum.total}</span>
+  </span>`;
+}
+
+function DeliverableRow({ row, level, agents, open, picked, onUnfold, onPick }) {
+  const { item, parts } = row;
+  const who = (item ? item.agents || [] : [row.owner]).map((id) => agents.get(id)).filter(Boolean);
+  const state = item && ITEM_STATE[item.state];
+  const title = item ? item.title : `${agents.get(row.owner)?.name || "A manager"}'s own list`;
+  const hint = !who.length ? "Nobody has worked on it yet" : picked ? "Show everyone on the chart" : "Show who works on it on the chart";
+  return html`<li class=${`item is-${item?.state || "list"} ${picked ? "picked" : ""}`} style=${`--level:${level}`}>
+    ${parts.length
+      ? html`<button class="item-fold" aria-expanded=${open} aria-label=${`Parts of ${title}`} onClick=${() => onUnfold(row.key)}><span class=${`fold ${open ? "open" : ""}`}><${Icon} name="chevron" /></span></button>`
+      : html`<span class="item-fold"></span>`}
+    <button class="item-name" title=${`${title}${item?.reason ? ` (dropped: ${item.reason})` : ""}\n${hint}`} aria-pressed=${picked} disabled=${!who.length} onClick=${() => onPick(row)}>
+      <span class="item-title">${title}</span>
+      ${item?.reason && html`<span class="item-note">${item.reason}</span>`}
+      ${item?.reopened && item.state !== "done" && html`<span class="item-note">reopened</span>`}
+    </button>
+    <span class="item-who">${who.length > 0 && item && html`<${AgentLink} id=${who[0].id} name=${who[0].name} />${who.length > 1 && ` +${who.length - 1}`}`}</span>
+    <span class="item-parts">${parts.length > 0 && html`<${Progress} sum=${row.sum} />`}</span>
+    <span class="item-state">${row.stuck > 0 && item?.state !== "blocked"
+      ? html`<span class="dot" style="background:var(--st-blocked)"></span>${row.stuck} blocked`
+      : state && html`<span class="dot" style=${`background:${state.color}`}></span>${state.label}`}</span>
+  </li>`;
 }
 
 function toggleFired() {

@@ -86,7 +86,8 @@ export class OrgGraph {
     this.colors = palette();
     this.zoom = 1;
     this.pan = { x: 0, y: 0 };
-    this.autoFit = true;
+    this.autoFit = true; // the view follows what's fitted: `framed`, or all
+    this.framed = null;
     this.agents = new Map();
     this.opts = { live: new Set(), queued: new Map(), collapsed: new Set() };
     this.tree = null;
@@ -186,6 +187,7 @@ export class OrgGraph {
       // Another session: nothing of the last one's view applies.
       this.plan = this.tree = this.moving = null;
       this.autoFit = true;
+      this.framed = null;
       this.seen = new Set();
     }
     this.agents = agents;
@@ -288,7 +290,7 @@ export class OrgGraph {
     this.plan = layout(this.tree, this._area(), keep ? this.plan : null);
     // (Nobody sees it move, or wants to: no moving.)
     this.moving = before && !this.still.matches && !document.hidden ? { from: before, start: performance.now() } : null;
-    if (this.autoFit) this.fit(!!before);
+    if (this.autoFit) this._fit(!!before);
     this.redraw();
   }
 
@@ -313,18 +315,38 @@ export class OrgGraph {
 
   /** The whole company in view (never blown up past 100%). */
   fit(animate = true) {
+    this.framed = null;
+    this._fit(animate);
+  }
+
+  /** These agents in view, together, wherever the chart puts them. */
+  show(ids) {
+    this.framed = new Set(ids);
+    this._fit(true);
+  }
+
+  _fit(animate) {
     if (this.destroyed || !this.plan?.boxes.size) return;
     this.autoFit = true;
+    const boxes = [...(this.framed || [])].map((id) => this.plan.boxes.get(this._shown(id))).filter(Boolean);
+    if (boxes.length) {
+      const x = Math.min(...boxes.map((b) => b.x)), y = Math.min(...boxes.map((b) => b.y));
+      const right = Math.max(...boxes.map((b) => b.x + b.w)), bottom = Math.max(...boxes.map((b) => b.y + b.h));
+      return this._show({ x, y, w: right - x, h: bottom - y }, 1, animate);
+    }
     this._show({ x: 0, y: 0, w: this.plan.w, h: this.plan.h }, 1, animate);
   }
 
   _show(box, maxZoom, animate) {
     const area = this._area();
     const zoom = Math.min(maxZoom, area.w / box.w, area.h / box.h);
-    this._goto(zoom, {
-      x: area.x + area.w / 2 - (box.x + box.w / 2) * zoom,
-      y: area.y + area.h / 2 - (box.y + box.h / 2) * zoom,
-    }, animate);
+    // In the middle, but with no empty space beside the chart for it.
+    const at = (from, room, start, size, all) => {
+      const middle = room / 2 - (start + size / 2) * zoom;
+      const spare = room - all * zoom;
+      return from + (spare >= 0 ? spare / 2 : clamp(middle, spare, 0));
+    };
+    this._goto(zoom, { x: at(area.x, area.w, box.x, box.w, this.plan.w), y: at(area.y, area.h, box.y, box.h, this.plan.h) }, animate);
   }
 
   focus(agentId) {
@@ -402,8 +424,8 @@ export class OrgGraph {
       if (this.destroyed || !this.tree || !this.w || !this.autoFit) return;
       const area = this._area();
       const now = Math.min(1, area.w / this.plan.w, area.h / this.plan.h);
-      if (layout(this.tree, area).zoom > now * 1.12) this._arrange({ keep: false });
-      else this.fit(true);
+      if (!this.framed && layout(this.tree, area).zoom > now * 1.12) this._arrange({ keep: false });
+      else this._fit(true);
     }, Math.max(30, (this.tappedAt || 0) + 420 - performance.now()));
   }
 
