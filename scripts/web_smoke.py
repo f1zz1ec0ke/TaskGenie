@@ -334,6 +334,14 @@ class Smoke:
             page.locator("#org-search").fill("")
             self.on_chart("PhysicsWorker", clicks=1)
             expect(page.locator(".insp-title")).to_contain_text("PhysicsWorker")
+            # The next one on the chart, not the next one hired.
+            after = page.evaluate(
+                """() => { const g = window.__tgGraph, ids = g.order;
+                const at = ids.findIndex((id) => g.agents.get(id).name === "PhysicsWorker");
+                return g.agents.get(ids[at + 1]).name; }"""
+            )
+            page.keyboard.press("j")
+            expect(page.locator(".insp-title")).to_contain_text(after)
             self.on_chart("EngineManager", clicks=2)
             assert self.agent_count(at_least=agents - 4) == agents - 4, "not collapsed"
             page.locator(".graph-tools button", has_text="Expand").click()

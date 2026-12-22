@@ -553,7 +553,7 @@ function OrgView() {
 
   // Enter goes through what the search found, one agent at a time.
   const next = (step) => {
-    const ids = graph.current.order;
+    const ids = graph.current.orderOf(marked);
     if (!ids.length) return;
     const id = ids[(ids.indexOf(s.selected) + step + ids.length) % ids.length];
     selectAgent(id);

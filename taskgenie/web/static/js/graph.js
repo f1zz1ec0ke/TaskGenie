@@ -136,11 +136,17 @@ export class OrgGraph {
     return this.plan?.boxes.size || 0;
   }
 
-  /** The agents drawn, in the chart's order (with a search or filter on: those
-   *  it found). */
-  get order() {
+  /** The agents drawn, in the chart's order; with a search or filter on
+   *  (`marked`, as the page has it: the chart follows a moment later), those
+   *  it found. */
+  orderOf(marked) {
     const ids = this.tree?.order || [];
-    return this.opts.marked ? ids.filter((id) => this.opts.marked.has(id)) : ids;
+    return marked ? ids.filter((id) => marked.has(id)) : ids;
+  }
+
+  /** The same, as the chart shows it now. */
+  get order() {
+    return this.orderOf(this.opts.marked);
   }
 
   /** Where an agent (or the collapsed team it's in) is on screen, in the
