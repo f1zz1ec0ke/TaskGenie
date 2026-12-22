@@ -19,6 +19,7 @@ from typing import Any
 from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
 from taskgenie.archivist import is_instruction
+from taskgenie.check import classify
 from taskgenie.events import BUS, Event
 from taskgenie.interaction import PromptBroker
 from taskgenie.org import current_org
@@ -301,6 +302,46 @@ async def test_two_agents_cant_wake_each_other_forever() -> None:
     finally:
         restore()
     print("[two_agents_cant_wake_each_other_forever] OK")
+
+
+async def test_two_agents_dont_just_talk_forever() -> None:
+    """A lead at work thanks its worker for each answer. The worker, idle, is
+    woken to answer; the answer is mail to read before the lead may end its
+    task; it answers that. Hundreds of turns, and its task never ended."""
+    from taskgenie.agent import _MAX_TALK
+
+    refused: list[str] = []
+
+    def eng(n: int, messages: list) -> dict[str, Any]:
+        last = str(messages[-1]["content"])
+        if last.startswith("[error] Not sent"):
+            refused.append(last)
+        elif n == 0 or last.startswith("[Reply from"):
+            return reply(tc(f"m{n}", "message", to=dev.id, text="Thanks!"))
+        elif "still working on an answer" in last:
+            return reply(tc(f"w{n}", "wait_for_messages", seconds=5))
+        return reply(tc(f"c{n}", "complete", report="It's built."))
+
+    welcome = lambda n, m: reply(tc(f"d{n}", "complete", report="You're welcome!"))
+    llm = ScriptLLM({"Eng": eng, "Dev": welcome})
+    restore = install(llm)
+    try:
+        ceo, mgr, dev = make_team()
+        result = await asyncio.wait_for(mgr.run("Build it"), 20)
+        assert result.report == "It's built.", result
+        assert llm.turns["Dev"] == _MAX_TALK and len(refused) == 1, llm.turns
+        assert classify(refused[0]) == "only_talk", refused
+
+        # Work by either of them, and they may talk again.
+        assert "Not sent" in await mgr._tool_message(dev.id, "One more thing")
+        await dev._execute_tool("list_workspace", {})
+        assert "Sent to" in await mgr._tool_message(dev.id, "One more thing")
+        # (And the count is of one pair.)
+        assert "Sent to" in await mgr._tool_message("manager", "It's built")
+        await _wait_until(lambda: not any(a._busy() for a in (ceo, mgr, dev)))
+    finally:
+        restore()
+    print("[two_agents_dont_just_talk_forever] OK")
 
 
 async def test_mail_that_comes_as_a_run_ends_is_answered() -> None:
@@ -752,6 +793,7 @@ async def _async_tests(root: Path) -> None:
     await test_message_an_idle_agent_gets_a_reply()
     await test_mail_wakes_an_idle_lead_whoever_sends_it()
     await test_two_agents_cant_wake_each_other_forever()
+    await test_two_agents_dont_just_talk_forever()
     await test_mail_that_comes_as_a_run_ends_is_answered()
     await test_the_user_wakes_an_idle_agent_too()
     await test_who_may_message_whom()

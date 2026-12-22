@@ -23,9 +23,10 @@ from taskgenie.check import classify
 from taskgenie.config import CONFIG
 from taskgenie.events import BUS
 from taskgenie.org import Org, current_org
-from taskgenie.prompts import CUT_OFF_NUDGE
+from taskgenie.prompts import CUT_OFF_NUDGE, SILENT_PREFIX
 from tests.fakes import ScriptLLM, reply
 from tests.helpers import (
+    BusRecorder,
     install,
     make_team,
     new_ceo,
@@ -436,6 +437,94 @@ async def test_an_agent_that_says_nothing_hasnt_succeeded() -> None:
     print("[an_agent_that_says_nothing_hasnt_succeeded] OK")
 
 
+async def test_saying_nothing_doesnt_stop_a_team_at_work() -> None:
+    """A lead that said it was waiting, then only thought so, "produced no
+    answer": its team was stopped mid-task -- the CEO's, everyone. It's told
+    what's still going on instead; for a while, not for good."""
+    from taskgenie.agent import _MAX_SILENT
+
+    written = asyncio.Event()
+
+    def silent() -> dict[str, Any]:
+        return {"content": "", "tool_calls": [], "reasoning": "I wait for Dev."}
+
+    async def dev(n: int, m: list) -> dict[str, Any]:
+        await written.wait()
+        return reply(tc("d", "complete", report="written"))
+
+    def eng(n: int, messages: list) -> dict[str, Any]:
+        if n == 0:
+            return reply(tc("a", "assign", agent_id=wkr.id, task="write it"))
+        if n == 1:
+            return reply(content="Dev is on it; I'm waiting for the result.")
+        if n < 5:
+            return silent()
+        if n > 5:
+            return reply(tc("c", "complete", report="Dev: written"))
+        note = messages[-1]
+        assert note["content"].startswith(SILENT_PREFIX), note
+        assert "still going on" in note["content"] and "(Dev)" in note["content"]
+        assert not is_instruction(note)
+        written.set()
+        return reply(tc("w", "await_results", task_handles=list(mgr.task_assignments)))
+
+    restore = install(ScriptLLM({"Eng": eng, "Dev": dev}))
+    try:
+        _ceo, mgr, wkr = make_team()
+        result = await mgr.run("Get it written")
+        assert (result.kind, result.report) == ("done", "Dev: written"), result
+        assert wkr.status == "done", wkr.status
+    finally:
+        restore()
+
+    written.clear()
+    llm = ScriptLLM(
+        {
+            "Dev": dev,
+            "Eng": lambda n, m: (
+                reply(tc("a", "assign", agent_id=wkr.id, task="write it"))
+                if n == 0
+                else silent()
+            ),
+        }
+    )
+    restore = install(llm)
+    try:
+        _ceo, mgr, wkr = make_team()
+        result = await mgr.run("Get it written")
+        assert result.kind == "error" and wkr.status == "interrupted", result
+        assert llm.turns["Eng"] == 1 + 2 * (_MAX_SILENT + 1), llm.turns
+    finally:
+        restore()
+    print("[saying_nothing_doesnt_stop_a_team_at_work] OK")
+
+
+async def test_running_out_of_tokens_is_an_error_event() -> None:
+    """The session's token budget ended an agent without an `error` event:
+    the log had no word of it."""
+    llm = ScriptLLM(
+        {
+            "Dev": lambda n, m: {
+                **reply(tc("l", "list_workspace")),
+                "usage": {"prompt_tokens": 900, "completion_tokens": 200},
+            }
+        }
+    )
+    restore, saved = install(llm), set_config(max_session_tokens=1000)
+    bus = BusRecorder()
+    try:
+        _ceo, _mgr, dev = make_team()
+        result = await dev.run("write it")
+        assert result.kind == "error" and "budget of 1000 tokens" in result.error
+        said = [e.data["message"] for e in bus.events() if e.kind == "error"]
+        assert said == [result.error], said
+    finally:
+        bus.close()
+        restore_config(saved)
+        restore()
+    print("[running_out_of_tokens_is_an_error_event] OK")
+
+
 async def test_a_runaway_reasoning_is_clipped() -> None:
     from taskgenie.prompts import CUT_OFF_NUDGE
 
@@ -543,6 +632,8 @@ async def main() -> int:
     await test_waiting_for_nothing_counts_as_a_turn()
     await test_waiting_turns_dont_use_up_the_limit()
     await test_an_agent_that_says_nothing_hasnt_succeeded()
+    await test_saying_nothing_doesnt_stop_a_team_at_work()
+    await test_running_out_of_tokens_is_an_error_event()
     await test_a_runaway_reasoning_is_clipped()
     await test_a_report_that_isnt_a_string_is_kept_as_text()
     await test_a_placeholder_report_is_refused_once()

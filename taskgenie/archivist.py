@@ -75,6 +75,7 @@ from taskgenie.prompts import (
     HARNESS_NUDGES,
     MAIL_PREFIXES,
     RESUMED_NOTE,
+    SILENT_PREFIX,
     TOOLS_NOTE_PREFIX,
     UNFINISHED_PREFIX,
 )
@@ -232,6 +233,7 @@ def is_instruction(msg: dict[str, Any]) -> bool:
         (
             *MAIL_PREFIXES,
             UNFINISHED_PREFIX,
+            SILENT_PREFIX,
             RESUMED_NOTE,
             DATE_NOTE_PREFIX,
             TOOLS_NOTE_PREFIX,

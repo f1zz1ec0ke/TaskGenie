@@ -20,10 +20,20 @@ from typing import Any
 from taskgenie import agent as agent_module
 from taskgenie import images
 from taskgenie.agent import Agent, _fit_args
+from taskgenie.check import classify
 from taskgenie.config import CONFIG
 from taskgenie.tools import work
 from tests.fakes import ScriptLLM, reply
-from tests.helpers import install, make_png, make_team, never_answered, new_ceo, tc
+from tests.helpers import (
+    install,
+    make_png,
+    make_team,
+    never_answered,
+    new_ceo,
+    restore_config,
+    set_config,
+    tc,
+)
 
 # -- every call gets its reply ------------------------------------------------------
 
@@ -413,6 +423,45 @@ async def test_broken_arguments_are_not_kept_in_the_history() -> None:
     print("[broken_arguments_are_not_kept_in_the_history] OK")
 
 
+async def test_a_call_cut_off_at_the_limit_is_said_to_be() -> None:
+    """A file too long for one reply arrives as half a call. "Unterminated
+    string ... call it again" had an agent write the same file again."""
+
+    def dev_turn(n: int, messages: list) -> dict[str, Any]:
+        half = '{"path": "a.txt", "content": "' + "x" * 50
+        if n == 0:
+            cut = reply(
+                {"id": "b1", "name": "write_workspace", "arguments": "{oops"},
+                {"id": "b2", "name": "write_workspace", "arguments": half},
+            )
+            return {**cut, "finish_reason": "length"}
+        if n == 1:
+            cut = reply({"id": "b3", "name": "exec_code", "arguments": half})
+            return {**cut, "finish_reason": "length"}
+        return reply(tc("c", "complete", report="ok"))
+
+    restore, saved = (
+        install(ScriptLLM({"Dev": dev_turn})),
+        set_config(max_output_tokens=4096),
+    )
+    try:
+        _ceo, _mgr, dev = make_team()
+        await dev.run("go")
+        broken, file, code = [
+            m["content"] for m in dev.messages if m["role"] == "tool"
+        ][:3]
+        # (Only the last call of a reply can be the one that was cut.)
+        assert classify(broken) == "bad_args_json", broken
+        for said in (file, code):
+            assert classify(said) == "call_cut_off", said
+            assert "4,096 tokens" in said and "nothing was done" in said, said
+        assert "mode 'append'" in file and "append" not in code, (file, code)
+    finally:
+        restore_config(saved)
+        restore()
+    print("[a_call_cut_off_at_the_limit_is_said_to_be] OK")
+
+
 def test_every_stored_call_has_object_arguments() -> None:
     w = Agent.__new__(Agent)
     calls = [
@@ -720,6 +769,7 @@ async def _async_tests() -> None:
     await test_a_cancel_during_a_dump_seals_the_call()
     await test_malformed_tool_args_does_not_crash()
     await test_broken_arguments_are_not_kept_in_the_history()
+    await test_a_call_cut_off_at_the_limit_is_said_to_be()
     await test_arguments_are_fitted_to_the_schemas()
     await test_a_call_without_its_arguments_is_explained()
     await test_the_live_runs_tool_slips()

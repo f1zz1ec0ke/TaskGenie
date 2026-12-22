@@ -20,7 +20,15 @@ from taskgenie.org import current_org
 from taskgenie.runner import RunOptions, SessionRunner
 from taskgenie.session import Session
 from tests.fakes import ScriptLLM, reply
-from tests.helpers import BusRecorder, install, isolated, quiet_console, tc, wait_for
+from tests.helpers import (
+    BusRecorder,
+    install,
+    isolated,
+    make_team,
+    quiet_console,
+    tc,
+    wait_for,
+)
 
 
 class _Company:
@@ -205,11 +213,42 @@ async def test_what_the_user_typed_stays_for_the_next_turn() -> None:
     print("[what_the_user_typed_stays_for_the_next_turn] OK")
 
 
+async def test_waiting_ends_only_for_mail_the_ceo_is_shown() -> None:
+    """With the user's next message in its mailbox, the CEO -- answering a
+    manager -- waited for messages, was told "you have new messages; they're
+    shown next", was shown none, and waited again: a call to the model each
+    time, for nothing."""
+    said: list[str] = []
+
+    async def answers(n: int, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        said.extend(m["content"] for m in messages[-1:] if m["role"] == "tool")
+        if n == 0:
+            asyncio.get_running_loop().call_later(
+                0.3, ceo.post_user_message, "And make it blue."
+            )
+            return reply(tc("w", "wait_for_messages", seconds=1))
+        return reply(tc("c", "complete", report="V8."))
+
+    restore = install(ScriptLLM({"CEO": answers}))
+    try:
+        ceo, eng, _dev = make_team()
+        eng.status = "working"
+        ceo.post_user_message("Now add sound.")
+        await eng._tool_message("manager", "Which engine?")
+        await wait_for(lambda: bool(eng.inbox) and not ceo._busy())
+        assert said == ["No messages arrived in 1s."], said
+        assert len(ceo.inbox) == 2, ceo.inbox
+    finally:
+        restore()
+    print("[waiting_ends_only_for_mail_the_ceo_is_shown] OK")
+
+
 async def _async_tests(root: Path) -> None:
     await test_a_manager_reaches_the_ceo_while_the_user_thinks(root / "asks")
     await test_mail_from_before_the_question_is_answered_too(root / "early")
     await test_the_users_answer_doesnt_wait_long_for_it(root / "answers")
     await test_what_the_user_typed_stays_for_the_next_turn()
+    await test_waiting_ends_only_for_mail_the_ceo_is_shown()
 
 
 def main() -> int:

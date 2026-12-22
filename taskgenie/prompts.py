@@ -256,6 +256,9 @@ UNFINISHED_PREFIX = (
     "report. Not yet: "
 )
 
+# The same, when it said nothing at all.
+SILENT_PREFIX = "Your last replies had neither text nor a tool call, which ends your task. Not yet: "
+
 # What the harness itself says as a `user` message: never the agent's
 # instruction (compaction keeps the latest instruction pinned).
 HARNESS_NUDGES = frozenset({NO_TOOL_CALL_NUDGE, CUT_OFF_NUDGE})

@@ -40,6 +40,7 @@ from taskgenie.prompts import (
     CUT_OFF_NUDGE,
     DATE_NOTE_PREFIX,
     NO_TOOL_CALL_NUDGE,
+    SILENT_PREFIX,
     UNFINISHED_PREFIX,
     manager_prompt,
     today,
@@ -188,6 +189,23 @@ def _load_arguments(raw: Any) -> dict[str, Any]:
     return _whole_values(args) if "\\ud" in raw.lower() else args
 
 
+def _cut_off_call(name: str) -> str:
+    """What an agent hears of a call the output limit cut short. (Told only
+    that its JSON was broken, it had no reason not to send the same huge one
+    again.)"""
+    limit = CONFIG.max_output_tokens
+    return (
+        f"[tool_args_error] Your {name} call was cut off at the output limit"
+        + (f" ({limit:,} tokens a reply, thinking included)" if limit else "")
+        + ", so nothing was done. The same call would be cut off again. "
+        + (
+            "Write the file's first part, then add each next one with mode 'append'."
+            if name == "write_workspace"
+            else "Make it shorter, or do it in several calls."
+        )
+    )
+
+
 def _object_arguments(raw: Any) -> str:
     """A tool call's arguments as stored: the model's own string when it's
     a JSON object (so the request matches what the server generated), else
@@ -211,6 +229,17 @@ MAX_MESSAGE_CHARS = 20_000
 # Tools that only wait on others: a turn of just these doesn't use up the
 # turn limit (see _run_loop).
 _WAIT_TOOLS = frozenset({"await_results", "wait_for_messages"})
+
+# Tools that only talk, wait or look who's doing what: any other is work
+# (Agent._acts). And how many messages in a row one agent may send another
+# with no work by either in between: two that answer everything never ended
+# their tasks (each answer is mail to read first).
+_TALK_TOOLS = _WAIT_TOOLS | {"message", "check_status", "directory", "reply_to_user"}
+_MAX_TALK = 20
+
+# How many times in a row an agent whose team is still at work, and that says
+# nothing, is told so before its task ends in an error (and the team's with it).
+_MAX_SILENT = 5
 
 # Orders mail exactly (time.time() ticks every ~15 ms on Windows): what was
 # sent after a given moment is what has a higher number than mail_mark().
@@ -966,6 +995,11 @@ class Agent:
         self._answering_to: Agent | None = None
         self.current_task = ""
         self.status_since = time.time()
+        # Its tool calls so far that were work, and the messages it sent each
+        # agent since either of them last did any: id -> (its _acts, theirs,
+        # how many). See _MAX_TALK.
+        self._acts = 0
+        self._talk: dict[str, tuple[int, int, int]] = {}
         # (tool, when, short args) of the last tool call; for check_status
         self.last_tool: tuple[str, float, str] | None = None
         self.last_said = ""
@@ -1769,7 +1803,9 @@ class Agent:
                 f"Your `deliverables`, {done} of {total} done: "
                 + self.deliverables.brief()
             )
-        if saved := [(h, r["report"]) for h, r in self._read_results.items() if r["report"]]:
+        if saved := [
+            (h, r["report"]) for h, r in self._read_results.items() if r["report"]
+        ]:
             lines.append(
                 "Reports you received, saved in your scratch (`read_file`): "
                 + ", ".join(f"{h} -> {rel}" for h, rel in saved[-20:])
@@ -1844,7 +1880,8 @@ class Agent:
             self._start_reply_run(entry)
             return "woken"
         self.inbox.append(entry)
-        self._wake()
+        if self._mail_now():  # (else it's for the CEO's next turn)
+            self._wake()
         return "busy" if self._busy() else "parked"
 
     def _wakes(self, entry: dict[str, Any]) -> bool:
@@ -2168,21 +2205,29 @@ class Agent:
         run = asyncio.current_task()
         if run is not None and run is self._work_refused_in:
             return None
-        running = [h for h, t in self.task_assignments.items() if not t.done()]
-        if not running:
+        going_on = self._work_going_on()
+        if going_on is None:
             return None
         self._work_refused_in = run
+        return (
+            f"[error] {going_on} (If you don't need that work any more, call "
+            "`complete` again: that stops it.)"
+        )
+
+    def _work_going_on(self) -> str | None:
+        """What ending its task now would stop, or None."""
+        running = [h for h, t in self.task_assignments.items() if not t.done()]
+        if self._run_answering or not running:
+            return None  # (an answer's end stops nothing)
         named = []
         for h in running[:8]:
             who = self.org.agents.get(self.task_targets.get(h, ""))
             named.append(f"{h} ({who.name})" if who is not None else h)
         shown = ", ".join(named) + (" ..." if len(running) > 8 else "")
         return (
-            f"[error] Work you assigned is still going on: {shown}. Ending your task "
+            f"Work you assigned is still going on: {shown}. Ending your task "
             "now stops it where it is, and what it had to say is lost. "
-            "`await_results` those handles first, then `complete` with how they went. "
-            "(If you don't need that work any more, call `complete` again: that stops "
-            "it.)"
+            "`await_results` those handles first, then `complete` with how they went."
         )
 
     def _placeholder_refusal(self, args: dict[str, Any]) -> str | None:
@@ -2446,6 +2491,17 @@ class Agent:
                 f"(this one is {len(text):,}): put the long part in a workspace file "
                 "and send its path"
             )
+        *then, sent = self._talk.get(target.id, (0, 0, 0))
+        if then != [self._acts, target._acts]:
+            sent = 0
+        if sent >= _MAX_TALK:
+            return (
+                f"[error] Not sent: your last {sent} messages to {target.name} came "
+                "with no work by either of you in between. Leave it at that: go on "
+                "with your work, or end your task. (Something still to be done? Do "
+                "it or `assign` it; after that you can message them again.)"
+            )
+        self._talk[target.id] = (self._acts, target._acts, sent + 1)
         self._emit("mail", to_id=target.id, to_name=target.name, text=text)
         was = target.status
         how = target.receive_mail(text, self)
@@ -2472,7 +2528,7 @@ class Agent:
         )
 
     async def _tool_wait_for_messages(self, seconds: int = 120) -> str:
-        if self.inbox:
+        if self._mail_now():
             return "You have new messages; they're shown next."
         limit = max(1, min(int(seconds or 120), 900))
         self.waiting_on = ["(messages)"]
@@ -2816,6 +2872,7 @@ class Agent:
 
     async def _run_loop(self, waits: list[dict[str, Any]] | None = None) -> RunResult:
         empty_turn_count = 0
+        silences = 0  # see _MAX_SILENT
         model_override = self._model_override()
         # Turns that only waited on the team (await_results /
         # wait_for_messages that blocked, and brought something: mail, a
@@ -2945,11 +3002,13 @@ class Agent:
                     a.spent_tokens() for a in self.org.agents.values()
                 )
                 if total > CONFIG.max_session_tokens:
-                    self._set_status("error", error="Session token budget exceeded")
-                    return self._result(
-                        kind="error",
-                        error=f"Session token budget of {CONFIG.max_session_tokens} tokens exceeded (used {total})",
+                    err = (
+                        f"Session token budget of {CONFIG.max_session_tokens} tokens "
+                        f"exceeded (used {total})"
                     )
+                    self._set_status("error", error=err)
+                    self._emit("error", message=err)
+                    return self._result(kind="error", error=err)
 
             content = _whole_text(response.get("content", "") or "")
             tool_calls = response.get("tool_calls", []) or []
@@ -2981,23 +3040,31 @@ class Agent:
                 empty_turn_count += 1
                 cut_off = response.get("finish_reason") == "length"
                 said = content.strip()
-                if (
-                    empty_turn_count >= 2
-                    and said
-                    and (
-                        unfinished := self._unread_mail_refusal("complete")
-                        or self._unanswered_refusal("complete")
-                        or self._running_work_refusal()
-                        or self._reply_work_refusal()
+                if empty_turn_count >= 2 and (
+                    unfinished := self._unread_mail_refusal("complete")
+                    or self._unanswered_refusal("complete")
+                    or (
+                        self._running_work_refusal()
+                        if said
+                        # (Nothing to take as its report: told until it says
+                        # something. A CEO that twice only thought "I'm
+                        # waiting for them" ended the whole company's work.)
+                        else self._work_going_on()
+                        if silences < _MAX_SILENT
+                        else None
                     )
+                    or self._reply_work_refusal()
                 ):
-                    # Taken as its report below, that would end its task over
+                    # Taken as its end below, that would end its task over
                     # mail it hasn't read or work still going on, as a
                     # `complete` would: told the same.
                     self._add_note(
-                        UNFINISHED_PREFIX + unfinished.removeprefix("[error] ")
+                        (UNFINISHED_PREFIX if said else SILENT_PREFIX)
+                        + unfinished.removeprefix("[error] ")
                     )
+                    silences += not said
                     empty_turn_count = 0
+                    cut_off_last = cut_off
                     continue
                 if empty_turn_count >= 2 and said:
                     # It's answering in prose instead of calling `complete`:
@@ -3024,7 +3091,7 @@ class Agent:
                 self._add_note(CUT_OFF_NUDGE if cut_off else NO_TOOL_CALL_NUDGE)
                 cut_off_last = cut_off
                 continue
-            empty_turn_count = 0
+            empty_turn_count = silences = 0
 
             for i, tc in enumerate(tool_calls):
                 name = tc["name"]
@@ -3032,11 +3099,17 @@ class Agent:
                     args = _load_arguments(tc["arguments"])
                 except (ValueError, TypeError) as e:  # JSONDecodeError is a ValueError
                     # (The stored call already holds {}: _build_assistant_message.)
-                    err = (
-                        f"[tool_args_error] Invalid arguments for {name}: {e}. You "
-                        f"sent: {_clip(str(tc['arguments']), 300)} -- call it again "
-                        "with a JSON object."
-                    )
+                    if (
+                        response.get("finish_reason") == "length"
+                        and tc is tool_calls[-1]
+                    ):
+                        err = _cut_off_call(name)
+                    else:
+                        err = (
+                            f"[tool_args_error] Invalid arguments for {name}: {e}. "
+                            f"You sent: {_clip(str(tc['arguments']), 300)} -- call it "
+                            "again with a JSON object."
+                        )
                     self.messages.append(
                         {"role": "tool", "tool_call_id": tc["id"], "content": err}
                     )
@@ -3422,6 +3495,8 @@ class Agent:
                 f"[unknown_tool] {name} is not one of your tools.{hint} "
                 f"Yours: {', '.join(sorted(own))}."
             )
+        if name not in _TALK_TOOLS:
+            self._acts += 1
         if REGISTRY.dispatcher(name) is None:
             # Called below with its arguments as keywords: one the schema
             # doesn't have (a `message` with `task_handles: []`) was a

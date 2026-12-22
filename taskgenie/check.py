@@ -131,6 +131,8 @@ def classify(content: str) -> str | None:
             return "complete_tasks_running"
         if body.startswith("You assigned ") and "while answering" in body:
             return "reply_work"
+        if body.startswith("Not sent: your last "):
+            return "only_talk"
         if body.startswith("Nothing was reviewed"):
             return "review_unknown_task"
         if body.startswith("Your list is as it was"):
@@ -141,6 +143,8 @@ def classify(content: str) -> str | None:
     if text.startswith("[tool_args_error]"):
         if text.startswith("[tool_args_error] Invalid arguments for"):
             return "bad_args_json"
+        if "call was cut off at the output limit" in text:
+            return "call_cut_off"
         return "bad_args_schema"
     if text.startswith("[paused] "):
         return "paused"
