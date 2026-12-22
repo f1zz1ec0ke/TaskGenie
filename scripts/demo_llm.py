@@ -108,6 +108,30 @@ def _titled(messages: list[dict[str, Any]], call: dict[str, Any]) -> dict[str, A
     return call
 
 
+# What TaskGenie says itself, in `user` messages of its own.
+_NOT_A_TASK = (
+    "[archived summary",
+    "You did not call",
+    "Your last replies had neither text nor a tool call",
+    "Continue. (The session was paused",
+)
+
+
+# A message it was stopped before answering comes in one with its next task,
+# closed by TaskGenie with a note that ends so.
+_NEVER_ANSWERED = "Don't answer it now. What follows is new.]"
+
+
+def _open_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`messages`, without mail that needs no answer any more."""
+    return [
+        dict(m, content=m["content"].rpartition(_NEVER_ANSWERED)[2].strip())
+        if m.get("role") == "user" and _NEVER_ANSWERED in str(m.get("content"))
+        else m
+        for m in messages
+    ]
+
+
 def _is_task(msg: dict[str, Any]) -> bool:
     if msg.get("role") != "user":
         return False
@@ -115,7 +139,7 @@ def _is_task(msg: dict[str, Any]) -> bool:
     if text.startswith(("[Message from", "[Reply from")):
         # Mail -- unless it's what woke an idle agent to answer it.
         return "You're between assignments" in text
-    return not text.startswith(("[archived summary", "You did not call"))
+    return not text.startswith(_NOT_A_TASK)
 
 
 def _since_task(
@@ -626,16 +650,13 @@ def _mail_step(
     _turns, task, after = _since_task(messages)
     open_handles = _open_handles(after)
     if task.startswith(_MAIL_PREFIXES):
-        # Woken between assignments to answer: answer, done.
-        if not any(m.get("role") == "assistant" for m in after):
-            state = "my file is written" if worker else "my team's work is delivered"
-            return {
-                "content": "Answering.",
-                "calls": [
-                    _call("complete", report=f"All good: {state}; nothing pending.")
-                ],
-            }
-        return None
+        # Woken between assignments to answer: answer (again, if that call
+        # went wrong), done.
+        state = "my file is written" if worker else "my team's work is delivered"
+        return {
+            "content": "Answering.",
+            "calls": [_call("complete", report=f"All good: {state}; nothing pending.")],
+        }
     last = messages[-1] if messages else {}
     text = str(last.get("content", ""))
     if _is_mail(last):
@@ -826,6 +847,7 @@ def _company_plan(
     if step is not None:
         return step
     _turns, task, after = _since_task(messages)
+    task = task.removesuffix(_mail_part(task) or "").strip()  # (not mail with it)
     if who == "CEO" and (chat := _chat_followup(task)) is not None:
         return chat
     outcomes = _outcomes(after)
@@ -839,6 +861,12 @@ def _company_plan(
             .lower()
             .replace("//", "/")
         )
+        if "you haven't seen this version" in str(messages[-1].get("content")):
+            # Its own from before a restart, say: looked at first, as told.
+            return {
+                "content": f"Reading {path}.md first.",
+                "calls": [_call("read_workspace", path=f"{path}.md")],
+            }
         if not wrote:
             return {
                 "reasoning": f"My part: {task[:80]}. One file, kept small.",
@@ -860,11 +888,13 @@ def _company_plan(
     kids = company.children(who)
     known = _known(messages)
     missing = [k for k in kids if k not in known]
-    # (Its list, once: also in what a compaction left of the history.)
+    # (Its list, once: also in what a compaction left of the history. Not
+    # what it said itself, or was told in a message.)
     listed = any(
         re.search(r"\b\d+ of \d+ done|is that already", str(m.get("content") or ""))
         for m in messages
-        if m.get("role") != "system"
+        if m.get("role") == "tool"
+        or str(m.get("content") or "").startswith("[archived summary")
     )
     items = [] if listed else [_call("deliverables", add=[f"{k} part" for k in kids])]
     if items and not missing:
@@ -1075,7 +1105,7 @@ def make_app(
                 gate.release()
 
     async def respond(request: web.Request, req: dict[str, Any]) -> web.StreamResponse:
-        messages = req.get("messages", [])
+        messages = _open_messages(req.get("messages", []))
         who = _who(messages)
         stats["by_role"][role_of(who)] += 1
         fault = _pick_fault(rng) if chaos and rng.random() < chaos else None

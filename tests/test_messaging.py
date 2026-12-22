@@ -23,6 +23,7 @@ from taskgenie.check import classify
 from taskgenie.events import BUS, Event
 from taskgenie.interaction import PromptBroker
 from taskgenie.org import current_org
+from taskgenie.prompts import NEVER_ANSWERED_NOTE
 from taskgenie.result import RunResult
 from taskgenie.viewmodel import ViewModel
 from taskgenie.web.hub import CommandError, Connection, WebHub
@@ -374,6 +375,68 @@ async def test_mail_that_comes_as_a_run_ends_is_answered() -> None:
     finally:
         restore()
     print("[mail_that_comes_as_a_run_ends_is_answered] OK")
+
+
+async def test_a_message_left_unanswered_is_closed_before_the_next_task() -> None:
+    """An idle agent woken to answer, and stopped before it did, got its next
+    task right after "do only what the message asks, then call `complete`"
+    (user messages in a row reach the server as one): it answered, and
+    nothing of the task was done. However far it had come, and however it
+    was stopped: a kill included."""
+    stuck = asyncio.Event()
+    looks_first = False
+    fails = False
+
+    async def eng(_n: int, messages: list) -> Any:
+        if fails:
+            raise RuntimeError("the server is gone")
+        last = str(messages[-1]["content"])
+        if "How is it going?" in last and looks_first:
+            return reply(tc("s", "check_status"))
+        if "And now?" not in last and not last.startswith(("Build", "Test")):
+            stuck.set()
+            await asyncio.sleep(60)
+        return reply(tc("c", "complete", report="ok"))
+
+    def said(agent: Agent) -> list[str]:
+        return [m["content"] for m in agent.messages if m["role"] == "user"]
+
+    restore = install(ScriptLLM({"Eng": eng}))
+    try:
+        for looks_first in (False, True):
+            _ceo, mgr, _dev = make_team()
+            stuck.clear()
+            mgr.post_user_message("How is it going?")
+            await asyncio.wait_for(stuck.wait(), 5)
+            # (What a kill leaves on disk: no `finally` ran.)
+            Agent.bulk_load({mgr.id: json.loads(json.dumps(mgr.to_dict()))})
+            killed = current_org().agents[mgr.id]
+            for t in list(mgr.side_tasks):
+                t.cancel()
+            await asyncio.gather(*mgr.side_tasks, return_exceptions=True)
+            for agent in (mgr, killed):
+                for task in ("Build the engine", "Test it"):
+                    assert (await agent.run(task)).kind == "done"
+                texts = said(agent)
+                assert "How is it going?" in texts[0] and "`complete`" in texts[0]
+                assert texts[1:] == [NEVER_ANSWERED_NOTE, "Build the engine", "Test it"]
+        assert not is_instruction({"role": "user", "content": NEVER_ANSWERED_NOTE})
+
+        # One it did answer needs none; one its model failed at does.
+        mgr.post_user_message("And now?")
+        await _wait_until(lambda: not mgr._busy())
+        await mgr.run("Build more")
+        assert said(mgr)[-1] == "Build more"
+        assert said(mgr).count(NEVER_ANSWERED_NOTE) == 1, said(mgr)
+        fails = True
+        mgr.post_user_message("And now?")
+        await _wait_until(lambda: not mgr._busy())
+        fails = False
+        await mgr.run("Test more")
+        assert said(mgr)[-2:] == [NEVER_ANSWERED_NOTE, "Test more"], said(mgr)
+    finally:
+        restore()
+    print("[a_message_left_unanswered_is_closed_before_the_next_task] OK")
 
 
 async def test_the_user_wakes_an_idle_agent_too() -> None:
@@ -795,6 +858,7 @@ async def _async_tests(root: Path) -> None:
     await test_two_agents_cant_wake_each_other_forever()
     await test_two_agents_dont_just_talk_forever()
     await test_mail_that_comes_as_a_run_ends_is_answered()
+    await test_a_message_left_unanswered_is_closed_before_the_next_task()
     await test_the_user_wakes_an_idle_agent_too()
     await test_who_may_message_whom()
     test_leads_message_any_lead()

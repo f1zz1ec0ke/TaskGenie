@@ -41,6 +41,7 @@ from taskgenie.org import Org, current_org
 from taskgenie.prompts import (
     CUT_OFF_NUDGE,
     DATE_NOTE_PREFIX,
+    NEVER_ANSWERED_NOTE,
     NO_TOOL_CALL_NUDGE,
     SILENT_PREFIX,
     UNFINISHED_PREFIX,
@@ -609,6 +610,9 @@ class Agent:
         # meanwhile is part of that.
         self.deliverables = Deliverables()
         self._works_on: list[str] | None = None
+        # Its last run was to answer a message, and ended before it had
+        # (see NEVER_ANSWERED_NOTE).
+        self._unanswered = False
         # Message-count high-water mark from the last (successful or
         # no-op) compaction attempt. _maybe_compact uses it to avoid
         # re-triggering every turn when one compact didn't bring the
@@ -710,6 +714,7 @@ class Agent:
             "files_touched": dict(self.files_touched),
             "deliverables": self.deliverables.to_dict() if self.deliverables else None,
             "works_on": self._works_on,
+            "unanswered": self._unanswered,
         }
 
     def _count_usage(self, usage: dict[str, Any]) -> None:
@@ -787,6 +792,7 @@ class Agent:
         agent.files_touched = dict(d.get("files_touched", {}) or {})
         agent.deliverables = Deliverables(d.get("deliverables"))
         agent._works_on = d.get("works_on")
+        agent._unanswered = bool(d.get("unanswered"))
         agent.paused = False
         agent._resume_event = None
         agent._revision = 0
@@ -1424,6 +1430,9 @@ class Agent:
         base_before = self._run_compaction_base
         self._run_compaction_base = dict(self.compaction_stats)
         files_before, self._run_files = self._run_files, set()
+        if self._unanswered:
+            self._add_note(NEVER_ANSWERED_NOTE)
+        self._unanswered = answering
         self.messages.append({"role": "user", "content": task})
         # (Not a message to answer, nor the answer or help it was waiting for:
         # with those it goes on with what it was doing.)
@@ -1441,7 +1450,9 @@ class Agent:
         if answering:
             self._status_before_reply = before[0]
             try:
-                return await self._run_body(drain=False)
+                result = await self._run_body(drain=False)
+                self._unanswered = result.kind in ("error", "exhausted")
+                return result
             finally:
                 self._status_before_reply = None
                 # Back to the assignment's counts (and its files: a reply's
@@ -3943,6 +3954,7 @@ class Agent:
         self.files_touched = {}
         self._items_changed(self.deliverables.end(f"{self.name} got a new charter"))
         self._works_on = None
+        self._unanswered = False
         # (What was assigned under it and still runs is stopped below.)
         self.task_assignments = {
             h: t for h, t in self.task_assignments.items() if not t.done()

@@ -283,12 +283,14 @@ async def test_a_rehired_lead_has_none_of_its_old_tasks() -> None:
         mgr.task_targets["h-running"] = dev.id
         await asyncio.sleep(0)
         assert set(mgr._undelivered_results()) == {"h-unread", "h-before"}
+        mgr._unanswered = True
 
         assert "Rehired" in ceo._tool_rehire(mgr.id, "You are Eng, on other work")
         await asyncio.gather(running, return_exceptions=True)
         assert running.cancelled()
         saved = mgr.to_dict()
         assert saved["pending_results"] == {} and saved["read_results"] == {}
+        assert saved["unanswered"] is False, "nor a message it never answered"
         # (The one that was still running is known until it has stopped.)
         assert set(saved["task_targets"]) == {"h-running"}, saved["task_targets"]
     finally:

@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import sys
 import tempfile
 import time
+from collections import Counter
+from functools import partial
 from pathlib import Path
 
 import aiohttp
@@ -22,12 +25,13 @@ from aiohttp.test_utils import TestServer
 from taskgenie import agent as agent_module
 from taskgenie import archivist as archivist_module
 from taskgenie.agent import Agent
+from taskgenie.event_logger import iter_events
 from taskgenie.llm import LMStudioClient
 from taskgenie.prompts import worker_prompt
-from taskgenie.runner import RunOptions, SessionManager
+from taskgenie.runner import ActiveSession, RunOptions, SessionManager
 from taskgenie.session import Session
 from tests.fakes import demo_module
-from tests.helpers import isolated, quiet_console
+from tests.helpers import dangling, isolated, quiet_console, wait_for
 
 
 async def _rehearse(
@@ -106,6 +110,138 @@ async def test_company_with_chaos_finishes_within_the_slots(tmp_path: Path) -> N
         f"[company_with_chaos_finishes_within_the_slots] OK "
         f"({len(agents)} agents, {stats['requests']} calls, "
         f"faults {dict(stats['faults'])}, {elapsed:.1f}s)"
+    )
+
+
+def _settled(active: ActiveSession) -> bool:
+    return active.hold == "paused" or not active.running
+
+
+async def test_a_company_comes_through_pauses_restarts_and_mail(
+    tmp_path: Path,
+) -> None:
+    """At random moments: a pause, a restart on top of it (as an update is
+    installed), a message from the user to anyone, one agent held for a
+    moment, a server's error. Each pause is over soon, nothing is stopped
+    mid-task by it, and the company delivers what it would have: everyone's
+    work, each task given once."""
+    seed = random.randrange(10_000)
+    rng = random.Random(seed)
+    demo = demo_module()
+    # (Not those an agent may end by: here nobody's work is lost.)
+    ends = ("context", "empty", "text_call")
+    demo.FAULTS = tuple(f for f in demo.FAULTS if f[0] not in ends)
+    shape = demo.Company(40)
+    server = TestServer(
+        demo.make_app(4, False, True, company=40, chaos=0.08, seed=seed, slots=8)
+    )
+    await server.start_server()
+    did: Counter[str] = Counter()
+
+    async def meddle(manager: SessionManager, active: ActiveSession) -> None:
+        """For a moment, or until the session's over."""
+        for _ in range(rng.randrange(1, 6)):
+            if not active.running:
+                return
+            did[what := rng.choice(("mail", "hold one", "hold all"))] += 1
+            who = rng.random()
+
+            def one(what: str = what, who: float = who) -> Agent:
+                assert active.org is not None
+                agents = list(active.org.agents.values())
+                agent = agents[int(who * len(agents))]
+                if what == "mail":
+                    agent.post_user_message("How is it going?")
+                else:
+                    agent.pause()
+                return agent
+
+            try:
+                if what == "hold all":
+                    await manager.pause(active.session_id)
+                    await asyncio.sleep(rng.uniform(0, 0.3))
+                    await manager.unpause(active.session_id)
+                    continue
+                agent = await active.call(one)
+                await asyncio.sleep(rng.uniform(0, 0.3))
+                if what == "hold one":
+                    await active.call(agent.resume)
+            except RuntimeError:  # (it has just ended)
+                return
+
+    with isolated(
+        tmp_path,
+        base_url=f"http://{server.host}:{server.port}/v1",
+        api_key="x",
+        model="demo",
+        max_concurrent_llm=8,
+        stream=True,
+    ):
+        client = LMStudioClient()
+        saved_archivist = archivist_module.LLM
+        agent_module.LLM = client
+        archivist_module.LLM = client
+        sid = ""
+        code = None
+        try:
+            for restart in range(7):
+                manager = SessionManager(
+                    broker=None,
+                    console=quiet_console(),
+                    options=RunOptions(headless=True),
+                )
+                try:
+                    if sid:
+                        active = await manager.resume_async(sid)
+                    else:
+                        active = manager.start_new("Rehearse the whole company")
+                    sid = active.session_id
+                    over = asyncio.ensure_future(active.wait())
+                    await asyncio.wait({over}, timeout=rng.uniform(0.1, 0.8))
+                    await meddle(manager, active)
+                    if restart == 6:
+                        await asyncio.wait({over}, timeout=60)
+                    if not active.running:
+                        code = await asyncio.wait_for(over, 20)
+                        break
+                    assert restart < 6, f"it never finished (seed {seed})"
+                    try:
+                        await manager.pause(sid)
+                        await wait_for(partial(_settled, active), 20)
+                    except RuntimeError:  # (it has just ended)
+                        pass
+                    if not active.running:
+                        code = await asyncio.wait_for(over, 20)
+                        break
+                finally:
+                    await manager.shutdown()
+                did["restart"] += 1
+                saved = Session.load(sid).data
+                for agent in saved.agents.values():
+                    assert not dangling(agent["messages"]), (agent["name"], seed)
+        finally:
+            archivist_module.LLM = saved_archivist
+        session = Session.load(sid)
+        rows = [row for _offset, row in iter_events(session.events_path)]
+    await server.close()
+    agents = session.data.agents
+    ended = Counter(a["status"] for a in agents.values())
+    assert (code, ended) == (0, {"done": shape.total}), (code, ended, seed, did)
+    files = [f for f in session.project_dir.rglob("*.md") if f.name != "README.md"]
+    assert len(files) >= shape.depts * shape.workers, (len(files), seed)
+    # Nobody was given its work again, or told that some was lost.
+    assigned = Counter(r["data"]["agent_id"] for r in rows if r["kind"] == "assign")
+    assert set(assigned.values()) == {1}, (assigned.most_common(3), seed)
+    told = [
+        str(m.get("content"))
+        for a in agents.values()
+        for m in a["messages"]
+        if m.get("role") == "tool"
+    ]
+    assert not [t for t in told if "no longer live" in t or "was lost" in t], seed
+    print(
+        f"[a_company_comes_through_pauses_restarts_and_mail] OK (seed {seed}, "
+        f"{dict(did)})"
     )
 
 
@@ -254,6 +390,10 @@ def main() -> int:
     test_the_demo_ceo_retries_a_refused_assignment()
     root = Path(tempfile.mkdtemp(prefix="tg-rehearsal-"))
     asyncio.run(test_company_with_chaos_finishes_within_the_slots(root))
+    (root / "restarts").mkdir()
+    asyncio.run(
+        test_a_company_comes_through_pauses_restarts_and_mail(root / "restarts")
+    )
     (root / "compact").mkdir()
     asyncio.run(test_an_agent_compacts_itself_over_http(root / "compact"))
     print("\nRehearsal passed.")

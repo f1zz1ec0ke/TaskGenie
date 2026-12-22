@@ -243,7 +243,8 @@ failing version to support, such as sessions saved before a field existed
   `manager.latest.org`.
 - Scale and failure modes: `tests/test_rehearsal.py` runs the demo
   model's generated company with injected faults against the real LLM
-  client and queue; `tests/test_multi_session.py` runs five of those
+  client and queue, once through random pauses, restarts and mail (a
+  failure says its seed); `tests/test_multi_session.py` runs five of those
   sessions at once (one paused mid-run, one stopped) and checks they share
   only the model's slots; `python scripts/web_smoke.py` drives a browser.
 - Use `tempfile.mkdtemp()` not `with TemporaryDirectory() as d:` for

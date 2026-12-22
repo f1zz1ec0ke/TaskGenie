@@ -10,18 +10,23 @@ Standalone: `python -m tests.test_jobs`. The runner is the tests' own
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from taskgenie import agent as agent_module
 from taskgenie.config import CONFIG
+from taskgenie.interaction import PromptBroker
+from taskgenie.runner import RunOptions, SessionManager
 from taskgenie.tools import jobs, work
 from tests.fakes import ScriptLLM, reply
-from tests.helpers import install, make_team, tc
+from tests.helpers import install, isolated, make_team, quiet_console, tc, wait_for
 
 
 def _port() -> int:
@@ -231,6 +236,46 @@ async def test_a_pause_stops_the_jobs_of_who_waits_for_messages() -> None:
     print("[a_pause_stops_the_jobs_of_who_waits_for_messages] OK")
 
 
+async def test_pausing_a_session_stops_them_too(tmp_path: Path) -> None:
+    """The same, from Pause in the browser: paused, no job is left running."""
+
+    def ceo(n: int, messages: list) -> Any:
+        if n == 0:
+            hire = {"name": "Dev", "role_type": "worker", "role_prompt": "build"}
+            return reply(tc("h", "hire", **hire))
+        said = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+        if n == 1:
+            return reply(tc("a", "assign", agent_id=said[0]["agent_id"], task="go"))
+        return reply(tc("w", "await_results", task_handles=[said[1]["task_handle"]]))
+
+    def dev(n: int, _messages: list) -> Any:
+        if n == 0:
+            return reply(tc("j", "start_job", code="sleep 600", language="shell"))
+        return reply(tc("m", "wait_for_messages", timeout_seconds=60))
+
+    with isolated(tmp_path, max_depth=1):
+        agent_module.LLM = ScriptLLM({"CEO": ceo, "Dev": dev})  # type: ignore[assignment]
+        manager = SessionManager(
+            broker=PromptBroker(), console=quiet_console(), options=RunOptions()
+        )
+        try:
+            active = manager.start_new("build it")
+
+            def worker() -> Any:
+                agents = list(active.org.agents.values()) if active.org else []
+                return next((a for a in agents if a.name == "Dev"), None)
+
+            await wait_for(lambda: worker() is not None and worker().waiting_on)
+            assert jobs._running(worker().id)
+            await manager.pause(active.session_id)
+            await wait_for(lambda: active.hold == "paused")
+            await wait_for(lambda: not jobs._running(worker().id), 5)
+        finally:
+            await manager.shutdown()
+            jobs.stop_all(wait=2)
+    print("[pausing_a_session_stops_them_too] OK")
+
+
 async def test_a_pause_empties_the_line_for_code_too() -> None:
     """Snippets waiting for a slot ran after the pause had begun, one after
     the other: with a slow one in front, the session wasn't paused for as
@@ -356,6 +401,7 @@ async def _async_tests() -> None:
     await test_jobs_end_with_the_agents_run()
     await test_a_pause_stops_jobs_and_job_status_says_so()
     await test_a_pause_stops_the_jobs_of_who_waits_for_messages()
+    await test_pausing_a_session_stops_them_too(Path(tempfile.mkdtemp()))
     await test_a_pause_empties_the_line_for_code_too()
     await test_the_caps_refuse()
     await test_a_job_stops_at_its_maximum_lifetime()

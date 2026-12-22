@@ -230,6 +230,16 @@ specific changes needed. Don't rubber-stamp.
 # the Archivist skips them when pinning the latest instruction.
 MAIL_PREFIXES = ("[Message from", "[Reply from")
 
+# Before an agent's next task, when it never answered the message that woke
+# it (Agent._start_reply_run: the session was stopped, the model failed): user
+# messages in a row reach the server as one, so its new task came right after
+# "do only what the message asks, then call `complete`" -- and answering was
+# all that was done of it.
+NEVER_ANSWERED_NOTE = (
+    "[You were stopped before you had answered that message, and whoever sent "
+    "it knows. Don't answer it now. What follows is new.]"
+)
+
 # Injected as a `user` message when an agent's turn has no tool calls.
 # Shared with the Archivist so it can tell this harness nudge apart from
 # real instructions (task assignments, user follow-ups, answers) when
