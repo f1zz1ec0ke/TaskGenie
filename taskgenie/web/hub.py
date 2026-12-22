@@ -468,6 +468,7 @@ class WebHub:
                                 if aid == conn.watching
                             ],
                             "chat": change.get("chat", []),
+                            "deliverables": change.get("deliverables", {}),
                             "session": change.get("session"),
                         }
                     )

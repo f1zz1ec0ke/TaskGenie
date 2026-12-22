@@ -270,6 +270,10 @@ class ViewModel:
         self.chat: deque[dict[str, Any]] = deque(maxlen=CHAT_CAP)
         self.chat_seq = 0  # ids for chat entries (the browser keys on them)
         self._new_chat: list[dict[str, Any]] = []
+        # Each lead's list of deliverables, in its order: agent id -> item id
+        # -> the item (deliverables.Item.public).
+        self.deliverables: dict[str, dict[str, dict[str, Any]]] = {}
+        self._new_deliverables: dict[str, dict[str, dict[str, Any]]] = {}
         # task handle -> the agent it was assigned to (for `waiting_on`)
         self.handles: dict[str, str] = {}
         # agent_id -> (tool, args) of the call awaiting its result
@@ -674,6 +678,21 @@ class ViewModel:
             f"{view.name} review {verdict}: {trunc(feedback, 100)}",
             "success" if accepted else "warn",
         )
+
+    def _on_deliverables(self, event: Event, data: dict[str, Any]) -> None:
+        mine = self.deliverables.setdefault(event.agent_id, {})
+        new = self._new_deliverables.setdefault(event.agent_id, {})
+        for item in data.get("items") or []:
+            before = mine.get(item["id"], {}).get("state")
+            mine[item["id"]] = new[item["id"]] = item
+            if item["state"] == "done" != before and not data.get("replay"):
+                self._log(
+                    event,
+                    "deliverable",
+                    f"{event.agent_name} accepted {trunc(item['title'], 100)} "
+                    f"({data.get('done')} of {data.get('total')} done)",
+                    "success",
+                )
 
     def _on_fire(self, event: Event, data: dict[str, Any]) -> None:
         view = self._view(event)
@@ -1098,6 +1117,9 @@ class ViewModel:
         out["agents"] = {aid: v.summary() for aid, v in self.agents.items()}
         out["log"] = list(self.log)[-log_tail:]
         out["chat"] = list(self.chat)
+        out["deliverables"] = {
+            aid: list(items.values()) for aid, items in self.deliverables.items()
+        }
         return out
 
     def agent_detail(self, agent_id: str) -> dict[str, Any] | None:
@@ -1114,6 +1136,7 @@ class ViewModel:
             or self._new_log
             or self._new_activity
             or self._new_chat
+            or self._new_deliverables
             or self._session_dirty
         ):
             return None
@@ -1126,6 +1149,10 @@ class ViewModel:
             "log": self._new_log,
             "activity": self._new_activity,
             "chat": self._new_chat,
+            "deliverables": {
+                aid: list(items.values())
+                for aid, items in self._new_deliverables.items()
+            },
         }
         if self._session_dirty or self._dirty_agents:
             session = self.session_json()
@@ -1139,6 +1166,7 @@ class ViewModel:
         self._new_log = []
         self._new_activity = []
         self._new_chat = []
+        self._new_deliverables = {}
         self._session_dirty = False
         return out
 

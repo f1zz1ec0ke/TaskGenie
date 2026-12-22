@@ -18,7 +18,7 @@ from taskgenie.replay import VIEW_STATE_VERSION
 from taskgenie.viewmodel import ViewModel
 
 # (VIEW_STATE_VERSION, digest of the view `_EVENTS` give with it)
-RECORDED = (8, "825a0c2b2903f2d9")
+RECORDED = (9, "f072d87f4872ed21")
 
 _CEO, _LEAD, _DEV = "ceo-1", "lead-1", "dev-1"
 
@@ -105,6 +105,10 @@ def _events() -> list[dict[str, Any]]:
     add("complete", _DEV, report="an answer", reply=True)
     add("complete", _DEV, report="written")
     add("review", _LEAD, accepted=False, feedback="no tests")
+    item = {"id": "d1", "title": "The game", "state": "active", "agents": [_LEAD]}
+    add("deliverables", _CEO, items=[item], done=0, total=1)
+    add("deliverables", _CEO, items=[{**item, "state": "done"}], done=1, total=1)
+    add("deliverables", _CEO, items=[{**item, "state": "done"}], replay=True)
     add("rehire", _LEAD, agent_id=_DEV, agent_name="Dev")
     add("control", _DEV, action="fire", reason="slow")
     add("fire", _LEAD, agent_name="Dev", reason="slow")

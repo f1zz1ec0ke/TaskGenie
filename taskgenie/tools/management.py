@@ -60,6 +60,15 @@ _ASSIGN_SCHEMA = {
                     "type": "string",
                     "description": "The specific task you want this subordinate to complete.",
                 },
+                "deliverables": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "The items of your `deliverables` list this is for, by id "
+                        "(['d2']). They show as in progress until you accept the "
+                        "result with `review`. New work for a finished one reopens it."
+                    ),
+                },
             },
             "required": ["agent_id", "task"],
         },
@@ -105,9 +114,11 @@ _REVIEW_SCHEMA = {
     "function": {
         "name": "review",
         "description": (
-            "Record your review of a completed task. Use `accepted=false` with feedback "
-            "if you intend to re-assign, rehire, or fire. Returns nothing actionable — "
-            "purely for narration & audit."
+            "Record your verdict on a finished task. The deliverables it was for are "
+            "done once you accept it, and only then: a finished result you haven't "
+            "reviewed shows as awaiting your review. Use `accepted=false` with feedback "
+            "if you intend to re-assign, rehire, or fire (the feedback is for the "
+            "record: tell them in the next `assign`)."
         ),
         "parameters": {
             "type": "object",
@@ -286,6 +297,68 @@ _SUGGEST_FOLLOW_UP_SCHEMA = {
     },
 }
 
+
+_DELIVERABLES_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "deliverables",
+        "description": (
+            "Your list of what you have to deliver. The user follows the work by it, "
+            "and it's yours to keep when your history is summarised. One item for each "
+            "thing you'd accept on its own: an outcome ('Track editor'), not a step or "
+            "an agent. Name the item in `assign`, and its state follows the work: in "
+            "progress, blocked, finished, and done once you accept the result with "
+            "`review`. So don't report progress here; call this when the plan changes, "
+            "which it may at any time: `add` items, `change` some (reword, drop, "
+            "reopen a finished one). Without arguments it shows the list. The leads "
+            "under you keep lists of their own, shown under the item they work on: "
+            "don't copy their parts into yours.\n"
+            "What it can't do, it says, and does the rest: (1) no such item: use the "
+            "id it was given (d1, d2, ...). (2) Marking one done that's still being "
+            "worked on: await the result and `review` it. (3) Dropping without a "
+            "`reason`: give one, the user sees it. (4) Adding what's there already: "
+            "`change` that one."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "add": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Titles of new items, a few words each.",
+                },
+                "change": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string", "description": "e.g. 'd2'."},
+                            "to": {
+                                "type": "string",
+                                "enum": ["reopen", "drop", "done"],
+                                "description": (
+                                    "reopen: it's to be done (again). drop: it's no "
+                                    "longer wanted. done: you accept it as it is, "
+                                    "without a task to review."
+                                ),
+                            },
+                            "title": {
+                                "type": "string",
+                                "description": "A new title, to reword it.",
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": "Why it's dropped.",
+                            },
+                        },
+                        "required": ["id"],
+                    },
+                },
+            },
+            "required": [],
+        },
+    },
+}
 
 _CHECK_STATUS_SCHEMA = {
     "type": "function",
@@ -474,6 +547,7 @@ _DIRECTORY_SCHEMA = {
 def register_management_tools() -> None:
     for schema in [
         _HIRE_SCHEMA,
+        _DELIVERABLES_SCHEMA,
         _ASSIGN_SCHEMA,
         _AWAIT_RESULTS_SCHEMA,
         _REVIEW_SCHEMA,

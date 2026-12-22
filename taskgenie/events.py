@@ -17,6 +17,9 @@ EventKind = Literal[
     "review",
     "fire",
     "rehire",
+    # A lead's list changed: `items` (only those that did), and how many of
+    # all are `done` of `total` (see deliverables.py).
+    "deliverables",
     "complete",
     "error",
     "state",

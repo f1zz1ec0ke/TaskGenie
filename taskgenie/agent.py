@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import json
 import logging
@@ -9,7 +10,7 @@ import posixpath
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -28,6 +29,7 @@ from taskgenie.context import (
     tool_output_limit_bytes,
     tool_result_room,
 )
+from taskgenie.deliverables import Deliverables, Item
 from taskgenie.events import BUS, Event
 from taskgenie.images import ImageReply
 from taskgenie.live import LIVE
@@ -427,12 +429,19 @@ def _fit_args(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | No
         elif want == "string" and not isinstance(value, str):
             out[key] = _as_text(value)
         elif want == "array":
-            if isinstance(value, str):
+            of = (spec.get("items") or {}).get("type")
+            if isinstance(value, str) and value.lstrip()[:1] in ("[", "{"):
+                # (The list, or its one object, written as JSON text.)
+                with contextlib.suppress(ValueError):
+                    value = json.loads(value)
+            if isinstance(value, str) or (of == "object" and isinstance(value, dict)):
                 value = [value]
             if not isinstance(value, list):
                 return args, f"`{key}` must be a list"
-            if (spec.get("items") or {}).get("type") == "string":
+            if of == "string":
                 value = [_as_text(v) for v in value]
+            elif of == "object" and not all(isinstance(v, dict) for v in value):
+                return args, f"`{key}` must be a list of objects"
             out[key] = value
         elif want == "integer" and (
             isinstance(value, bool) or not isinstance(value, int)
@@ -577,6 +586,11 @@ class Agent:
         # path -> "workspace" / "scratch": files this agent wrote, for the
         # fact sheet a compaction adds (the history it came from is gone).
         self.files_touched: dict[str, str] = {}
+        # A lead's list of what it has to deliver, and the item of its own
+        # lead's list it works on ([agent id, item id]): what it lists
+        # meanwhile is part of that.
+        self.deliverables = Deliverables()
+        self._works_on: list[str] | None = None
         # Message-count high-water mark from the last (successful or
         # no-op) compaction attempt. _maybe_compact uses it to avoid
         # re-triggering every turn when one compact didn't bring the
@@ -673,6 +687,8 @@ class Agent:
             "pending_results": self._undelivered_results(),
             "inbox": list(self.inbox),
             "files_touched": dict(self.files_touched),
+            "deliverables": self.deliverables.to_dict() if self.deliverables else None,
+            "works_on": self._works_on,
         }
 
     def _count_usage(self, usage: dict[str, Any]) -> None:
@@ -748,6 +764,8 @@ class Agent:
             {**m, "seq": 0} for m in d.get("inbox", []) or [] if isinstance(m, dict)
         ]
         agent.files_touched = dict(d.get("files_touched", {}) or {})
+        agent.deliverables = Deliverables(d.get("deliverables"))
+        agent._works_on = d.get("works_on")
         agent.paused = False
         agent._resume_event = None
         agent._revision = 0
@@ -799,7 +817,7 @@ class Agent:
         """Rehydrate a previously-saved set of agents into `org` (default:
         the current one), replacing whatever agents it had.
 
-        Re-emits `spawn`/`state`/`blocked` events tagged `replay=True` so
+        Re-emits `spawn`/`state`/`blocked`/`deliverables` events tagged `replay=True` so
         live views (the web UI) can rebuild the tree while persistent
         consumers (event_logger -> stats.compute) can ignore the
         replays for counter purposes.
@@ -843,6 +861,12 @@ class Agent:
                     reason=agent.blocker_reason,
                     needs=agent.blocker_needs,
                     partial_progress="",
+                    replay=True,
+                )
+            if agent.deliverables:
+                agent._publish(
+                    "deliverables",
+                    **agent._items_payload(agent.deliverables.items.values()),
                     replay=True,
                 )
 
@@ -891,6 +915,8 @@ class Agent:
             self.status_since = time.time()
         self.status = status
         self._emit("state", status=status, **extra)
+        if status == "fired":
+            self._items_changed(self.deliverables.end(f"{self.name} was fired"))
 
     def _init_runtime(self) -> None:
         """State that only lives while the process runs (not saved)."""
@@ -1699,6 +1725,12 @@ class Agent:
                     for c in self.children
                 )
             )
+        if self.deliverables:
+            done, total = self.deliverables.counts()
+            lines.append(
+                f"Your `deliverables`, {done} of {total} done: "
+                + self.deliverables.brief()
+            )
         if self._reports_saved:
             recent = list(self._reports_saved.items())[-20:]
             lines.append(
@@ -1846,8 +1878,27 @@ class Agent:
             and not self._run_task.done()
         )
 
-    def _child_finished(self, _task: asyncio.Task[Any]) -> None:
+    def _child_finished(self, task: asyncio.Task[Any]) -> None:
         self._news += 1
+        self._task_ended(task.get_name(), task)
+
+    def _task_ended(self, handle: str, task: asyncio.Task[Any]) -> None:
+        """What it was assigned for isn't being worked on any more."""
+        how = "stopped"
+        if not task.cancelled() and task.exception() is None:
+            kind = getattr(task.result(), "kind", "done")
+            how = {"done": "finished", "blocked": "blocked"}.get(kind, "stopped")
+        self._items_changed(self.deliverables.ended(handle, how))
+
+    def _items_changed(self, items: Iterable[Item]) -> None:
+        """Items of this agent's list changed: the UI shows them."""
+        items = list(items)
+        if items:
+            self._emit("deliverables", **self._items_payload(items))
+
+    def _items_payload(self, items: Iterable[Item]) -> dict[str, Any]:
+        done, total = self.deliverables.counts()
+        return {"items": [i.public() for i in items], "done": done, "total": total}
 
     def _one_run(self) -> None:
         """Refuse a run while another is going (or about to: `_own_run`). Two
@@ -2444,6 +2495,79 @@ class Agent:
             return "This run has no session to name. Go on."
         return self.org.on_name(_as_text(name))
 
+    def _tool_deliverables(
+        self,
+        add: list[str] | None = None,
+        change: list[dict[str, Any]] | None = None,
+    ) -> str:
+        mine = self.deliverables
+        if not add and not change:
+            if not mine:
+                return "Your list is empty: `add` what you have to deliver."
+            return mine.text()
+        changed: dict[str, Item] = {}
+        refused: list[str] = []
+        for row in change or []:
+            name = _as_text(row.get("id") or "")
+            item = mine.find(name)
+            if item is None:
+                refused.append(f"no item {name!r} on your list")
+                continue
+            to, title = row.get("to"), _as_text(row.get("title") or "")
+            try:
+                if title:
+                    mine.reword(item, title)
+                    changed[item.id] = item
+                if to == "done":
+                    mine.accept(item)
+                elif to == "drop":
+                    mine.drop(item, _as_text(row.get("reason") or ""))
+                elif to == "reopen":
+                    mine.reopen(item)
+                elif to or not title:
+                    raise ValueError(
+                        f"say what changes about {item.id}: `to` reopen, drop or done, "
+                        "or a new `title` (in progress and blocked follow its tasks)"
+                    )
+                changed[item.id] = item
+            except ValueError as e:
+                refused.append(str(e))
+        for title in add or []:
+            try:
+                item = mine.add(_as_text(title), self._works_on)
+                changed[item.id] = item
+            except ValueError as e:
+                refused.append(str(e))
+        self._items_changed(changed.values())
+        no = "; ".join(refused)
+        if not changed:
+            return f"[error] Your list is as it was: {no}."
+        return mine.text(changed.values()) + (f"\nNot changed: {no}." if no else "")
+
+    def _items_named(self, names: list[str]) -> list[Item] | str:
+        """The items of its list `assign` names, or what's wrong with them."""
+        found: dict[str, Item] = {}
+        for name in names:
+            item = self.deliverables.find(_as_text(name))
+            if item is None:
+                there = [
+                    f"{i.id} {i.title}"
+                    for i in self.deliverables.items.values()
+                    if i.state != "dropped"
+                ]
+                return (
+                    f"no item {name!r} on your `deliverables` list, so nothing was "
+                    "assigned. "
+                    + (
+                        f"It has: {'; '.join(there[-30:])}. `add` it"
+                        if there
+                        else "It's empty: `add` it"
+                    )
+                    + " first, or leave `deliverables` out."
+                )
+            found[item.id] = item
+        return list(found.values())
+
     def _tool_check_status(
         self, agent_ids: list[str] | None = None, depth: int = 2
     ) -> str:
@@ -2502,6 +2626,9 @@ class Agent:
                 bits.append(f'last said: "{_clip(agent.last_said, 160)}"')
             if agent.status == "blocked" and agent.blocker_reason:
                 bits.append(f"blocked: {_clip(agent.blocker_reason, 120)}")
+            if agent.deliverables:
+                done, total = agent.deliverables.counts()
+                bits.append(f"its own deliverables: {done} of {total} done")
             if agent.inbox:
                 bits.append(f"{len(agent.inbox)} unread message(s)")
             if agent.children and level >= shown_depth:
@@ -2550,6 +2677,9 @@ class Agent:
             for member in _subtree(root):
                 totals[member.status] = totals.get(member.status, 0) + 1
         summary = ", ".join(f"{n} {st}" for st, n in sorted(totals.items()))
+        if self.deliverables:
+            done, total = self.deliverables.counts()
+            note = f"Your deliverables: {done} of {total} done.\n" + note
         return (
             f"Status at {time.strftime('%H:%M:%S')} -- {sum(totals.values())} in "
             f"scope: {summary}.\n" + note + "\n".join(lines)
@@ -3276,6 +3406,8 @@ class Agent:
             return self._tool_rehire(**args)
         if name == "fire":
             return self._tool_fire(**args)
+        if name == "deliverables":
+            return self._tool_deliverables(**args)
         if name == "check_status":
             return self._tool_check_status(**args)
         if name == "message":
@@ -3350,10 +3482,15 @@ class Agent:
         )
         return {"agent_id": child.id, "name": name, "role_type": role_type}
 
-    def _tool_assign(self, agent_id: str, task: str) -> dict[str, Any]:
+    def _tool_assign(
+        self, agent_id: str, task: str, deliverables: list[str] | None = None
+    ) -> dict[str, Any]:
         child = self._lookup_child(agent_id)
         if isinstance(child, str):
             return {"error": child}
+        items = self._items_named(deliverables or [])
+        if isinstance(items, str):
+            return {"error": items}
         if child.status == "fired":
             return {"error": f"{child.name} was fired and cannot be assigned tasks"}
         if child._in_reply_run:
@@ -3399,11 +3536,16 @@ class Agent:
             agent_name=child.name,
             task=task,
         )
-        return {
+        child._works_on = [self.id, items[0].id] if items else self._works_on
+        self._items_changed(self.deliverables.assigned(items, task_handle, child.id))
+        result: dict[str, Any] = {
             "task_handle": task_handle,
             "agent_id": agent_id,
             "agent_name": child.name,
         }
+        if items:
+            result["deliverables"] = [self.deliverables.line(i) for i in items]
+        return result
 
     async def _tool_await_results(
         self, task_handles: list[str]
@@ -3477,6 +3619,14 @@ class Agent:
                     else {"status": "done", "report": str(r)}
                 )
             self._delivered_handles.add(h)
+            self._task_ended(h, t)  # (its callback may not have run yet)
+        for h, payload in results.items():
+            items = self.deliverables.of_task(h)
+            if items and payload.get("status") != "still_running":
+                results[h] = {
+                    **payload,
+                    "deliverables": [self.deliverables.line(i) for i in items],
+                }
         await self._save_reports(results)
         if holding and not mail.is_set():
             names = ", ".join(a.name for a in holding)
@@ -3579,7 +3729,13 @@ class Agent:
             feedback=feedback,
         )
         verdict = "ACCEPTED" if accepted else "REJECTED"
-        return f"Review {verdict} for {task_handle}. Feedback recorded."
+        changed = self.deliverables.reviewed(task_handle, accepted)
+        self._items_changed(changed)
+        said = f"Review {verdict} for {task_handle}. Feedback recorded."
+        items = self.deliverables.of_task(task_handle)
+        if items and not changed:
+            said += " It's still running: review it again once it has finished."
+        return "\n".join([said, *(f"- {self.deliverables.line(i)}" for i in items)])
 
     def _tool_rehire(self, agent_id: str, new_role_prompt: str) -> str:
         child = self._lookup_child(agent_id)
@@ -3648,6 +3804,8 @@ class Agent:
         self.read_workspace_paths = set()
         self.workspace_stamps = {}
         self.files_touched = {}
+        self._items_changed(self.deliverables.end(f"{self.name} got a new charter"))
+        self._works_on = None
         self._reports_saved = {}
         self.blocker_reason = self.blocker_needs = ""
         self.current_task = self.last_said = ""

@@ -39,6 +39,7 @@ _EVENT_KINDS = frozenset(
         "spawn",
         "hire",
         "assign",
+        "deliverables",
         "complete",
         "blocked",
         "error",
@@ -71,6 +72,14 @@ def format_event(event: Event) -> str | None:
         detail = f"hired {data.get('child_name', '?')} ({data.get('role_type', '?')})"
     elif kind == "assign":
         detail = f"-> {data.get('agent_name', '?')}: {_clip(data.get('task'))}"
+    elif kind == "deliverables":
+        done = [i.get("title") for i in data.get("items") or [] if i["state"] == "done"]
+        if not done:
+            return None
+        detail = (
+            f"accepted: {_clip(', '.join(map(str, done)), 200)} "
+            f"({data.get('done')} of {data.get('total')} done)"
+        )
     elif kind == "complete":
         detail = f"done: {_clip(data.get('report'))}"
     elif kind == "blocked":
@@ -158,6 +167,7 @@ class EventPrinter:
                 "blocked": "yellow",
                 "question": "cyan",
                 "complete": "green",
+                "deliverables": "green",
                 "fire": "red",
                 "user_message": "magenta",
                 "control": "magenta",

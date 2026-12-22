@@ -676,6 +676,7 @@ def reattach_paused_runs(
         agent._own_run(run)
         run.add_done_callback(parent._child_finished)
         parent.task_assignments[handle] = run
+        parent._items_changed(parent.deliverables.resumed(handle))
         back.add(aid)
     return ceo_entry
 

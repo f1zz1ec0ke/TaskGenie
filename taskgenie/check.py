@@ -131,6 +131,8 @@ def classify(content: str) -> str | None:
             return "complete_tasks_running"
         if body.startswith("You assigned ") and "while answering" in body:
             return "reply_work"
+        if body.startswith("Your list is as it was"):
+            return "deliverables_refused"
         if "task(s) still running" in body:
             return "ceo_tasks_running"
         return "other_error"
