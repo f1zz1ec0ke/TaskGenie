@@ -223,6 +223,11 @@ def mail_mark() -> int:
 # message before await_results tells the manager (a worker polling with
 # short waits isn't holding for anything).
 _HOLD_SECONDS = 10.0
+# How many runs in a row mail may start, each by a message from the one before
+# (`Agent._wakes`): a question passed on to a lead who asks another gets there;
+# two agents thanking each other stop. Down one's own team doesn't count: that
+# ends by itself.
+_MAX_MAIL_HOPS = 3
 
 # A `complete` report that's a stand-in, not a report (see
 # Agent._placeholder_refusal): "placeholder", "placeholder2", "TODO", "...".
@@ -929,7 +934,10 @@ class Agent:
         # come from the session runner and show as status 'working'.)
         self._run_task: asyncio.Task[Any] | None = None
         self._run_answering = False
-        # During a reply run: who the reply goes to.
+        # During a reply run: how many mail-started runs led to it (see
+        # _MAX_MAIL_HOPS), 0 in any other.
+        self._mail_hops = 0
+        # During a reply run: who the reply goes to (None: the user).
         self._answering_to: Agent | None = None
         self.current_task = ""
         self.status_since = time.time()
@@ -1719,7 +1727,9 @@ class Agent:
     # goes back to the sender as a reply.
 
     def post_user_message(self, text: str) -> str:
-        """Queue a message the user typed. Returns when it'll be read."""
+        """A message the user typed: an idle agent is woken to answer it (not
+        the CEO: its session gives it the user's messages). Returns when
+        it'll be read."""
         return self._post(text)
 
     def post_notice(self, text: str) -> str:
@@ -1737,40 +1747,65 @@ class Agent:
         }
         if notice:
             entry["notice"] = True
-        self.inbox.append(entry)
-        self._wake()
-        return "next turn" if self._busy() else "when it next runs"
+        return {
+            "woken": "now: it answers you in the conversation",
+            "busy": "next turn",
+            "parked": "when it next runs",
+        }[self._take_mail(entry)]
 
     def receive_mail(self, text: str, sender: Agent, *, reply: bool = False) -> str:
-        """Deliver a message from another agent. Returns when it'll be read."""
+        """Deliver a message from another agent: "busy" (it's read at the
+        next step), "woken" (it was idle, and runs to answer it) or "parked"
+        (read when it next runs)."""
         # Whatever they send, they've answered.
         self._awaiting.pop(sender.id, None)
-        entry = {
+        entry: dict[str, Any] = {
             "text": text,
             "ts": time.time(),
             "seq": next(_MAIL_SEQ),
             "from_id": sender.id,
             "from_name": sender.name,
             "reply": reply,
+            "hops": sender._mail_hops + (not sender._is_ancestor_of(self)),
         }
-        if self._busy():
-            self.inbox.append(entry)
-            self._wake()
-            return "at their next step"
-        # Only a message (not a reply) wakes anyone, and an agent that was
-        # itself woken to answer may only wake its own team: chains of
-        # wake-ups run down the tree and end at the leaves.
-        if (
-            not reply
-            and self.role_type != "ceo"
-            and self.status != "fired"
-            and (not sender._in_reply_run or sender._is_ancestor_of(self))
-        ):
-            self._start_reply_run(entry, sender)
-            return "now (they were idle and have been woken to answer)"
+        return self._take_mail(entry)
+
+    def _take_mail(self, entry: dict[str, Any]) -> str:
+        if not self._busy() and self._wakes(entry):
+            self._start_reply_run(entry)
+            return "woken"
         self.inbox.append(entry)
         self._wake()
-        return "when they next run"
+        return "busy" if self._busy() else "parked"
+
+    def _wakes(self, entry: dict[str, Any]) -> bool:
+        """Whether a piece of mail starts a run of this agent, idle, to answer
+        it. A reply never does, nor a message at the end of a chain of
+        mail-started runs (_MAX_MAIL_HOPS): two agents would wake each other
+        forever. (It was: no message from such a run, but down the team. In a
+        company where everyone was answering someone, nobody could wake an
+        idle lead: nine messages waited for it to be given work.)"""
+        if self.role_type == "ceo" or self.status == "fired":
+            return False
+        if entry.get("reply") or entry.get("notice"):
+            return False
+        if sender_id := entry.get("from_id"):
+            sender = self.org.agents.get(sender_id)
+            if sender is None or sender.status == "fired":
+                return False  # (nobody to answer)
+        return entry.get("hops", 0) <= _MAX_MAIL_HOPS
+
+    def _wake_for_mail(self) -> None:
+        """A run just ended, and mail that came as it did -- after its last
+        look -- would lie unread until the next, though its sender was told
+        it's read at the next step: answer it now."""
+        if self._busy():
+            return
+        for entry in self.inbox:
+            if self._wakes(entry):
+                self.inbox.remove(entry)
+                self._start_reply_run(entry)  # (the rest is read in it)
+                return
 
     def _blocker_text(self, reason: str, needs: str, partial: str) -> str:
         text = f"[Blocker] {self.name} is blocked: {reason}"
@@ -1820,15 +1855,21 @@ class Agent:
         if running not in (None, asyncio.current_task()) and not running.done():
             raise RuntimeError(f"{self.name} is already running (check _busy() first)")
 
-    def _own_run(self, task: asyncio.Task[Any], *, answering: bool = False) -> None:
+    def _own_run(
+        self, task: asyncio.Task[Any], *, answering: bool = False, hops: int = 0
+    ) -> None:
         """Make `task` this agent's run (see `_run_task`)."""
         self._run_task = task
         self._run_answering = answering
+        self._mail_hops = hops
 
         def release(done: asyncio.Task[Any]) -> None:
             if self._run_task is done:
                 self._run_task = None
                 self._run_answering = False
+                self._mail_hops = 0
+                if not done.cancelled():
+                    self._wake_for_mail()
 
         task.add_done_callback(release)
 
@@ -1895,16 +1936,16 @@ class Agent:
             self._mail_waits_reported[a.id] = a._mail_waits
         return team, 0.0
 
-    def _start_reply_run(self, entry: dict[str, Any], sender: Agent) -> None:
-        """Wake an idle agent to answer `sender`'s message: its `complete`
-        report is mailed back as the reply. A reply never starts another
-        reply run, so two agents can't ping-pong forever."""
+    def _start_reply_run(self, entry: dict[str, Any]) -> None:
+        """Wake an idle agent to answer a message: its `complete` report is
+        mailed back as the reply (to the user: shown in the conversation)."""
+        sender = self.org.agents.get(entry.get("from_id") or "")
         prompt = (
             f"{self._mail_label(entry)}: {entry['text']}\n\n"
-            f"You're between assignments and {sender.name} is waiting for your "
-            "answer. Do only what the message asks (check your files or your team "
-            "if you must), then call `complete`: your report is sent back to them "
-            "as your reply. Keep it short."
+            f"You're between assignments and {sender.name if sender else 'the user'} "
+            "is waiting for your answer. Do only what the message asks (check your "
+            "files or your team if you must), then call `complete`: your report is "
+            "sent back to them as your reply. Keep it short."
         )
 
         replied = False
@@ -1914,6 +1955,9 @@ class Agent:
             if replied:
                 return
             replied = True
+            if sender is None:
+                self._emit("chat", role="agent", text=text)
+                return
             self._emit(
                 "mail", to_id=sender.id, to_name=sender.name, text=text, reply=True
             )
@@ -1961,7 +2005,7 @@ class Agent:
         task = asyncio.get_running_loop().create_task(
             answer(), name=f"reply-{self.name}"
         )
-        self._own_run(task, answering=True)
+        self._own_run(task, answering=True, hops=entry.get("hops", 0))
         self.side_tasks.add(task)
         task.add_done_callback(self.side_tasks.discard)
         # Cancelled before its first step (a fire in the same batch, the
@@ -1972,7 +2016,10 @@ class Agent:
             )
         )
         # The message is being read now (it's the run's prompt, not mail).
-        self._emit("mail_read", count=1)
+        if sender is None:
+            self._emit("user_message", text=entry["text"], delivered=True)
+        else:
+            self._emit("mail_read", count=1)
 
     def _reply_work_refusal(self) -> str | None:
         """An error for a reply run's `complete` while work it assigned is
@@ -2200,6 +2247,11 @@ class Agent:
         if not self.inbox:
             return
         pending, self.inbox = self.inbox, []
+        if self._run_answering:
+            # Someone nearer to real work asks too: what it does now is as
+            # much for them.
+            asked = [m.get("hops", 0) for m in pending if self._wakes(m)]
+            self._mail_hops = min([self._mail_hops, *asked])
         self.messages.append(
             {
                 "role": "user",
@@ -2273,14 +2325,32 @@ class Agent:
                 "and send its path"
             )
         self._emit("mail", to_id=target.id, to_name=target.name, text=text)
+        was = target.status
+        how = target.receive_mail(text, self)
+        if how == "parked":
+            # (Told to wait for an answer, agents waited, and sent it again.)
+            why = (
+                "their turn is over, and the user's next message starts the next"
+                if target.role_type == "ceo"
+                else "they're between assignments, and this is the last of a chain of "
+                "messages, each sent to answer the one before: those end here"
+            )
+            return (
+                f"Left for {target.name} ({was}), who isn't woken for it: {why}. "
+                "They'll read it when they next run. Don't send it again or wait for "
+                f"an answer: say in your report what you needed from {target.name}."
+            )
         self._awaiting[target.id] = time.time()
         # A new message: its answer is worth a warning of its own.
         self._warned_unanswered = self._warned_unanswered - {target.id}
-        how = target.receive_mail(text, self)
+        when = (
+            "they were idle and have been woken to answer it"
+            if how == "woken"
+            else "they'll read it at their next step"
+        )
         return (
-            f"Sent to {target.name} ({target.status}); they'll read it {how}. "
-            "Their answer will arrive as a message: `await_results` and "
-            "`wait_for_messages` wake for it."
+            f"Sent to {target.name} ({was}); {when}. Their answer will arrive as a "
+            "message: `await_results` and `wait_for_messages` wake for it."
         )
 
     async def _tool_wait_for_messages(self, seconds: int = 120) -> str:

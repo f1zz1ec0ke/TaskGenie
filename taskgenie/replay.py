@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 # Bump when the ViewModel's state or how events update it changes, so old
 # checkpoints are ignored rather than misread
 # (tests/test_view_state_version.py notices when it was forgotten).
-VIEW_STATE_VERSION = 7
+VIEW_STATE_VERSION = 8
 
 
 class EventIndex:

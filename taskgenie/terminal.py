@@ -86,7 +86,7 @@ def format_event(event: Event) -> str | None:
             return None
         detail = f"message from you queued: {_clip(data.get('text'))}"
     elif kind == "chat":
-        if data.get("role") != "ceo":
+        if data.get("role") not in ("ceo", "agent"):
             return None  # what the user said: they know
         detail = f"(to you) {_clip(data.get('text'), 400)}"
     elif kind == "mail":

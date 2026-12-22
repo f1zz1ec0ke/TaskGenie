@@ -306,7 +306,7 @@ async def test_a_reply_carries_its_follow_ups_and_status() -> None:
         mgr._set_status("done")
         got: list[str] = []
         ceo.receive_mail = lambda text, sender, reply=False: got.append(text) or ""  # type: ignore[method-assign]
-        mgr._start_reply_run({"text": "status?", "seq": 1, "from_id": ceo.id}, ceo)
+        mgr._start_reply_run({"text": "status?", "seq": 1, "from_id": ceo.id})
         for _ in range(100):
             await asyncio.sleep(0.02)
             if got:

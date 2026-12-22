@@ -222,7 +222,7 @@ def _format_events(events: list[Event]) -> str:
             who = d.get("agent_name") or "someone"
             detail = f"gave {who} a second chance, with a new charter"
         elif e.kind == "chat":
-            # The user's messages and the CEO's replies to them.
+            # The user's messages, and the CEO's (or another agent's) replies.
             detail = f'said: "{str(d.get("text", ""))[:200]}"'
         elif e.kind == "user_message":
             # What the user wrote to an agent mid-run (its second event is

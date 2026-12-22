@@ -996,9 +996,13 @@ class ViewModel:
 
     def _on_chat(self, event: Event, data: dict[str, Any]) -> None:
         text = data.get("text")
-        if data.get("role") == "ceo":
-            self._chat(event, "ceo", text=str(text or ""), agent_id=event.agent_id)
+        if data.get("role") in ("ceo", "agent"):
+            # ("agent": one the user wrote to while it was idle, answering.)
             view = self._view(event)
+            who = {} if data["role"] == "ceo" else {"name": event.agent_name}
+            self._chat(
+                event, "ceo", text=str(text or ""), agent_id=event.agent_id, **who
+            )
             if view is not None:
                 self._activity(view, "chat", f"to you: {trunc(text, 300)}", event.ts)
                 self._log(

@@ -366,6 +366,7 @@ async def test_a_compaction_holds_in_line_too() -> None:
             for i in range(30):
                 dev.messages.append({"role": "assistant", "content": f"{i} " * 100})
                 dev.messages.append({"role": "user", "content": "go on"})
+            dev.status = "working"  # (as in a run: idle, mail would start one)
             events = BUS.subscribe()
             try:
                 async with client.scheduler.slot("worker"):

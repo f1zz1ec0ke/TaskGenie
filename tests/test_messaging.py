@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
 from taskgenie.archivist import is_instruction
 from taskgenie.events import BUS, Event
@@ -24,6 +25,7 @@ from taskgenie.org import current_org
 from taskgenie.result import RunResult
 from taskgenie.viewmodel import ViewModel
 from taskgenie.web.hub import CommandError, Connection, WebHub
+from tests.helpers import BusRecorder
 from tests.test_review_rt4 import ScriptLLM, _install, reply, tc
 from tests.test_web_ui import _FakeManager, isolated
 
@@ -113,7 +115,8 @@ async def test_message_a_busy_agent_wakes_it() -> None:
         assert mgr.messages[-1]["content"] == (
             f"[Message from CEO, your manager (id {ceo.id})]: Where are you at?"
         )
-        # Answering back up, by "manager".
+        # Answering back up, by "manager" (at work: it's the CEO's turn).
+        ceo.status = "working"
         assert "Sent to CEO" in await mgr._tool_message("manager", "Half done.")
         assert ceo.inbox[-1]["from_id"] == mgr.id
         ceo._deliver_mail()
@@ -241,6 +244,143 @@ def test_leads_message_any_lead() -> None:
     finally:
         restore()
     print("[leads_message_any_lead] OK")
+
+
+async def test_mail_wakes_an_idle_lead_whoever_sends_it() -> None:
+    """A company where everyone was answering someone couldn't wake an idle
+    lead: a run that mail had started woke nobody but its own team. Nine
+    messages waited for that lead to be given work."""
+
+    def lead(name: str, peer: str):
+        def run(n: int, messages: list) -> dict[str, Any]:
+            if n == 0:
+                return reply(tc("m", "message", to=peer, text="Which engine?"))
+            if n == 1:
+                return reply(tc("w", "wait_for_messages", seconds=5))
+            assert "[Reply from Eng, a lead" in messages[-1]["content"], messages[-1]
+            return reply(tc("c", "complete", report=f"{name} asked: Eng says V8."))
+
+        return run
+
+    def eng(n: int, messages: list) -> dict[str, Any]:
+        assert "Audio is waiting for your answer" in messages[-1]["content"]
+        return reply(tc("c", "complete", report="V8."))
+
+    restore = _install(ScriptLLM({"Audio": lead("Audio", "Eng"), "Eng": eng}))
+    try:
+        team = _company()
+        for name in ("Audio", "Eng", "Music", "Dev"):
+            team[name].status = "done"
+        out = await team["CEO"]._tool_message(team["Audio"].id, "Which engine?")
+        assert "idle and have been woken" in out, out
+        await _wait_until(lambda: bool(team["CEO"].inbox))
+        assert team["CEO"].inbox[0]["text"] == "Audio asked: Eng says V8."
+        assert team["Eng"].status == "done" and not team["Eng"].inbox
+    finally:
+        restore()
+    print("[mail_wakes_an_idle_lead_whoever_sends_it] OK")
+
+
+async def test_two_agents_cant_wake_each_other_forever() -> None:
+    """Each run mail starts thanks the other, who's idle by then. It ends,
+    and the last one is told not to wait."""
+    told: list[str] = []
+
+    def polite(peer: str):
+        async def run(n: int, messages: list) -> dict[str, Any]:
+            # (This run's: a reply may have come since.)
+            said = next(
+                m
+                for m in reversed(messages)
+                if m["role"] == "tool" or "You're between" in str(m["content"])
+            )
+            if said["role"] == "tool":
+                told.append(said["content"])
+                return reply(tc(f"c{n}", "complete", report="Done."))
+            await _wait_until(lambda: not team[peer]._busy())
+            return reply(tc(f"m{n}", "message", to=peer, text="Thank you!"))
+
+        return run
+
+    llm = ScriptLLM({"Audio": polite("Eng"), "Eng": polite("Audio")})
+    restore = _install(llm)
+    try:
+        team = _company()
+        for name in ("Audio", "Eng"):
+            team[name].status = "done"
+        await team["CEO"]._tool_message(team["Eng"].id, "Thank Audio for me.")
+        await _wait_until(lambda: bool(told) and "Left for" in told[-1])
+        await _wait_until(lambda: not any(a._busy() for a in team.values()))
+        runs = sum(llm.turns.values()) // 2
+        assert runs <= 1 + agent_module._MAX_MAIL_HOPS, (runs, told)
+        assert "Don't send it again" in told[-1], told
+        # What waits for the last one is read when it next works, and a
+        # message from someone at work wakes it as ever.
+        waits = next(a for a in team.values() if a.inbox and a.role_type != "ceo")
+        out = await team["CEO"]._tool_message(waits.id, "Still there?")
+        assert "woken" in out, out
+        await _wait_until(lambda: not waits.inbox and not waits._busy())
+    finally:
+        restore()
+    print("[two_agents_cant_wake_each_other_forever] OK")
+
+
+async def test_mail_that_comes_as_a_run_ends_is_answered() -> None:
+    """After its last look at its mail, before its run is over: the sender
+    was told "at their next step", and there wasn't one."""
+
+    def dev(n: int, messages: list) -> dict[str, Any]:
+        if n == 0:
+            return reply(tc("c", "complete", report="Written."))
+        assert "Is it fast?" in messages[-1]["content"], messages[-1]
+        return reply(tc("d", "complete", report="60 fps."))
+
+    restore = _install(ScriptLLM({"Dev": dev}))
+    try:
+        _ceo, mgr, wkr = _team()
+        drain, sent = wkr._drain_pending_assignments, []
+
+        async def late() -> None:
+            if not sent:
+                sent.append(await mgr._tool_message(wkr.id, "Is it fast?"))
+            await drain()
+
+        wkr._drain_pending_assignments = late  # type: ignore[method-assign]
+        handle = mgr._tool_assign(wkr.id, "write physics.js")["task_handle"]
+        result = await mgr.task_assignments[handle]
+        assert result.report == "Written." and "at their next step" in sent[0], sent
+        await _wait_until(lambda: bool(mgr.inbox))
+        assert mgr.inbox[0]["reply"] and mgr.inbox[0]["text"] == "60 fps."
+        assert wkr.status == "done" and wkr.current_task == "write physics.js"
+    finally:
+        restore()
+    print("[mail_that_comes_as_a_run_ends_is_answered] OK")
+
+
+async def test_the_user_wakes_an_idle_agent_too() -> None:
+    def eng(n: int, messages: list) -> dict[str, Any]:
+        assert "the user is waiting for your answer" in messages[-1]["content"]
+        return reply(tc("c", "complete", report="Two files left."))
+
+    restore, bus = _install(ScriptLLM({"Eng": eng})), BusRecorder()
+    try:
+        ceo, mgr, wkr = _team()
+        mgr.status = "done"
+        assert mgr.post_user_message("How far?").startswith("now")
+        await _wait_until(lambda: not mgr._busy())
+        # Said on the user's behalf, it wakes nobody; and the CEO's turns are
+        # its session's to start.
+        assert wkr.post_notice("Dev was fired.") == "when it next runs"
+        assert ceo.post_user_message("And you?") == "when it next runs"
+        vm = bus.projection()
+        assert mgr.status == "done" and not mgr.inbox
+        said = [(c["kind"], c.get("name"), c["text"]) for c in vm.chat]
+        assert ("ceo", "Eng", "Two files left.") in said, said
+        assert vm.agents[mgr.id].inbox_pending == 0
+    finally:
+        bus.close()
+        restore()
+    print("[the_user_wakes_an_idle_agent_too] OK")
 
 
 async def test_who_may_message_whom() -> None:
@@ -402,8 +542,8 @@ async def test_firing_stops_a_reply_and_wakes_run_downhill() -> None:
         await ceo._tool_message(mgr.id, "How are things?")
         await _wait_until(lambda: "Dev" in started)
         assert wkr._in_reply_run, "a manager answering may wake its own team"
-        # ...but not upward: Dev's reply run can't wake an idle CEO-side agent.
-        assert ceo.receive_mail("x", wkr) == "when they next run"
+        # The CEO is never woken by mail: its turns are its session's.
+        assert ceo.receive_mail("x", wkr) == "parked"
         ceo._tool_fire(mgr.id, "reorg")
         await _wait_until(lambda: not mgr.side_tasks and not wkr.side_tasks)
         assert mgr.status == "fired" and wkr.status == "fired"
@@ -634,6 +774,10 @@ async def _async_tests(root: Path) -> None:
     await test_message_a_busy_agent_wakes_it()
     await test_a_blocker_reaches_the_lead_as_mail()
     await test_message_an_idle_agent_gets_a_reply()
+    await test_mail_wakes_an_idle_lead_whoever_sends_it()
+    await test_two_agents_cant_wake_each_other_forever()
+    await test_mail_that_comes_as_a_run_ends_is_answered()
+    await test_the_user_wakes_an_idle_agent_too()
     await test_who_may_message_whom()
     test_leads_message_any_lead()
     await test_wait_for_messages()

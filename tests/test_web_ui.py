@@ -524,6 +524,7 @@ def test_fire_by_user_tells_the_parent(tmp_path: Path) -> None:
 def test_inbox_survives_snapshot_and_rehydrate(tmp_path: Path) -> None:
     with isolated(tmp_path):
         a = Agent(name="W", role_type="worker", system_prompt="w")
+        a.status = "working"  # (idle, it would be woken to answer)
         a.post_user_message("remember this")
         d = json.loads(json.dumps(a.to_dict()))
         Agent.bulk_load({a.id: d})

@@ -25,7 +25,7 @@ the hood.
 ## Highlights
 
 - **Talk to the CEO, any time** -- The chat is home. Ask "how's it going?" mid-run: the CEO reads its team's live status (`check_status`), messages the managers involved, and answers you. Change the plan, answer its questions, give follow-ups -- waiting on its team doesn't stop it hearing you.
-- **Agents message each other** -- Any agent can `message` anyone below it or its own manager. A message wakes an agent that's waiting on its team; an idle one is woken just to answer.
+- **Agents message each other** -- Any agent can `message` anyone below it or its own manager. A message wakes an agent that's waiting, and an idle one just to answer. So does one from you: write to any agent from its card, and an idle one answers in the conversation.
 - **Recursive hierarchy** -- CEO, manager and worker are one class with different prompts and tools. Managers hire sub-managers as deep as the work needs.
 - **Parallel teams, real review** -- Independent work runs concurrently; teams hire a Reviewer for their deliverables and iterate until it signs off.
 - **Shared workspace** -- Workers write real files via `write_workspace`, modify via `edit_workspace` with conflict detection. Files land in `./TaskGenie/<project>/`.

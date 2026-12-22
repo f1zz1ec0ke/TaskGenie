@@ -313,21 +313,23 @@ async def cancel_tree_tasks(org: Org, timeout: float = 2.0) -> None:
     """Cancel and await every in-flight task in a session's agent tree. A
     session can end at a question/blocker pause while subordinates are
     still running (pauses don't drain); they must not outlive it."""
-    pending = [
-        t
-        for a in list(org.agents.values())
-        for t in [*a.task_assignments.values(), *a.side_tasks]
-        if not t.done()
-    ]
-    for t in pending:
-        t.cancel()
-    if pending:
+    for _ in range(3):  # (one that had just ended may have woken for its mail)
+        pending = [
+            t
+            for a in list(org.agents.values())
+            for t in [*a.task_assignments.values(), *a.side_tasks]
+            if not t.done()
+        ]
+        if not pending:
+            return
+        for t in pending:
+            t.cancel()
         try:
             await asyncio.wait_for(
                 asyncio.gather(*pending, return_exceptions=True), timeout=timeout
             )
         except TimeoutError:
-            pass  # best-effort; a stuck child must not hang shutdown
+            return  # best-effort; a stuck child must not hang shutdown
 
 
 async def reset_team(session: Session, ceo: Agent) -> int:

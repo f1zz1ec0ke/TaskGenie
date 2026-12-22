@@ -794,7 +794,7 @@ function Composer({ agent }) {
     }
   };
   return html`<div class="composer">
-    <${GrowingText} id="composer" rows="1" max=${160} placeholder=${`Message ${agent.name} (read at its next turn)`} value=${text}
+    <${GrowingText} id="composer" rows="1" max=${160} placeholder=${`Message ${agent.name} (${agent.status === "working" || agent.role === "ceo" ? "read at its next turn" : "idle: wakes to answer you"})`} value=${text}
       onFocus=${stopFollowing}
       onInput=${(e) => setText(e.target.value)}
       onKeyDown=${(e) => e.key === "Enter" && !e.shiftKey && !e.isComposing && (e.preventDefault(), send())} />
@@ -1063,7 +1063,7 @@ function ChatEntry({ e, openQuestion, onOption, busy }) {
           <div class="pre">${e.text}</div>${time}</div></div>`;
     case "ceo":
       return html`<div class="chat-row them"><div class="avatar" aria-hidden="true">◆</div>
-        <div class="bubble ceo-bubble"><div class="chat-who">CEO</div><div class="pre">${e.text}</div>${time}</div></div>`;
+        <div class="bubble ceo-bubble"><div class="chat-who">${e.name ? html`<${AgentLink} id=${e.agent_id} name=${e.name} />` : "CEO"}</div><div class="pre">${e.text}</div>${time}</div></div>`;
     case "question":
       return html`<div class="chat-row them"><div class="avatar" aria-hidden="true">◆</div>
         <div class="bubble ceo-bubble question-bubble"><div class="chat-who">The CEO asks</div>

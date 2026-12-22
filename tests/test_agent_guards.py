@@ -74,7 +74,7 @@ async def test_a_call_left_unanswered_doesnt_end_the_agent() -> None:
                 "tool_calls": [{"id": "lost", "type": "function", "function": call}],
             }
         )
-        worker.post_user_message("How is it going?")
+        worker.inbox.append({"text": "How is it going?"})
         assert (await worker.run("build it")).kind == "done"
         assert not _dangling(worker.messages), worker.messages
         roles = [m["role"] for m in worker.messages]
@@ -143,6 +143,7 @@ async def test_a_notice_isnt_the_users_words() -> None:
     queue = BUS.subscribe()
     try:
         _boss, mgr, _worker = _team()
+        mgr.status = "working"  # (idle, it would wake for the user's)
         while not queue.empty():
             queue.get_nowait()
         mgr.post_notice("I fired your subordinate Dev.")

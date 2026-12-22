@@ -63,30 +63,11 @@ Two storage zones per session:
 | `taskgenie/versions.py` | The workspace's history: `WorkspaceVersions` (git whose git dir is in TaskGenie's data dir, the workspace only its work tree), a background committer per project fed when a worker's run ends (`Agent.run`), and what `workspace_history` / `workspace_diff` / `restore_workspace` read. Each changed file is committed under the agent that changed it, whoever's run ended: tool writes are noted with their time (`note_write`, from `work._record_written`), agents' code as time spans (`code_started`: snippets in `_run_argv`, once they have a slot, jobs while they run); a file's time in one agent's span is that agent's, overlapping spans go to the code that names the file, else to a TaskGenie commit naming them all. The folder's clock is measured against TaskGenie's each commit. Commits are made with the repository's writer lock (`_writer`, a flock): with it held, a `*.lock` of git's is a killed git's, and is removed; any git that writes passes `writing=True`, under it. Failing commits are told to the user (`on_trouble`) and in `workspace_history`; what can't be committed (`left_out`: repositories of the agents' own, `.gitignore`d, unreadable) is named in what the tools answer, and stops nothing else. |
 | `taskgenie/tools/registry.py` | Tool registration, signature hashing for resume-time diff. |
 
-## Conventions you MUST keep
+## Rules to keep in mind
 
-- **`assistant.tool_calls` ↔ `tool` reply invariant.** Every
-  `tool_call_id` in an `assistant` message MUST have a following
-  `{"role": "tool", "tool_call_id": ...}` reply before the next
-  `assistant` turn, or the API 400s. `_seal_tool_batch` in `agent.py`
-  exists to maintain this when the loop returns early on
-  `complete`/`report_blocker`/`ask_user`. If you add a new early-return
-  path inside the for-loop, seal first.
-
-- **Workspace paths go through `_safe_path` + `_safe_open`.** Never
-  `Path.read_text` / `Path.write_text` directly on an
-  LLM-supplied path. `_safe_path` validates containment and rejects
-  NUL/control chars; `_safe_open` adds `O_NOFOLLOW` + hardlink refusal
-  (st_nlink > 1) + parent-component symlink re-verification via
-  `/proc/self/fd`. The threat model: an LLM tricked or jailbroken into
-  emitting an attacker-controlled path shouldn't be able to escape the
-  workspace or scribble on `/etc/passwd` via a hardlink.
-
-- **Atomic JSON writes.** `Session.save` (`_atomic_write_text`) uses
-  `NamedTemporaryFile` + `os.replace` + `os.fsync` on the directory. The same pattern in
-  `artifacts.py` writes `final.{md,html,json}`. Capture `tmp.name`
-  IMMEDIATELY after opening — if you defer until after `json.dump`,
-  cleanup on serialization failure won't fire.
+These can't be checked by a machine. What can be is below; how the parts work
+together (mail, pauses, replays, the workspace) is in `ARCHITECTURE.md`: read
+the section on what you change.
 
 - **Never swallow your own cancellation.** `await some_task` raises
   `CancelledError` both when *that task* was cancelled and when the
@@ -94,43 +75,35 @@ Two storage zones per session:
   If you catch it to report a cancelled child, re-raise when
   `asyncio.current_task().cancelling()` is nonzero -- otherwise the
   agent keeps running after it was told to stop (see
-  `_tool_await_results`). If a cancellation can land while tool calls
-  are unanswered, seal the batch before re-raising.
+  `_tool_await_results`).
 
-- **Bus events tagged `replay=True` are for live consumers only.**
-  `bulk_load` re-emits spawn/state/blocked on resume so live views can
-  rebuild the tree, but `stats.compute` ignores them so counters don't
-  double on every resume. If you add a new event type that gets
-  replayed, tag it.
-
-- **Events belong to a session.** `Event.session_id` is filled from the
-  `events.SESSION_ID` context variable, which a session's task sets.
-  Code that emits on a session's behalf from *another* task (e.g. a web
-  command handler) must set `SESSION_ID` around the call (see
-  `WebHub._agent_command`), or its events are untagged -- and an
-  untagged event belongs to no session: the session logs, the narrator
-  and the web hub all drop it.
+- **Each session runs on its own thread and event loop.** An agent's
+  objects, tasks and futures belong to its session's loop. Code on
+  another thread (the web hub, the terminal, a test) reaches them with
+  `await active.call(lambda: ...)`, and waits for a session with
+  `active.wait()`, not its task. `active.running` is over once the
+  session is `closing` (`call` refuses, its slot is free); its files and
+  their lock are its own until it has `finished`. Things shared between
+  sessions must be thread-safe (the bus, the model queue, `LIVE`, the
+  prompt broker are); a callback a session fires into the UI runs on the
+  session's thread and must hand off to its own loop. Blocking file work
+  inside a session goes to `asyncio.to_thread`, and must not change agent
+  state off the loop (see `_read_workspace`: the read in a thread, the
+  record on the loop).
 
 - **Agents belong to an org.** A session's agents live in its
   `org.Org` (`agent.org.agents`), never in a process-wide registry:
   several sessions run in one process. Look agents up through the
-  agent's org (or `ActiveSession.org` from the web side); a new agent
-  joins its parent's org. Only tests and CLI helpers outside a session
-  use `current_org()`'s process default.
+  agent's org (or `ActiveSession.org` from the web side). Only tests and
+  CLI helpers outside a session use `current_org()`'s process default.
 
-- **Every model call goes through the queue.** Call `LLM.chat` with the
-  caller's `lane` ("ceo" / "manager" / "worker" via
-  `scheduler.lane_for_role`, "system" for harness work an agent waits
-  on, "background" for anything cosmetic) and `agent_id` / `label` so
-  the UI can show who's waiting. Never call the endpoint around it:
-  the queue only works if it sees everything.
-
-- **An agent's model call goes through `Agent._in_line`.** A pause takes a
-  call that's still waiting out of the line and makes it again after; one
-  made around it keeps the session "pausing" until its turn comes (or a
-  server that's down is back). In `llm.py`, whatever makes a call wait says
-  so first (`on_wait(True)`), and `on_wait(False)` comes right before its
-  request goes out: a call that's out is never cancelled by a pause.
+- **An agent's history only grows.** Never edit or remove a message that's
+  already in `self.messages`: the journal has it already and a save wouldn't
+  notice, and the server's conversation cache serves a request only as far as
+  it's the same as the last. So every request an agent makes -- turns and its
+  compaction call -- sends the same system prompt, tools, `tool_choice` and
+  model, with the stored reasoning. Only a compaction replaces the history
+  (with a new list), and only `seal_unanswered_tool_calls` inserts into it.
 
 - **Saving inside a running session is async.** Use
   `SessionRunner._save` (`Session.save_async`), not the blocking
@@ -138,172 +111,65 @@ Two storage zones per session:
   only grow past what's committed; `state.json` is the commit point.
   Don't write into `agents/` any other way.
 
-- **An agent's history is append-only between saves**, except where a
-  new list replaces it (compaction) or `seal_unanswered_tool_calls`
-  inserts on load -- the journal spots both. Never edit a message that's
-  already in `self.messages` in place: the journal has it already, and a
-  save wouldn't notice the change.
-
-- **Each session runs on its own thread and event loop.** An agent's
-  objects, tasks and futures belong to its session's loop. Code on
-  another thread (the web hub, the terminal, a test) reaches them with
-  `await active.call(lambda: ...)` -- never calls an agent method or
-  sets an asyncio primitive of a session directly -- and waits for a
-  session with `active.wait()`, not its task. `active.running` is over once
-  the session is `closing` (`call` refuses, its slot is free); its files and
-  their lock are its own until it has `finished`. Things shared between
-  sessions must be thread-safe (the bus, the model queue, `LIVE`, the
-  prompt broker are); a callback a session fires into the UI (live
-  tokens, prompt and session listeners) runs on the session's thread and
-  must hand off to its own loop. Blocking file work inside a session goes
-  to `asyncio.to_thread`, and must not change agent state off the loop
-  (see `_read_workspace`: the read in a thread, the record on the loop).
-
-- **An agent's requests share one prefix.** Every request an agent
-  makes -- turns and its compaction call -- sends the same system prompt,
-  tools, model and (append-only) history, so a server's conversation
-  cache can serve it. Don't rewrite earlier messages between turns,
-  don't vary the tool list or `tool_choice` per call, and don't strip
-  the stored reasoning. Only compaction replaces history.
-  `tests/test_self_compaction.py` checks the compaction request is the
-  history plus one message.
-
-- **What the harness adds to a history is a message of its own.** Never
-  change the text of a task or follow-up on its way into the history: a
-  resume finds the turn by that exact text (`runner._has_turn`). And give the
-  message an opening that `archivist._is_instruction` knows (the date note,
-  the note after a pause), or a compaction keeps it as the agent's task.
-
 - **Waits wake for mail.** Anything an agent waits on for a long time
   (`await_results`, `wait_for_messages`) must also return when
   `_mail_waiter()` is set, or the user and its manager can't reach it
   until the wait ends. A wait that returns early must leave its unfinished
   work resumable (`await_results` doesn't mark `still_running` handles
-  delivered). Mail is read only at the turn boundary (`_deliver_mail`).
-
-- **A pause doesn't wait for a slow read.** A tool that only reads but can
-  take long on a big workspace runs through `work._unless_paused`, whose
-  `stopped()` it checks as it goes: paused, it gives up with a `[paused]`
-  reply that says to make the same call again. Never for a tool that
-  changes anything.
-
-- **One run per agent, claimed when it's scheduled.** Start an
-  agent's run only through a task registered with `_own_run`, and check
-  `_busy()` (not `status`) before starting another: a task created this
-  turn hasn't set `status` yet. Two runs of one agent interleave their
-  messages and leave tool calls unanswered.
-
-- **Reply runs only go downhill, and leave the agent as it was.** An idle
-  agent woken to answer a message runs in `side_tasks` with
-  `run(..., answering=True)`: status and task are restored afterwards and
-  its team isn't drained. A reply never wakes anyone, and an agent in a
-  reply run may only wake its own team. Keep both rules, or two agents can
-  wake each other forever. Anything that cancels an agent's tasks (fire,
-  shutdown) must cancel `side_tasks` too.
+  delivered).
 
 - **Never put tokens on the bus.** Streaming pieces go through
   `live.LIVE`; the bus is bounded and every bus event is written to
   `events.jsonl`.
 
-- **Agent-produced text is data, never markup.** In the browser it is
-  rendered as text (never `innerHTML`); reports go through
-  `artifacts.render_markdown` (raw HTML off) first. In the terminal it
-  is printed as `rich.text.Text`. Workspace files are only ever served
-  as downloads (attachment + sandbox CSP), never rendered on the UI's
-  origin -- an agent-written HTML file must not run script with the
-  UI's cookie.
-
-- **Agent text reaches the terminal through `terminal.clean`.** Rich's
-  `Text` stops markup but not control characters: an agent could write the
-  clipboard or redraw the prompt being answered. Anything an agent wrote
-  (names, reports, file names) printed to the terminal is `clean()`ed.
-
-- **Agents' code runs only in the runner.** Anything that runs code an
-  agent wrote, a command it chose or an MCP server starts through
-  `runner_argv` (tools/work.py) -- snippets through `_run_argv`, which
-  adds the concurrency cap and the scrubbed environment; MCP servers with
-  `socket=CONFIG.mcp_socket` (their own container: agents' code must not
-  reach their keys or pipes). Never in
-  TaskGenie's container, and if the runner isn't there, not at all. Never
-  pass TaskGenie's own environment. The client is started as `python -I`
-  on execd.py: it must never import from a folder agents' code can write.
+- **Agent text reaches the terminal through `terminal.clean`**, as
+  `rich.text.Text`. `Text` stops markup but not control characters: an agent
+  could write the clipboard or redraw the prompt being answered.
 
 - **The workspace and scratch change under you.** Agents' code (in the
   runner) can swap any file or folder there for a link at any moment --
   to TaskGenie's own data, from TaskGenie's side. Open, create, replace
   and delete there only through `_safe_open`, `replace_safe`,
   `_make_parents` / `_make_dirs`, `_remove_safe` (every folder from a
-  trusted root, through no link), never by path (`Path.write_text`,
-  `open`, `os.replace`, `mkdir(parents=True)`, `shutil`). Walk with
-  `walk_files` (os.fwalk) / `is_link`, never `rglob` or bare `os.walk`.
+  trusted root, through no link), never by path. Walk with
+  `walk_files` (os.fwalk) / `is_link`. Workspace files are only ever served
+  as downloads (attachment + sandbox CSP), never on the UI's origin.
 
-- **Git on the workspace runs only as `versions.py` runs it.** The
-  workspace is agent-writable, so a `.git` in it (or a config, a hook) is
-  never used: the git dir is in TaskGenie's data dir, and git runs with no
-  system/user config, `core.hooksPath=/dev/null`, no fsmonitor, no pager.
-  A commit id an agent names goes through `versions._ref` (never an option).
-  A repository inside the workspace never reaches `git add`, and every
-  `status` / `diff` that looks at the files passes `--ignore-submodules=all`:
-  git runs in one it has recorded, with that one's config (a filter there is
-  a command).
-
-- **An agent's regex runs in `matcher.py`'s process.** Never `re` an agent's
-  pattern against anything in TaskGenie's own: a match can't be interrupted
-  and stops every session while it runs.
-
-- **Overwrites only of a version seen.** `write_workspace` /
-  `copy_to_workspace` replace an existing file whole only if this agent's
-  `workspace_stamps` has its current (mtime, size) -- it read it
-  (`read_workspace`, `file_info`, `copy_from_workspace`) or wrote it. A read result starts with a
-  line naming the version (bytes, lines, sha256, mtime).
-
-- **Workspace writes hold the file's lock.** A tool that reads, changes
-  and replaces a workspace file runs under `_under_file_lock` (see
-  `_edit_workspace`), or two agents editing one file lose an edit.
+- **Git on the workspace runs only as `versions.py` runs it**: with its own
+  git dir, no system or user config, no hooks, never inside a repository
+  the agents made (its config can name commands).
 
 - **Big JSON goes line by line.** A view state or anything else tens of MB
   is encoded and decoded in pieces (`replay.view_lines`): one json call
   holds the GIL, and so every session's loop and the UI's, for hundreds
   of ms.
 
-- **An agent doesn't end its turn under someone answering it.**
-  `stand_by` / `complete` refuse (once) while an agent it messaged is
-  still working on the answer (`Agent._unanswered_refusal`): ending the
-  turn cancels them, and the answer would be lost. A reply run always
-  answers its sender, even if cancelled before its first step. Same for
-  work it assigned that's still running (`_running_work_refusal`) and mail
-  it hasn't read; a turn that ends in prose instead of `complete` goes
-  through the same checks.
+- **Tool descriptions are agent-facing prose.** They're in every request.
+  Be specific about each failure and what to do about it
+  (`_EDIT_WORKSPACE_SCHEMA` is the template: numbered failure modes, each
+  with its remedy).
 
-- **Leads talk to leads; workers stay in their chain.** `_resolve_recipient`:
-  anyone may message their own team and their own manager; a lead (CEO or
-  manager) may also message any manager (`directory` lists them). The CEO
-  is reached only through one's own chain.
+## Rules the code keeps by itself
 
-- **Harness messages on the user's behalf are notices.** Post them with
-  `post_user_message(..., notice=True)`: an untagged one is taken for
-  something the user typed (their next follow-up, an answer).
+You'll be told when you break one of these. Read the reason it gives, don't
+work around it.
 
-- **Tool descriptions are agent-facing prose.** They show up in the
-  LLM's prompt. Be specific about failure modes and the recovery
-  action for each. See `_EDIT_WORKSPACE_SCHEMA` for the template:
-  numbered failure modes with their corresponding remedy.
+- *As it runs* (`tests/test_agent_guards.py`): every tool call has its reply
+  before the next request; one run per agent (check `_busy()` before starting
+  one, and register its task with `_own_run`); a note of the harness's own is
+  added with `Agent._add_note`, which refuses one a compaction would take for
+  the task; an agent's events carry its session's id; every model call names
+  its `lane`.
+- *By a test that reads the code* (`tests/test_code_rules.py`): who may start
+  a process (what an agent wrote or chose runs only in the runner), ask the
+  model, open a file by its path, write one of TaskGenie's own, match a regex
+  that isn't in the code, make a `RunResult` (`Agent._result` does), set an
+  agent's status (`_set_status` does), put HTML in the page. A new place that's
+  right to do so goes on the rule's list there, with why.
 
-## Conventions that aren't enforced but matter
-
-- **`_set_status` always, never `agent.status = ...`.** Direct mutation
-  skips the `state` event and the web UI never sees the transition.
-  Round-three R11 fixed three sites; new code should follow.
-
-- **Prefer `_result()` over `RunResult(...)` in `Agent.run()`.** It
-  attaches the live compaction telemetry snapshot so the parent sees
-  it via `await_results`.
-
-- **Don't add a fallback / "for backward compat" branch unless you
-  have a real failing version to support.** The codebase actively
-  removes these — see the rehydrate paths' `.get("...", default)`
-  pattern, which IS a real backward-compat need (old snapshots
-  pre-date some fields), vs. invented "what if".
+Don't add a fallback or a "backward compat" branch unless there's a real
+failing version to support, such as sessions saved before a field existed
+(`.get("...", default)` in the rehydrate paths).
 
 ## How to add a new agent tool
 
@@ -397,18 +263,11 @@ Two storage zones per session:
   `quiet_console`. `tests/test_web_ui.py` shows how to drive the aiohttp
   app and WebSocket with `aiohttp.test_utils`.
 
-## How NOT to break the review chain
+## Keep the diff to what was asked
 
-- Don't make destructive changes outside what was asked. The user
-  reviews PRs; surprises in the diff cost their trust budget.
-- Use `_set_status` for status changes. Use `_result()` for `RunResult`
-  construction in `Agent.run()`. Use `_safe_open` for I/O on paths
-  that originated outside the codebase.
-- New event kinds get added to `EventKind`. New JSON-emitting writers
-  get `default=str`. New tempfiles get a `try/finally` that captures
-  the path immediately after open.
-- Tests that mutate module globals (`agent_module.compact_messages =
-  ...`) MUST restore in `finally`.
+The user reviews what you change: surprises in it cost their trust. Tests that
+replace a module's global (`agent_module.compact_messages = ...`) restore it in
+a `finally`.
 
 ## Where to look first when something seems off
 
