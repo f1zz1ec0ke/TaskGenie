@@ -17,6 +17,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from taskgenie import replay as replay_module
 from taskgenie import session as session_module
 from taskgenie.__main__ import _delete_session
 from taskgenie.agent import Agent
@@ -293,9 +294,22 @@ def test_checkpoints_give_the_same_view_with_less_reading(tmp_path: Path) -> Non
 
         assert comparable(vm) == comparable(expected)
 
-        # Scrubbing back before the checkpoint replays from the top.
-        early, n = build_view(session, until=3)
+        # Scrubbing back before the checkpoint replays from the top -- and
+        # doesn't decode it (tens of MB) to find that out.
+        decode = replay_module.view_from_lines
+        decoded: list[int] = []
+
+        def noted(lines: list[str]) -> ViewModel:
+            decoded.append(len(lines))
+            return decode(lines)
+
+        replay_module.view_from_lines = noted  # type: ignore[assignment]
+        try:
+            early, n = build_view(session, until=3)
+        finally:
+            replay_module.view_from_lines = decode
         assert n == 3 and set(early.agents) == {"ceo", "w0"}
+        assert decoded == [], "decoded a checkpoint it can't use"
 
         # A checkpoint that doesn't line up with the log is ignored.
         # (JSON lines: the header, then the view's state.)

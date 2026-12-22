@@ -44,8 +44,9 @@ from taskgenie.viewmodel import ViewModel
 logger = logging.getLogger(__name__)
 
 # Bump when the ViewModel's state or how events update it changes, so old
-# checkpoints are ignored rather than misread.
-VIEW_STATE_VERSION = 6
+# checkpoints are ignored rather than misread
+# (tests/test_view_state_version.py notices when it was forgotten).
+VIEW_STATE_VERSION = 7
 
 
 class EventIndex:
@@ -172,11 +173,14 @@ def _info(session: Session) -> dict[str, Any]:
     }
 
 
-def _load_checkpoint(session: Session, idx: EventIndex) -> tuple[ViewModel, int] | None:
-    """(view, row it covers up to) from view.json, if usable."""
+def _load_checkpoint(
+    session: Session, idx: EventIndex, stop: int
+) -> tuple[ViewModel, int] | None:
+    """(view, row it covers up to) from view.json, if usable for the view as
+    of row `stop`."""
     try:
-        lines = read_text_shared(session.view_path).split("\n")
-        header = json.loads(lines[0])
+        first, _, rest = read_text_shared(session.view_path).partition("\n")
+        header = json.loads(first)
     except FileNotFoundError:
         return None
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
@@ -187,8 +191,10 @@ def _load_checkpoint(session: Session, idx: EventIndex) -> tuple[ViewModel, int]
     row = idx.row_at(int(header.get("offset", -1)))
     if row is None or row != header.get("rows"):
         return None  # doesn't line up with this log
+    if row > stop:
+        return None  # past it (decoding tens of MB only to say so was slow)
     try:
-        vm = view_from_lines(lines[1:])
+        vm = view_from_lines(rest.split("\n"))
     except Exception:
         logger.warning("bad view checkpoint %s", session.view_path, exc_info=True)
         return None
@@ -239,8 +245,8 @@ def build_view(
     stop = total if until is None else max(0, min(until, total))
     vm: ViewModel | None = None
     row = 0
-    checkpoint = _load_checkpoint(session, idx)
-    if checkpoint is not None and checkpoint[1] <= stop:
+    checkpoint = _load_checkpoint(session, idx, stop)
+    if checkpoint is not None:
         vm, row = checkpoint
     key = (str(session.events_path), idx.token)
     nearest = _nearest_midpoint(key, stop)

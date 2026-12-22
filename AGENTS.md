@@ -303,7 +303,9 @@ Two storage zones per session:
 2. Emit via `self._emit("kind_name", **data)` from the Agent.
 3. Add an `_on_<kind>` handler in `taskgenie/viewmodel.py:ViewModel`
    if it should surface in the web UI (and `terminal.format_event` if
-   it deserves a terminal line).
+   it deserves a terminal line). A saved view (`view.json`) made before
+   skips such a change: bump `replay.VIEW_STATE_VERSION`, and add the event
+   to `tests/test_view_state_version.py`, which notices when it's forgotten.
 4. Handle in `taskgenie/stats.py:compute` if it should affect the
    post-run summary.
 5. The event will be persisted to `events.jsonl` automatically and

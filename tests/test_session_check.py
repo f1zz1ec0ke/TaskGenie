@@ -5,6 +5,7 @@ current code. Standalone: `python -m tests.test_session_check`. No model.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -20,6 +21,7 @@ from rich.console import Console
 
 from taskgenie import check
 from taskgenie.__main__ import _check_session
+from taskgenie.agent import Agent
 from taskgenie.config import CONFIG
 from taskgenie.session import Session
 
@@ -210,6 +212,52 @@ def test_rerun_verdicts() -> None:
     print("[rerun_verdicts] OK")
 
 
+def test_a_call_is_judged_as_the_agent_made_it() -> None:
+    """A report written as the message's text (no `report` argument) was
+    re-run as empty: a missing file "now passes", a good report is a
+    placeholder. And an MCP server's tool, not registered here, "passes"."""
+    base = Path(tempfile.mkdtemp(prefix="tg-check-"))
+    (base / "made.js").write_text("x", encoding="utf-8")
+
+    def verdict(said: str, name: str, refusal: str) -> tuple[str, str | None]:
+        call = _call("1", name)
+        call["content"] = said
+        head = {"id": "c", "name": "CEO", "role_type": "ceo"}
+        found = check.check_agent(head, [call, _reply("1", refusal)], base)
+        assert len(found) == 1, found
+        return found[0].kind, found[0].rerun
+
+    missing = _MISSING.format("src/game.js")
+    assert verdict("Wrote src/game.js", "complete", missing) == (
+        "complete_missing_files",
+        check.STILL_REFUSED,
+    )
+    assert verdict("Wrote made.js", "complete", missing)[1] == check.NOW_PASSES
+    placeholder = "[error] Your report is a placeholder ..."
+    assert verdict("Built the game; it runs.", "complete", placeholder) == (
+        "complete_placeholder",
+        check.NOW_PASSES,
+    )
+    assert verdict("", "complete", placeholder)[1] == check.STILL_REFUSED
+    bad_args = "[tool_args_error] docs__search: missing `query`. Call it again."
+    assert verdict("", "docs__search", bad_args) == ("bad_args_schema", None)
+    print("[a_call_is_judged_as_the_agent_made_it] OK")
+
+
+def test_the_release_refusal_has_its_kind() -> None:
+    """The refusal as the agent words it (it was an "other_error")."""
+    base = Path(tempfile.mkdtemp(prefix="tg-check-"))
+    (base / "game.js").write_text("x", encoding="utf-8")
+    ceo = Agent.__new__(Agent)
+    ceo.workspace_dir = str(base)
+    ceo.role_type, ceo._run_answering = "ceo", False
+    ceo._release_refused_in = None
+    refusal = asyncio.run(ceo._release_refusal())
+    assert refusal is not None
+    assert check.classify(refusal) == "complete_no_release", refusal
+    print("[the_release_refusal_has_its_kind] OK")
+
+
 def test_read_only_and_safe_on_a_running_session() -> None:
     with _saved_session() as (session, ws):
         session.acquire_run_lock()  # as a running TaskGenie holds it
@@ -245,6 +293,8 @@ def test_render_prints_agent_text_as_text() -> None:
 def main() -> int:
     test_classify()
     test_rerun_verdicts()
+    test_a_call_is_judged_as_the_agent_made_it()
+    test_the_release_refusal_has_its_kind()
     test_read_only_and_safe_on_a_running_session()
     test_render_prints_agent_text_as_text()
     print("\nAll session check tests passed.")

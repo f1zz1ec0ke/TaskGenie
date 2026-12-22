@@ -15,8 +15,8 @@ call's own input re-runs the current check on that input:
   - `bad_args_schema`: the arguments fitted to the tool's schema again;
   - `unknown_tool`: whether the role has the tool now.
 
-The rest (unread mail, someone still answering, an overwrite of a file not
-read, a path that isn't there ...) depends on state the history doesn't hold:
+The rest (unread mail, someone still answering, nothing in `release/`, an
+overwrite of a file not read, a path that isn't there ...) depends on state the history doesn't hold:
 they're counted and listed, not re-run. (Unparseable argument text isn't
 kept either: a failed call is stored as `{}`, the refusal quotes 300 characters.)
 
@@ -121,6 +121,8 @@ def classify(content: str) -> str | None:
             return "complete_missing_files"
         if body.startswith("Your report is "):
             return "complete_placeholder"
+        if body.startswith("The workspace has files but `release/` has none"):
+            return "complete_no_release"
         if body.startswith("New messages arrived while you worked"):
             return "unread_mail"
         if "still working on an answer to your message" in body:
@@ -178,16 +180,24 @@ def _loads(raw: Any) -> Any:
 
 
 def _rerun(
-    kind: str, call: dict[str, Any], role: str, base: Path, scratch: Path | None
+    kind: str,
+    call: dict[str, Any],
+    role: str,
+    base: Path,
+    scratch: Path | None,
+    said: str = "",
 ) -> tuple[str | None, str]:
     """The current verdict on a call for a re-runnable `kind`:
-    (STILL_REFUSED / NOW_PASSES, detail), or (None, "") if it can't be told."""
+    (STILL_REFUSED / NOW_PASSES, detail), or (None, "") if it can't be told.
+    `said`: the text of the message that made the call."""
     fn = call.get("function") or {}
     name = str(fn.get("name") or "")
     raw = fn.get("arguments")
     args = _loads(raw)
     if not isinstance(args, dict):
         return None, ""
+    if name == "complete" and args.get("report") is None and said:
+        args = {**args, "report": said}  # (as the agent's run loop does)
     if kind == "complete_missing_files":
         claimed = _claimed_paths(_as_text(args.get("report") or ""))
         missing = [c for c in claimed[:40] if not _in_workspace(base, c, scratch)]
@@ -201,6 +211,8 @@ def _rerun(
             return STILL_REFUSED, f"report is {text!r}"
         return NOW_PASSES, ""
     if kind == "bad_args_schema":
+        if REGISTRY.get(name) is None:
+            return None, ""  # (an MCP server's: no server runs here)
         _fitted, problem = _fit_args(name, args)
         if problem is not None:
             return STILL_REFUSED, problem
@@ -223,6 +235,7 @@ def check_agent(head: dict[str, Any], messages: list[Any], base: Path) -> list[F
     role = str(head.get("role_type") or "worker")
     scratch = Path(head["scratch_dir"]) if head.get("scratch_dir") else None
     calls: dict[str, dict[str, Any]] = {}
+    said: dict[str, str] = {}  # call id -> the text it came with
     found: list[Finding] = []
     turn = 0
     for i, m in enumerate(messages):
@@ -233,6 +246,7 @@ def check_agent(head: dict[str, Any], messages: list[Any], base: Path) -> list[F
             for tc in m.get("tool_calls") or []:
                 if isinstance(tc, dict) and tc.get("id"):
                     calls[str(tc["id"])] = tc
+                    said[str(tc["id"])] = _as_text(m.get("content") or "")
             continue
         content = m.get("content")
         if m.get("role") != "tool" or not isinstance(content, str):
@@ -240,9 +254,10 @@ def check_agent(head: dict[str, Any], messages: list[Any], base: Path) -> list[F
         kind = classify(content)
         if kind is None:
             continue
-        call = calls.get(str(m.get("tool_call_id")), {})
+        call_id = str(m.get("tool_call_id"))
+        call = calls.get(call_id, {})
         tool = str((call.get("function") or {}).get("name") or "?")
-        verdict, detail = _rerun(kind, call, role, base, scratch)
+        verdict, detail = _rerun(kind, call, role, base, scratch, said.get(call_id, ""))
         found.append(
             Finding(
                 agent_id=str(head.get("id") or ""),
