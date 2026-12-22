@@ -13,6 +13,7 @@ tests, the CLI's helpers -- `current_org()` is a process-wide default org.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
@@ -41,6 +42,9 @@ class Org:
         self.holding = False
         # The workspace's history (versions.WorkspaceVersions), or None.
         self.versions: Any = None
+        # Takes the name the CEO gives the session, returns what to tell it
+        # (SessionRunner). None outside a session.
+        self.on_name: Callable[[str], str] | None = None
 
     def __repr__(self) -> str:
         return f"Org(session_id={self.session_id!r}, agents={len(self.agents)})"

@@ -394,6 +394,31 @@ _REPLY_TO_USER_SCHEMA = {
     },
 }
 
+_NAME_SESSION_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "name_session",
+        "description": (
+            "Give this session its name: the title the user finds it by in their list. "
+            "Say what's being made or found out, as specifically as fits: 'Ball-pit "
+            "platformer in Godot', not 'Game project' or the user's request repeated. "
+            "Call it in your first turn, next to your other calls. Again only if the "
+            "user's follow-ups turn the session into something else. A name the user "
+            "gave it stays."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "3 to 6 words, no quotes, in the user's language.",
+                },
+            },
+            "required": ["name"],
+        },
+    },
+}
+
 _STAND_BY_SCHEMA = {
     "type": "function",
     "function": {
@@ -465,6 +490,7 @@ def register_management_tools() -> None:
     REGISTRY.register(_ASK_USER_SCHEMA, kind="ceo", version="1.0")
     REGISTRY.register(_REPLY_TO_USER_SCHEMA, kind="ceo", version="1.0")
     REGISTRY.register(_STAND_BY_SCHEMA, kind="ceo", version="1.0")
+    REGISTRY.register(_NAME_SESSION_SCHEMA, kind="ceo", version="1.0")
 
 
 register_management_tools()

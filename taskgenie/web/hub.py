@@ -349,6 +349,8 @@ class WebHub:
     def _apply(self, vm: ViewModel, event: Event) -> None:
         try:
             vm.apply(event)
+            if event.kind == "session" and "name" in event.data:
+                self._sessions_changed = True  # (its name in every tab's list)
         except Exception:
             logger.warning("view model failed on %s", event.kind, exc_info=True)
 
@@ -494,6 +496,7 @@ class WebHub:
             running.append(
                 {
                     "session_id": active.session_id,
+                    "name": active.session.name,
                     "task": active.session.data.task,
                     "started_at": active.session.data.started_at,
                     "phase": vm.phase if vm is not None else "starting",
@@ -723,6 +726,20 @@ class WebHub:
                 raise CommandError(str(e)) from e
             self._show(conn, active.session_id)
             return {"session_id": active.session_id}
+        if kind == "rename_session":
+            sid = str(msg.get("session_id") or "")
+            if not valid_session_id(sid):
+                raise CommandError("Invalid session id.")
+            name = _text(msg.get("name"), "Give the session a name first.")
+            try:
+                name = await self.manager.rename(sid, name)
+            except (RuntimeError, ValueError, OSError) as e:
+                raise CommandError(str(e)) from e
+            vm = self.views.get(sid)
+            if vm is not None and vm.info.get("name") != name:
+                vm.rename(name)
+            self._sessions_changed = True
+            return {"name": name}
         if kind == "stop_session":
             sid = msg.get("session_id") or conn.session_id
             if not isinstance(sid, str) or not self.manager.is_running(sid):
@@ -906,6 +923,7 @@ class WebHub:
 def _info(session: Session) -> dict[str, Any]:
     return {
         "session_id": session.session_id,
+        "name": session.name,
         "task": session.data.task,
         "project_dir": str(session.project_dir),
         "started_at": session.data.started_at,

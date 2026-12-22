@@ -117,7 +117,7 @@ User-facing deliverables live separately at `./TaskGenie/<project>/`. The CEO's 
 - **Management** (`kind="management"`): `hire`, `assign`, `await_results`, `review`, `rehire`, `fire`, `check_status`. Given to CEO and managers. Dispatched directly by `Agent._execute_tool`.
 - **Work** (`kind="work"`): `read_file`, `write_file`, `edit_file`, `exec_code`, `write_workspace`, `edit_workspace`, `exec_workspace`, `copy_to_workspace`, `copy_from_workspace`, plus any MCP tools. Given to workers. Dispatched via registered callables.
 - **Both** (`kind="both"`): `complete`, `report_blocker`, `suggest_follow_up`, `message`, `wait_for_messages`, `list_workspace`, `read_workspace`. Available to all roles.
-- **CEO-only** (`kind="ceo"`): `ask_user`, `reply_to_user`, `stand_by`. Only the CEO talks to the human.
+- **CEO-only** (`kind="ceo"`): `ask_user`, `reply_to_user`, `stand_by`, `name_session`. Only the CEO talks to the human. The name goes to the session through `Org.on_name` (`SessionRunner`); one the user gave (`SessionManager.rename`: a running session on its loop, a saved one in its `state.json` under its lock) isn't changed by it. Unnamed, a session is called by how its task starts (`Session.name`).
 
 Tool schemas carry a `schema_hash` (SHA-256 of the normalized JSON). On session resume, `Session.diff_tools_against` compares saved hashes against the current registry to surface added/removed/changed tools.
 

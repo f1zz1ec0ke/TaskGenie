@@ -84,6 +84,21 @@ def _who(messages: list[dict[str, Any]]) -> str:
     return m.group(1) if m else "unknown"
 
 
+def _titled(messages: list[dict[str, Any]], call: dict[str, Any]) -> dict[str, Any]:
+    """`call` with the CEO's `name_session` before it, on its first turn."""
+    task = next((str(m.get("content")) for m in messages if m["role"] == "user"), "")
+    first = not any(m["role"] == "assistant" for m in messages)
+    if first and call.get("calls"):
+        words = task.split()
+        while words and words[0].lower() in {"build", "make", "ship", "a", "an", "the"}:
+            words.pop(0)
+        name = " ".join(words[:5])
+        call["calls"].insert(
+            0, _call("name_session", name=name[:1].upper() + name[1:] or "Demo")
+        )
+    return call
+
+
 def _is_task(msg: dict[str, Any]) -> bool:
     if msg.get("role") != "user":
         return False
@@ -1061,8 +1076,10 @@ def make_app(
             }
         elif org is not None:
             plan = _company_plan(who, messages, org)
+            plan = _titled(messages, plan) if who == "CEO" else plan
         else:
             plan = _plan(who, messages, ask)
+            plan = _titled(messages, plan) if who == "CEO" else plan
         if fault in ("bad_json", "unknown_tool", "text_call", "empty"):
             plan = _apply_fault(plan, fault)
         step = delay * (15 if fault == "slow" else 1)

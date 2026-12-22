@@ -314,7 +314,7 @@ function handle(msg) {
       // session's prompt, so say so here.
       for (const r of runningSessions()) {
         if (r.session_id !== store.session?.session_id && r.needs_you && !before.get(r.session_id)?.needs_you) {
-          const which = clip(r.task || r.session_id, 120);
+          const which = r.name || r.session_id;
           notify("Another session needs you", which);
           toast(`Another session needs you: ${which}`, "warn");
         }
@@ -531,6 +531,27 @@ export async function loadSessions() {
     });
   } catch (e) {
     toast(e.message, "error");
+  }
+}
+
+/** The user's name for a session, running or saved: shown at once, put
+ * back (and the error thrown) if the server doesn't keep it. */
+export async function renameSession(sid, name, was) {
+  const show = (text) => update((s) => {
+    for (const snap of [s.session, s.replay?.snapshot]) {
+      if (snap?.session_id === sid) snap.info = { ...snap.info, name: text };
+    }
+    for (const rows of [s.sessions, s.server?.running]) {
+      const row = rows?.find((r) => r.session_id === sid);
+      if (row) row.name = text;
+    }
+  });
+  show(name);
+  try {
+    show((await socket.request({ t: "rename_session", session_id: sid, name })).name);
+  } catch (e) {
+    show(was);
+    throw e;
   }
 }
 

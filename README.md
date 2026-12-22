@@ -149,9 +149,11 @@ Prompts can be answered in the browser **or** typed in the terminal.
   voice there, for the session),
   **Stats** (including time each agent spent generating vs. waiting for a
   slot), **Report**, **Sessions** (start / pause / resume / stop / replay
-  with a timeline scrubber). Pause (also under the chat) lets every agent
-  finish its turn, then holds the session: the safe way to stop one (and
-  to restart TaskGenie under it: Resume puts everyone back where they were).
+  with a timeline scrubber). The CEO names a session when it starts; the
+  pencil next to the name (also at the top of the page) changes it. Pause
+  (also under the chat) lets every agent finish its turn, then holds the
+  session: the safe way to stop one (and to restart TaskGenie under it:
+  Resume puts everyone back where they were).
 - With several sessions running, the header switches between them and
   flags any that needs you.
 - When the CEO asks a question, gets blocked, or finishes a turn, the

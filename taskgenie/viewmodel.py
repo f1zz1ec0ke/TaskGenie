@@ -418,6 +418,11 @@ class ViewModel:
         vm._dirty_agents = set(vm.agents)
         return vm
 
+    def rename(self, name: str) -> None:
+        """Its name changed while it wasn't running (no event says so)."""
+        self.info["name"] = name
+        self._session_dirty = True
+
     def restarted(self) -> None:
         """The history just replayed came from an earlier process, which is
         gone: a pause doesn't survive a restart (it isn't saved), so don't
@@ -903,6 +908,13 @@ class ViewModel:
             level = "warn" if data.get("level") == "warn" else "session"
             self._log(event, "notice", str(data.get("notice", "")), level)
             self._chat(event, "system", text=str(data.get("notice", "")), level=level)
+            return
+        if data.get("name") and "phase" not in data:
+            self.info["name"] = data["name"]
+            who = "you" if data.get("named_by") == "user" else "the CEO"
+            text = f"{who} named the session “{data['name']}”"
+            self._log(event, "session", text, "session")
+            self._session_dirty = True
             return
         phase = data.get("phase")
         if phase:

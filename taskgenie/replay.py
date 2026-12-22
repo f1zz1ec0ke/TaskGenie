@@ -167,6 +167,7 @@ def index_for(session: Session) -> EventIndex:
 def _info(session: Session) -> dict[str, Any]:
     return {
         "session_id": session.session_id,
+        "name": session.name,
         "task": session.data.task,
         "project_dir": str(session.project_dir),
         "started_at": session.data.started_at,
@@ -267,6 +268,7 @@ def build_view(
             row += 1
             if row % spacing == 0 and row < stop:
                 _remember_midpoint(key, row, vm)
+    vm.info["name"] = session.name  # (as it is now, not as the log had it)
     return vm, stop
 
 

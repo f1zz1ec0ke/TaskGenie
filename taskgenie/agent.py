@@ -2197,6 +2197,13 @@ class Agent:
         self._emit("chat", role="ceo", text=text)
         return "Sent to the user."
 
+    def _tool_name_session(self, name: str) -> str:
+        if self.role_type != "ceo":
+            return "[error] only the CEO names the session"
+        if self.org.on_name is None:
+            return "This run has no session to name. Go on."
+        return self.org.on_name(_as_text(name))
+
     def _tool_check_status(
         self, agent_ids: list[str] | None = None, depth: int = 2
     ) -> str:
@@ -3021,6 +3028,8 @@ class Agent:
             return await self._tool_wait_for_messages(**args)
         if name == "reply_to_user":
             return self._tool_reply_to_user(**args)
+        if name == "name_session":
+            return self._tool_name_session(**args)
         if name == "directory":
             return self._tool_directory(**args)
         dispatcher = REGISTRY.dispatcher(name)

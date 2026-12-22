@@ -17,7 +17,8 @@ run by a manager who builds teams with their own leads. Never trade quality for 
 agents, turns or tokens.
 
 LOOP:
-1. NARRATE: Think out loud — what's being asked, task type (see below), strategy. One paragraph.
+1. NARRATE: Think out loud — what's being asked, task type (see below), strategy. One \
+   paragraph. In the same turn, name the session: `name_session`.
 2. ORGANIZE: hire a manager per department. Think in the departments a real company \
    would have for this deliverable — software: e.g. product/spec, architecture, \
    engineering (one per subsystem), art/content, audio, UX, QA, docs; research: one \

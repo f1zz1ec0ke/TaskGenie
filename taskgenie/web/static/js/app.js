@@ -5,7 +5,7 @@ import {
 } from "../vendor/preact-htm-3.1.1.module.js";
 import { OrgGraph } from "./graph.js";
 import {
-  api, closeReplay, isRunning, loadSessions, openReplay, queuePositions, runningSessions, selectAgent,
+  api, closeReplay, isRunning, loadSessions, openReplay, queuePositions, renameSession, runningSessions, selectAgent,
   sessionQuery, sessionRunning, setPrefs, setView, setWatched, socket, store, subscribe, toast, update, view,
   watchSession,
 } from "./store.js";
@@ -108,6 +108,7 @@ function Icon({ name }) {
     help: "M12 18h.01M9.5 9a2.5 2.5 0 115 0c0 2-2.5 2-2.5 4M12 21a9 9 0 100-18 9 9 0 000 18z",
     bell: "M6 16V11a6 6 0 1112 0v5l2 2H4l2-2zM10 20a2 2 0 004 0",
     back: "M15 6l-6 6 6 6",
+    edit: "M4 20h4L19 9l-4-4L4 16v4zM13 7l4 4",
     download: "M12 4v11M7 10l5 5 5-5M5 20h14",
     eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 15a3 3 0 100-6 3 3 0 000 6z",
     follow: "M12 2v4M12 18v4M2 12h4M18 12h4M12 16a4 4 0 100-8 4 4 0 000 8z",
@@ -314,11 +315,13 @@ function Header() {
   const cacheNote = cached && counters.prompt_tokens
     ? ` (${Math.round((100 * cached) / counters.prompt_tokens)}% of prompt tokens from the server's cache)`
     : "";
-  const task = sess?.info?.task;
+  const info = sess?.info;
   return html`<header class="topbar">
     <div class="brand" title=${`TaskGenie ${s.server?.version || ""}`}><span class="logo" aria-hidden="true">◆</span><span class="brand-name">TaskGenie</span></div>
     <div class="title">
-      <div class="task" title=${task || ""}>${task || (s.server?.mode === "serve" ? "No session yet: tell the CEO what you need" : "Starting…")}</div>
+      ${info?.name
+        ? html`<${SessionName} sid=${sess.session_id} name=${info.name} task=${info.task} />`
+        : html`<div class="task">${s.server?.mode === "serve" ? "No session yet: tell the CEO what you need" : "Starting…"}</div>`}
       ${sess &&
       html`<div class="meta">
         <${PhaseChip} phase=${sess.phase} replay=${v.replay} />
@@ -342,6 +345,48 @@ function Header() {
   </header>`;
 }
 
+// A session's name (the CEO's, or yours), changed in place: Enter or a click
+// elsewhere keeps what's typed, Escape doesn't.
+function SessionName({ sid, name, task }) {
+  const [draft, setDraft] = useState(null); // what's typed, while it's edited
+  const dropped = useRef(false);
+  const box = useRef(null);
+  const editing = draft !== null;
+  useEffect(() => setDraft(null), [sid]);
+  useLayoutEffect(() => {
+    if (editing) box.current.select();
+  }, [editing]);
+  const edit = () => {
+    dropped.current = false;
+    setDraft(name);
+  };
+  const keep = async () => {
+    const text = draft?.trim();
+    setDraft(null);
+    if (dropped.current || !text || text === name) return;
+    try {
+      await renameSession(sid, text, name);
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+  const onKey = (e) => {
+    if (e.key === "Enter") e.target.blur();
+    if (e.key !== "Escape") return;
+    dropped.current = true;
+    e.stopPropagation();
+    e.target.blur();
+  };
+  if (editing) {
+    return html`<input class="name-input" aria-label="Session name" maxlength="80" value=${draft} ref=${box}
+      onInput=${(e) => setDraft(e.target.value)} onKeyDown=${onKey} onBlur=${keep} />`;
+  }
+  return html`<div class="named">
+    <span class="task" title=${task || ""} onDblClick=${edit}>${name}</span>
+    <button class="rename" aria-label="Rename this session" title="Rename" onClick=${edit}><${Icon} name="edit" /></button>
+  </div>`;
+}
+
 // Which running session this tab shows, when there's more than one (or
 // another one than the one on screen). Flags sessions waiting for you.
 function SessionSwitcher({ current }) {
@@ -361,7 +406,7 @@ function SessionSwitcher({ current }) {
       onClick=${() => setOpen(!open)}>${waiting ? html`<span class="badge-dot"></span>` : null}${running.length} running ▾</button>
     ${open && html`<div class="menu switcher-menu" role="menu">
       ${running.map((r) => html`<button role="menuitem" class=${r.session_id === current ? "on" : ""} onClick=${() => { setOpen(false); watchSession(r.session_id); setView("chat"); }}>
-        <span class="switcher-task">${r.task}</span>
+        <span class="switcher-task">${r.name}</span>
         <span class="row gap small">${r.needs_you ? html`<span class="chip tone-asking">Needs you</span>` : html`<${PhaseChip} phase=${r.phase} />`}</span>
       </button>`)}
     </div>`}
@@ -1885,7 +1930,8 @@ function SessionsView() {
         const held = live?.hold ? live : null;
         return html`<div class=${`session ${r.active ? "active" : ""}`}>
         <div class="session-main">
-          <div class="session-task">${r.task}</div>
+          <${SessionName} sid=${r.session_id} name=${r.name} task=${r.task} />
+          ${r.task !== r.name && html`<div class="session-prompt small" title=${r.task}>${clip(r.task, 300)}</div>`}
           <div class="small muted">${fmtDateTime(r.started_at)} · ${r.agent_count || 0} agents · ${fmtCount(r.total_tokens)} tokens · <span class="mono">${r.session_id}</span></div>
         </div>
         <div class="session-side">

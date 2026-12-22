@@ -18,7 +18,7 @@ from taskgenie.replay import VIEW_STATE_VERSION
 from taskgenie.viewmodel import ViewModel
 
 # (VIEW_STATE_VERSION, digest of the view `_EVENTS` give with it)
-RECORDED = (7, "8470f4e132b335bc")
+RECORDED = (7, "b12d42df489725ec")
 
 _CEO, _LEAD, _DEV = "ceo-1", "lead-1", "dev-1"
 
@@ -42,7 +42,15 @@ def _events() -> list[dict[str, Any]]:
         add("tool_call", agent, tool=name, args=args)
         add("tool_result", agent, tool=name, result=result)
 
-    add("session", "session", phase="running", session_id="s", task="build a game")
+    add(
+        "session",
+        "session",
+        phase="running",
+        session_id="s",
+        task="build a game",
+        project_dir="/projects/game",
+    )
+    add("session", "session", name="Ball pit", named_by="ceo")
     add("chat", "session", role="user", text="build a game", prompt_kind="task")
     add("spawn", _CEO, role_type="ceo", depth=0)
     add("state", _CEO, status="working", task="build a game")
@@ -58,6 +66,7 @@ def _events() -> list[dict[str, Any]]:
     add("assign", _LEAD, task="write it", task_handle="t2", agent_id=_DEV)
     add("state", _DEV, status="working", task="write it")
     tool(_DEV, "write_workspace", "wrote 3 bytes", path="./src/game.py", content="x=1")
+    tool(_DEV, "restore_workspace", "restored", path="/projects/game/src/game.py")
     tool(_DEV, "read_workspace", "ERROR: no such file", path="nope.py")
     add("error", _DEV, message="a tool failed")
     add("compaction_start", _DEV, before_messages=80, before_tokens=9000, mode="self")
@@ -85,7 +94,7 @@ def _events() -> list[dict[str, Any]]:
     add("complete", _DEV, report="an answer", reply=True)
     add("complete", _DEV, report="written")
     add("review", _LEAD, accepted=False, feedback="no tests")
-    add("rehire", _LEAD)
+    add("rehire", _LEAD, agent_id=_DEV, agent_name="Dev")
     add("control", _DEV, action="fire", reason="slow")
     add("fire", _LEAD, agent_name="Dev", reason="slow")
     add("state", _DEV, status="fired")
@@ -102,6 +111,7 @@ def _events() -> list[dict[str, Any]]:
     add("state", _CEO, status="working", task="USER ANSWER: a")
     add("narrator", "narrator", voices=["noir"])
     add("story", "narrator", text="Night.", voices=["noir"], lines=[{"voice": "noir"}])
+    add("narrator", "narrator", voices=["noir"], on=False)
     add("complete", _CEO, report="# Done")
     add(
         "report",

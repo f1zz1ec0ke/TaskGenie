@@ -57,7 +57,7 @@ from taskgenie.narrator import StoryNarrator
 from taskgenie.org import CURRENT_ORG, Org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
-from taskgenie.session import Session, encode_text
+from taskgenie.session import Session, clean_name, encode_text
 from taskgenie.tools import jobs
 from taskgenie.tools.registry import REGISTRY
 from taskgenie.tools.work import (
@@ -721,6 +721,34 @@ class SessionRunner:
         self._on_closing = on_closing
         if ceo.org.versions is not None:
             ceo.org.versions.on_trouble = self._history_trouble
+        ceo.org.on_name = self._name_from_ceo
+        self._saves: set[asyncio.Task[bool]] = set()  # (kept from the collector)
+
+    def _name_from_ceo(self, name: str) -> str:
+        """The CEO names the session (`name_session`): what it's told."""
+        data = self.session.data
+        if data.named_by == "user":
+            return f'The user named this session "{data.name}": it keeps that name.'
+        try:
+            return f'This session is now named "{self._name(name, "ceo")}".'
+        except ValueError as e:
+            return f"ERROR: {e}. Call it again with a short title."
+
+    def rename(self, name: str) -> str:
+        """The user's name for the session (on its loop); returns it as
+        kept. ValueError if it's empty."""
+        name = self._name(name, "user")
+        # Now: an autosave waits for an agent to change.
+        save = asyncio.get_running_loop().create_task(self._save(), name="save-name")
+        self._saves.add(save)
+        save.add_done_callback(self._saves.discard)
+        return name
+
+    def _name(self, name: str, by: str) -> str:
+        data = self.session.data
+        data.name, data.named_by = clean_name(name), by
+        self._publish("session", name=data.name, named_by=by)
+        return data.name
 
     def _history_trouble(self, text: str, failing: bool) -> None:
         self.notice(text, "warn" if failing else "info")
@@ -824,6 +852,7 @@ class SessionRunner:
                     autosave.cancel()
                     await asyncio.gather(autosave, return_exceptions=True)
                 await cancel_tree_tasks(self.ceo.org)
+                await asyncio.gather(*self._saves, return_exceptions=True)
             finally:
                 # Save once more now that nothing is running: subordinates that
                 # were still working under a question/blocker pause are only
@@ -1917,6 +1946,19 @@ class SessionManager:
             emit_json_result("error", error=text)
 
     # -- pausing -----------------------------------------------------------------
+
+    async def rename(self, session_id: str, name: str) -> str:
+        """Give a session, running or saved, the user's name for it; returns
+        it as kept. RuntimeError / ValueError / FileNotFoundError if it can't
+        be."""
+        active = self.get(session_id)
+        if active is None or active.finished.done():
+            return await asyncio.to_thread(Session.rename_saved, session_id, name)
+        runner = active.runner
+        if active.closing or runner is None:
+            doing = "finishing" if active.closing else "starting"
+            raise RuntimeError(f"That session is still {doing}: try again in a moment.")
+        return await active.call(lambda: runner.rename(name))
 
     async def pause(self, session_id: str) -> None:
         """Pause a session safely. Every agent finishes the turn it's in --

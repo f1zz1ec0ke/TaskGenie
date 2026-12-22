@@ -238,9 +238,8 @@ def _wire_terminal(
         if len(manager.running()) <= 1:
             return None
         active = manager.get(prompt.session_id)
-        task = active.session.data.task if active is not None else ""
-        short = task if len(task) <= 50 else task[:49] + "…"
-        return f"{session_tag(prompt.session_id)} {short}".strip()
+        name = active.session.name if active is not None else ""
+        return f"{session_tag(prompt.session_id)} {name}".strip()
 
     def on_prompt(action: str, prompt: Any) -> None:
         if action == "open":
@@ -360,7 +359,7 @@ def _list_sessions(filter_text: str | None = None) -> int:
     rows = Session.list_all()
     if filter_text:
         needle = filter_text.lower()
-        rows = [r for r in rows if needle in r["task"].lower()]
+        rows = [r for r in rows if needle in f"{r['name']}\n{r['task']}".lower()]
     if not rows:
         if filter_text:
             console.print(f"[dim]No sessions matching '{escape(str(filter_text))}'.[/]")
@@ -374,7 +373,7 @@ def _list_sessions(filter_text: str | None = None) -> int:
     table.add_column("status")
     table.add_column("agents", justify="right")
     table.add_column("tokens", justify="right", style="dim")
-    table.add_column("task", overflow="fold")
+    table.add_column("name", overflow="fold")
     status_styles = {
         "done": "green",
         "blocked": "yellow",
@@ -396,7 +395,7 @@ def _list_sessions(filter_text: str | None = None) -> int:
             Text(status, style=style),
             str(agent_count) if agent_count else "-",
             token_str,
-            Text(terminal.clean(r["task"])),  # the user's text: not markup or escapes
+            Text(terminal.clean(r["name"])),  # not markup or escapes
         )
     console.print(table)
     return 0
@@ -638,7 +637,7 @@ def cli() -> None:
         type=str,
         default=None,
         metavar="TEXT",
-        help="Filter sessions by task text (case-insensitive substring match). Use with --list.",
+        help="Filter sessions by name or task text (case-insensitive substring match). Use with --list.",
     )
     parser.add_argument(
         "--delete",

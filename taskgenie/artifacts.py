@@ -234,11 +234,12 @@ def report_documents(
     }
     html_body = render_markdown(report or "_(no answer)_")
     html_doc = _wrap_html(
-        title=f"TaskGenie — {session.data.task[:60]}",
+        title=f"TaskGenie — {session.name}",
         body_html=html_body,
         meta=meta,
     )
     bundle: dict[str, Any] = {
+        "name": session.name,
         "task": session.data.task,
         "session_id": session.session_id,
         "started_at": session.data.started_at,

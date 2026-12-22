@@ -270,13 +270,14 @@ def print_prompt(
         body.append(" ".join(c for c in data.get("commands", []) or []), style="cyan")
         hint = ""
     if session_label:
-        title = f"{title} · {session_label}"
+        title = f"{title} · {clean(session_label)}"
         hint = (
             f"{hint} Several sessions are running: start your answer with "
             f"{session_label.split()[0]}."
         ).strip()
     console.print(Rule(style=style))
-    console.print(Panel(body, title=title, border_style=style))
+    # (Text: the CEO names sessions, so the title isn't markup either.)
+    console.print(Panel(body, title=Text(title), border_style=style))
     tail = f"Answer here or in the browser{f' ({url})' if url else ''}."
     console.print(Text(f"{hint} {tail}".strip(), style="dim"))
 

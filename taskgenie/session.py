@@ -83,6 +83,41 @@ def make_session_id(task: str) -> str:
     return f"{date}-{slug}-{suffix}"
 
 
+# A session's name: long enough to say what it's about, one line in a header.
+NAME_CHARS = 80
+
+
+def clean_name(text: str) -> str:
+    """A session's name as it's kept: one line, without control characters
+    or the quotes and `#` a model puts around a title, at most NAME_CHARS.
+    ValueError if nothing is left."""
+    text = _printable(text).strip(' "`*\u201c\u201d').lstrip("# ")
+    if not text:
+        raise ValueError("a session's name can't be empty")
+    return _clip_words(text, NAME_CHARS)
+
+
+def _name_from_task(task: str) -> str:
+    """What a session is called until someone names it: how its task starts."""
+    lines = map(_printable, task.splitlines())
+    first = next((line for line in lines if line.strip("#*-=_` ")), "")
+    return _clip_words(first.lstrip("# "), 60)
+
+
+def _printable(line: str) -> str:
+    return " ".join("".join(c if c.isprintable() else " " for c in line).split())
+
+
+def _clip_words(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 1]
+    head, space, _ = cut.rpartition(" ")
+    return (head if space and len(head) > limit // 2 else cut).rstrip(
+        " ,.;:-"
+    ) + "\u2026"
+
+
 def _project_slug(task: str) -> str:
     """A short, friendly directory name derived from the task."""
     words = re.findall(r"\w+", task.lower())[:4]
@@ -245,6 +280,11 @@ class SessionData:
     # Tokens spent by agents /reset dropped from the org: still the
     # session's, for TASKGENIE_MAX_SESSION_TOKENS.
     retired_tokens: int = 0
+    # The session's name and who gave it ("ceo" on its first run, "user": a
+    # name of the user's is never changed by the CEO). Empty: not named yet
+    # (Session.name says how its task starts).
+    name: str = ""
+    named_by: str = ""
 
     def add_history(self, entry: HistoryEntry) -> None:
         self.history.append(asdict(entry))
@@ -280,6 +320,12 @@ class Session:
         # as last written (a head is rewritten only when it changed).
         self._journals: dict[str, _Journal] = {}
         self._head_digests: dict[str, str] = {}
+
+    @property
+    def name(self) -> str:
+        """What the session is called: the name it was given, or how its
+        task starts."""
+        return self.data.name or _name_from_task(self.data.task)
 
     @property
     def session_id(self) -> str:
@@ -539,6 +585,8 @@ class Session:
             rows.append(
                 {
                     "session_id": sub.name,  # (the folder: see _load_once)
+                    "name": str(d.get("name") or "")
+                    or _name_from_task(str(d.get("task") or "")),
                     "task": d.get("task", ""),
                     "started_at": d.get("started_at", ""),
                     "last_saved_at": d.get("last_saved_at", ""),
@@ -551,6 +599,28 @@ class Session:
             )
         rows.sort(key=lambda r: r["last_saved_at"], reverse=True)
         return rows
+
+    @staticmethod
+    def rename_saved(session_id: str, name: str) -> str:
+        """Give a session that isn't running the user's name for it; returns
+        the name as kept. RuntimeError if a process is running it (that one
+        has its state), FileNotFoundError / ValueError if it can't be read."""
+        name = clean_name(name)
+        root = CONFIG.sessions_dir / session_id
+        path = root / STATE_FILE
+        if root.resolve().parent != CONFIG.sessions_dir.resolve() or not path.is_file():
+            raise FileNotFoundError(f"no session {session_id!r}")
+        fd = _take_run_lock(root, make=False)
+        try:
+            state = json.loads(_read_text(path))
+            if not isinstance(state, dict):
+                bad = f"Session {session_id} state.json is not a JSON object"
+                raise ValueError(bad)  # noqa: TRY004 -- callers catch ValueError for every corrupt-state case
+            state.update(name=name, named_by="user")
+            _atomic_write_text(path, json.dumps(state, indent=2, default=str))
+        finally:
+            _drop_run_lock(fd)
+        return name
 
     def save(self) -> None:
         """Write the agents that changed since the last save, then state.json

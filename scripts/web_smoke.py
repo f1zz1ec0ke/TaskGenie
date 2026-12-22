@@ -271,6 +271,10 @@ class Smoke:
             step("talk to the CEO while the team works")
             box.fill("How's it going?")
             box.press("Enter")
+            box.press_sequentially("typed while it's sent")
+            expect(page.locator(".user-bubble").last).to_contain_text("How's it going")
+            expect(box).to_have_value("typed while it's sent")
+            box.fill("")
             # Mid-run it's a message the CEO answers between steps; if the
             # team already finished, it's a follow-up the CEO answers and
             # stands by. Either way the CEO replies in the chat.
@@ -283,6 +287,34 @@ class Smoke:
                 timeout=120_000
             )
             expect(page.locator(".chat-status.you")).to_be_visible(timeout=120_000)
+
+            step("name the session")
+            name = page.locator(".topbar .task")
+            expect(name).to_have_text("Platformer with ball pits")  # the CEO's
+            page.locator(".topbar .rename").click()
+            page.keyboard.type("Not this")
+            page.keyboard.press("Escape")
+            expect(name).to_have_text("Platformer with ball pits")
+            page.locator(".topbar .rename").click()
+            page.keyboard.type("Ball pit deluxe")
+            page.keyboard.press("Enter")
+            expect(name).to_have_text("Ball pit deluxe")
+            page.locator("button.tab", has_text="Sessions").click()
+            row = page.locator(".session-list .session").first
+            expect(row).to_contain_text("Ball pit deluxe")
+            expect(row).to_contain_text("Build a platformer with ball pits")
+
+            step("switch the narrator off and on")
+            page.locator("button.tab", has_text="Story").click()
+            switch = page.get_by_role("switch", name="Narrator")
+            expect(switch).to_be_checked()
+            for on in (False, True):
+                switch.click()
+                expect(page.locator(".story-bar")).to_contain_text(
+                    "Dry, sarcastic" if on else "no calls to the model"
+                )
+                expect(switch).to_be_checked(checked=on)
+            page.locator("button.tab", has_text="Chat").click()
 
             step("pause and resume the session")
             status = page.locator(".chat-status")
