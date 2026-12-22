@@ -122,14 +122,17 @@ Prompts can be answered in the browser **or** typed in the terminal.
   is asking you something it's your answer; after a report it's your
   follow-up (a question gets an answer, new work gets done). Click a name
   to inspect that agent.
-- **Org chart** -- every manager's team is a box; boxes nest for sub-teams.
-  A glowing ring means the agent is generating right now; a dotted ring
-  means it's waiting for a model slot (the header shows `6/8 slots · 37
-  queued`, and the inspector its place in line). *Waits* draws who is
-  blocked waiting on whom. Double-click a team to collapse it; past 60
-  agents, teams below the second level start collapsed. *Follow* keeps the
-  inspector on whatever just happened. The layout follows the screen's
-  shape, so a phone held upright gets a tall chart.
+- **Org chart** -- every lead's team is a card: the lead on top with how far
+  the team is, its people below, its own leads' teams as cards inside. The
+  whole company fits the screen, 9 agents or 1,600: from afar it's a map of
+  who's working, done or stuck under the names of the departments; zoom in
+  (scroll, pinch, or tap a team) for names and what each agent is doing.
+  Find an agent by name or task, or show only those working, done or in
+  need of attention. A glowing ring means the agent is generating right now;
+  a dotted ring means it's waiting for a model slot (the header shows
+  `6/8 slots · 37 queued`, and the inspector its place in line). *Waits*
+  outlines those someone is waiting for. Double-click a team to collapse it.
+  *Follow* keeps the inspector on whatever just happened.
 - **Inspector** (click an agent) -- *Live* (the reply streaming in, its
   "thinking", tool calls as they are written), *Activity*, *History* (the
   full message history), *Charter* (system prompt), *Details* (task,

@@ -109,6 +109,10 @@ function Icon({ name }) {
     download: "M12 4v11M7 10l5 5 5-5M5 20h14",
     eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 15a3 3 0 100-6 3 3 0 000 6z",
     follow: "M12 2v4M12 18v4M2 12h4M18 12h4M12 16a4 4 0 100-8 4 4 0 000 8z",
+    search: "M11 18a7 7 0 100-14 7 7 0 000 14zM16 16l5 5",
+    plus: "M12 5v14M5 12h14",
+    minus: "M5 12h14",
+    waits: "M4 6h7a5 5 0 015 5v8M12 15l4 4 4-4",
     collapse: "M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7",
     expand: "M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7",
     theme: "M12 3a9 9 0 100 18 7 7 0 010-18z",
@@ -230,9 +234,10 @@ function HelpBody() {
     ["j / k", "Next / previous agent"],
     ["g", "Toggle follow mode (inspector follows the latest activity)"],
     ["f", "Show / hide fired agents"],
-    [".", "Fit the org chart"],
+    ["w", "Show / hide who is waiting on whom"],
+    [".", "Fit the org chart (+ / - and the arrows move it once it's clicked)"],
     ["m", "Message the selected agent"],
-    ["/", "Search the log"],
+    ["/", "Search the log (on the org chart: find an agent)"],
     ["Esc", "Close dialog / inspector"],
     ["?", "This help"],
   ];
@@ -240,8 +245,10 @@ function HelpBody() {
     <h3>Keyboard</h3>
     <table class="keys">${keys.map(([k, v]) => html`<tr><td><kbd>${k}</kbd></td><td>${v}</td></tr>`)}</table>
     <h3>Org chart</h3>
-    <p class="small muted">Hexagon: CEO · rounded square: manager · circle: worker. Each manager's team is a box; double-click a team to collapse it.
-    A glowing ring means the agent is generating right now. Dashed border: paused by you. ✉: a message from you is waiting for its next turn.</p>
+    <p class="small muted">Every lead's team is a card: the lead on top, with how far the team is (done, working, stuck), its people below, and its
+    leads' teams as cards inside. Click an agent to watch it, double-click a team to collapse it, scroll or pinch to zoom.
+    A glowing ring means the agent is generating right now; a dotted one, that it's waiting for a free slot of the model. Dashed: paused by you.
+    ✉: messages are waiting for its next turn.</p>
     <div class="legend">${Object.keys(STATUS).map((st) => html`<${StatusChip} status=${st} />`)}</div>
     <h3>Steering agents</h3>
     <p class="small muted">Select an agent to see what it's generating, its activity, full message history and charter. You can message it
@@ -413,12 +420,24 @@ function Tabs() {
 
 // -- org chart ------------------------------------------------------------------------
 
+// The statuses worth finding agents by, and what the chart's colours mean.
+const ORG_FILTERS = [
+  { id: "working", label: "working", color: "working", has: ["working"] },
+  { id: "stuck", label: "need attention", color: "blocked", has: ["blocked", "asking", "error", "exhausted"] },
+  { id: "done", label: "done", color: "done", has: ["done"] },
+  { id: "idle", label: "idle", color: "idle", has: ["idle"] },
+  { id: "interrupted", label: "interrupted", color: "interrupted", has: ["interrupted"] },
+  { id: "fired", label: "fired", color: "fired", has: ["fired"] },
+];
+
 function OrgView() {
   const s = useStore();
   const v = view();
   const box = useRef();
   const graph = useRef(null);
   const [hover, setHover] = useState(null);
+  const [find, setFind] = useState("");
+  const [only, setOnly] = useState(null); // the filter picked
 
   useEffect(() => {
     graph.current = new OrgGraph(box.current, {
@@ -433,12 +452,30 @@ function OrgView() {
     };
   }, []);
 
+  const counts = {};
+  let leads = 0;
+  let waiting = false;
+  for (const a of v.agents.values()) {
+    counts[a.status] = (counts[a.status] || 0) + 1;
+    if (a.children?.length) leads++;
+    if (a.waiting_on?.length) waiting = true;
+  }
+  const filters = ORG_FILTERS.map((f) => ({ ...f, n: f.has.reduce((n, st) => n + (counts[st] || 0), 0) }));
+  const filter = filters.find((f) => f.id === only && f.n);
+  const words = find.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  let marked = null;
+  if (filter || words.length) {
+    marked = new Set();
+    for (const a of v.agents.values()) {
+      if (filter && !filter.has.includes(a.status)) continue;
+      const text = words.length ? `${a.name} ${a.task || ""}`.toLowerCase() : "";
+      if (words.every((w) => text.includes(w))) marked.add(a.id);
+    }
+  }
+
   // Only when something the chart shows changed: a store update (a toast,
-  // a chat line) re-renders this view, and laying out hundreds of agents on
+  // a chat line) re-renders this view, and going over a thousand agents on
   // every one adds up.
-  const collapsedNow = effectiveCollapsed();
-  // (Plus every 2 s: a newly hired agent's highlight fades by itself.)
-  const tick = Math.floor(useNow(2000) / 2);
   useEffect(() => {
     graph.current?.sync(v.agents, {
       rootId: v.session?.root_id,
@@ -447,40 +484,72 @@ function OrgView() {
       selected: s.selected,
       showFired: s.showFired,
       showWaits: s.showWaits,
-      collapsed: collapsedNow,
+      collapsed: new Set(s.collapsed),
+      marked,
     });
   }, [s.graphRev, v.agents, v.session?.root_id, s.selected, s.showFired, s.showWaits,
-    [...collapsedNow].sort().join(","), s.sched, s.replay?.sid, s.replay?.until, tick]);
+    [...s.collapsed].sort().join(","), s.sched, s.replay?.sid, s.replay?.until, find, only]);
 
-  const managers = [...v.agents.values()].filter((a) => a.children?.length);
-  const collapsed = effectiveCollapsed();
-  const waiting = [...v.agents.values()].some((a) => a.waiting_on?.length);
+  // Enter goes through what the search found, one agent at a time.
+  const next = (step) => {
+    const ids = graph.current.order;
+    if (!ids.length) return;
+    const id = ids[(ids.indexOf(s.selected) + step + ids.length) % ids.length];
+    selectAgent(id);
+    graph.current.focus(id);
+  };
+  const onFindKey = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      next(e.shiftKey ? -1 : 1);
+    } else if (e.key === "Escape") {
+      e.stopPropagation();
+      setFind("");
+      e.target.blur();
+    }
+  };
   const hovered = hover && v.agents.get(hover.id);
+  const below = hover && hover.y < 150;
+  const tool = (icon, label, title, onClick, on) => html`<button class=${`tool ${on ? "on" : ""}`} title=${title} aria-label=${label} aria-pressed=${on === undefined ? undefined : !!on} onClick=${onClick}><${Icon} name=${icon} /><span>${label}</span></button>`;
   return html`<div class="org">
-    <div class="graph" ref=${box}></div>
-    ${!v.agents.size && html`<div class="graph-empty"><${Empty} title=${v.session ? "Waiting for the CEO…" : "No session"}>
-      ${!v.session && html`<button class="btn primary" onClick=${() => setView("sessions")}>Start or open a session</button>`}</${Empty}></div>`}
-    <div class="graph-tools">
-      <button class="tool" title="Fit (.)" onClick=${() => graph.current.fit()}><${Icon} name="fit" /><span>Fit</span></button>
-      ${!v.replay && html`<button class=${`tool ${s.follow ? "on" : ""}`} title="Follow activity (g)" onClick=${() => update((x) => (x.follow = !x.follow))}><${Icon} name="follow" /><span>Follow</span></button>`}
-      <button class=${`tool ${s.showFired ? "" : "on"}`} title="Hide fired agents (f)" onClick=${toggleFired}><${Icon} name="eye" /><span>${s.showFired ? "Hide fired" : "Show fired"}</span></button>
-      ${(waiting || s.showWaits) && html`<button class=${`tool ${s.showWaits ? "on" : ""}`} title="Show who is waiting on whom (w)" onClick=${toggleWaits}><${Icon} name="follow" /><span>Waits</span></button>`}
-      ${managers.length > 1 && html`<button class="tool" title="Collapse every team" onClick=${() => update((x) => {
-        x.collapsed = new Set(managers.filter((m) => m.role !== "ceo").map((m) => m.id));
-        x.expanded = new Set();
-      })}><${Icon} name="collapse" /><span>Collapse</span></button>`}
-      ${collapsed.size > 0 && html`<button class="tool" title="Expand every team" onClick=${() => update((x) => {
-        x.collapsed = new Set();
-        x.expanded = new Set(managers.map((m) => m.id));
-      })}><${Icon} name="expand" /><span>Expand</span></button>`}
-    </div>
-    ${!s.selected && v.agents.size > 0 && html`<div class="graph-hint">Click an agent to watch it work</div>`}
-    ${hovered && html`<div class="tooltip" style=${`left:${hover.x}px;top:${hover.y}px`}>
-      <div class="row gap"><b>${hovered.name}</b><${RoleBadge} role=${hovered.role} /><${StatusChip} status=${hovered.status} /></div>
-      ${hovered.task && html`<div class="small">${clip(hovered.task, 160)}</div>`}
-      ${hovered.last_tool && html`<div class="small muted">last tool: ${hovered.last_tool}</div>`}
-      <div class="small muted">${fmtCount(hovered.prompt_tokens + hovered.completion_tokens)} tokens · ${hovered.llm_calls} calls</div>
+    ${v.agents.size > 0 && html`<div class="graph-tools">
+      <div class="find">
+        <${Icon} name="search" />
+        <input id="org-search" type="search" placeholder="Find an agent" aria-label="Find an agent by name or task" value=${find}
+          onInput=${(e) => setFind(e.target.value)} onKeyDown=${onFindKey} />
+        ${marked && html`<span class="find-n" title="Enter: the next one">${marked.size}</span>`}
+      </div>
+      <div class="org-filters" role="group" aria-label="Show only">
+        ${filters.filter((f) => f.n).map((f) => html`<button key=${f.id} class=${`filter ${filter?.id === f.id ? "on" : ""}`} aria-pressed=${filter?.id === f.id}
+          title=${filter?.id === f.id ? "Show everyone" : `Only those ${f.label === "need attention" ? "who need attention" : f.label}`}
+          onClick=${() => setOnly(only === f.id ? null : f.id)}><${StatusDot} status=${f.color} /><b>${f.n}</b> ${f.id === "stuck" && f.n === 1 ? "needs attention" : f.label}</button>`)}
+      </div>
+      <div class="tools">
+        ${!v.replay && tool("follow", "Follow", "Follow activity (g)", () => update((x) => (x.follow = !x.follow)), s.follow)}
+        ${(waiting || s.showWaits) && tool("waits", "Waits", "Show who is waiting on whom (w)", toggleWaits, s.showWaits)}
+        ${counts.fired > 0 && tool("eye", s.showFired ? "Hide fired" : "Show fired", "Show or hide fired agents (f)", toggleFired)}
+        ${leads > 1 && s.collapsed.size === 0 && tool("collapse", "Collapse", "Collapse every team (double-click a team for just that one)", () =>
+          update((x) => (x.collapsed = new Set([...v.agents.values()].filter((a) => a.children?.length && a.role !== "ceo").map((a) => a.id)))))}
+        ${s.collapsed.size > 0 && tool("expand", "Expand", "Expand every team", () => update((x) => (x.collapsed = new Set())))}
+        <div class="zoomer">
+          <button class="tool" title="Zoom out (-)" aria-label="Zoom out" onClick=${() => graph.current.zoomBy(1 / 1.6)}><${Icon} name="minus" /></button>
+          <button class="tool" title="Zoom in (+)" aria-label="Zoom in" onClick=${() => graph.current.zoomBy(1.6)}><${Icon} name="plus" /></button>
+          <button class="tool" title="The whole company (.)" aria-label="Fit" onClick=${() => graph.current.fit()}><${Icon} name="fit" /></button>
+        </div>
+      </div>
     </div>`}
+    <div class="graph-box">
+      <div class="graph" ref=${box}></div>
+      ${!v.agents.size && html`<div class="graph-empty"><${Empty} title=${v.session ? "Waiting for the CEO…" : "No session"}>
+        ${!v.session && html`<button class="btn primary" onClick=${() => setView("sessions")}>Start or open a session</button>`}</${Empty}></div>`}
+      ${hovered && html`<div class=${`tooltip ${below ? "below" : ""}`} style=${`left:clamp(170px, ${hover.x}px, calc(100% - 170px));top:${below ? hover.bottom : hover.y}px`}>
+        <div class="row gap"><b>${hovered.name}</b><${RoleBadge} role=${hovered.role} /><${StatusChip} status=${hovered.status} /></div>
+        ${hovered.task && html`<div class="small">${clip(hovered.task, 160)}</div>`}
+        ${(hovered.blocker?.reason || (hovered.status === "error" && hovered.last_error)) && html`<div class="small error">${clip(hovered.blocker?.reason || hovered.last_error, 160)}</div>`}
+        ${hovered.last_tool && html`<div class="small muted">last tool: ${hovered.last_tool}</div>`}
+        <div class="small muted">${fmtCount(hovered.prompt_tokens + hovered.completion_tokens)} tokens · ${hovered.llm_calls} calls</div>
+      </div>`}
+    </div>
   </div>`;
 }
 
@@ -494,31 +563,9 @@ function toggleWaits() {
   storageSet("tg.showWaits", store.showWaits);
 }
 
-// Past this many agents, teams below the top two levels start collapsed
-// (a team you expand or collapse yourself stays that way).
-const AUTO_COLLAPSE_AT = 60;
-
-function effectiveCollapsed() {
-  const v = view();
-  const out = new Set(store.collapsed);
-  if (v.agents.size > AUTO_COLLAPSE_AT) {
-    for (const a of v.agents.values()) {
-      if (a.depth >= 2 && a.children?.length && !store.expanded.has(a.id)) out.add(a.id);
-    }
-  }
-  return out;
-}
-
 function toggleTeam(id) {
-  const collapsed = effectiveCollapsed().has(id);
   update((x) => {
-    if (collapsed) {
-      x.collapsed.delete(id);
-      x.expanded.add(id);
-    } else {
-      x.collapsed.add(id);
-      x.expanded.delete(id);
-    }
+    if (!x.collapsed.delete(id)) x.collapsed.add(id);
   });
 }
 
@@ -629,7 +676,7 @@ function Controls({ agent }) {
   return html`<div class="controls">
     ${pausable && html`<button class="btn small" onClick=${() => pause(false)}><${Icon} name=${agent.paused ? "play" : "pause"} />${agent.paused ? "Resume" : "Pause"}</button>`}
     ${pausable && team && html`<button class="btn small" onClick=${() => pause(true)}>${agent.paused ? "Resume team" : "Pause team"}</button>`}
-    ${team && html`<button class="btn small" onClick=${() => toggleTeam(agent.id)}>${effectiveCollapsed().has(agent.id) ? "Expand team" : "Collapse team"}</button>`}
+    ${team && html`<button class="btn small" onClick=${() => toggleTeam(agent.id)}>${store.collapsed.has(agent.id) ? "Expand team" : "Collapse team"}</button>`}
     ${agent.role !== "ceo" && html`<button class="btn small danger-ghost" onClick=${fire}><${Icon} name="fire" />Fire</button>`}
   </div>`;
 }
@@ -691,7 +738,7 @@ function LivePane({ agent, live }) {
   const queued = queuePositions().get(agent.id);
   if (queued && live) {
     return html`<div class="pane">
-      <p><span class="queued-dot"></span> Waiting for a model slot: <b>${queued.position}</b> of ${queued.total} in line.</p>
+      <p><span class="queued-dot"></span> Waiting for a model slot${queued.position ? html`: <b>${queued.position}</b> of ${queued.total} in line` : `, behind more than ${store.sched?.queue?.length || 0} others`}.</p>
       <p class="muted small">${queued.lane === "worker"
         ? "Workers queue behind the CEO, managers and system calls, and leave the reserved slots to them."
         : "Leads go to the front of the queue and can use the reserved slots."}</p>
@@ -1001,7 +1048,7 @@ function ChatStatus({ ceo, prompt }) {
   if (!ceo || !sessionRunning()) return null;
   const queued = queuePositions().get(ceo.id);
   if (v.live.has(ceo.id) && !queued) return html`<div class="chat-status"><span class="pulse-dot"></span>The CEO is thinking…${pause}</div>`;
-  if (queued) return html`<div class="chat-status"><span class="queued-dot"></span>The CEO is waiting for a model slot (#${queued.position})${pause}</div>`;
+  if (queued) return html`<div class="chat-status"><span class="queued-dot"></span>The CEO is waiting for a model slot${queued.position ? ` (#${queued.position})` : ""}${pause}</div>`;
   const waits = (ceo.waiting_on || []).map((id) => v.agents.get(id)?.name).filter(Boolean);
   let working = 0, active = 0;
   for (const a of v.agents.values()) {
@@ -1154,7 +1201,7 @@ function PromptCard() {
   // A card floating over the org chart changes the room the chart has:
   // re-fit when it appears, is minimized or goes away.
   useEffect(() => {
-    const refit = () => requestAnimationFrame(() => window.__tgGraph?.autoFit && window.__tgGraph.fit(false));
+    const refit = () => requestAnimationFrame(() => window.__tgGraph?.resettle());
     refit();
     return refit;
   }, [p?.id, min]);
@@ -1789,6 +1836,7 @@ function App() {
       if (e.key === ".") return window.__tgGraph?.fit();
       if (e.key === "/") {
         e.preventDefault();
+        if (store.view === "org") return document.getElementById("org-search")?.focus();
         setView("log");
         setTimeout(() => document.getElementById("log-search")?.focus(), 50);
         return;
@@ -1798,7 +1846,8 @@ function App() {
         return document.getElementById("composer")?.focus();
       }
       if (e.key === "j" || e.key === "k") {
-        const ids = [...view().agents.keys()];
+        // (On the chart: as it's drawn, and only what a search found.)
+        const ids = window.__tgGraph?.order || [...view().agents.keys()];
         if (!ids.length) return;
         const i = ids.indexOf(store.selected);
         const next = ids[(i + (e.key === "j" ? 1 : -1) + ids.length) % ids.length];

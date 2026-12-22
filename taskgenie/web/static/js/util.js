@@ -12,7 +12,7 @@ export const STATUS = {
   interrupted: { label: "Interrupted", color: "var(--st-interrupted)" },
 };
 
-// Raw hex values for the canvas (Cytoscape can't read CSS variables).
+// Raw hex values for the org chart (a canvas can't read CSS variables).
 export const STATUS_HEX = {
   light: {
     idle: "#8b919c", working: "#2f6fec", done: "#1f9d5c", blocked: "#d9861a",

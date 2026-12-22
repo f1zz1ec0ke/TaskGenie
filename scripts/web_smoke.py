@@ -28,7 +28,64 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TOKEN = "smoke-test-token-0123456789abcdef"
-_AGENT_COUNT_JS = "() => window.__tgGraph?.cy.nodes('[kind = \"agent\"]').length || 0"
+_AGENT_COUNT_JS = "() => window.__tgGraph?.shown || 0"
+# Lay out companies of 1,600 for a wide and a tall view, and hire a few more:
+# everything inside its team's card, nothing on top of anything else, the shape
+# of the view, and quick.
+_BIG_CHART_JS = """async () => {
+  const { buildTree, layout } = await import("/static/js/layout.js");
+  const company = (leadEvery) => {
+    const agents = new Map();
+    const add = (parent) => {
+      const id = `a${agents.size}`;
+      agents.set(id, { id, parent_id: parent?.id || null, status: "working", children: [] });
+      parent?.children.push(id);
+      return agents.get(id);
+    };
+    const leads = [add(null)];
+    let r = 7;
+    while (agents.size < 1600) {
+      r = (r * 1103515245 + 12345) % 2147483648;
+      const a = add(leads[Math.floor((r / 2147483648) ** 1.5 * leads.length)]);
+      if (agents.size % leadEvery === 0) leads.push(a);
+    }
+    return { agents, add, leads };
+  };
+  const problems = [];
+  const check = (what, tree, plan) => {
+    const inside = (b, c) => b.x >= c.x - 0.1 && b.y >= c.y + c.band - 0.1 && b.x + b.w <= c.x + c.w + 0.1 && b.y + b.h <= c.y + c.h + 0.1;
+    const apart = (a, b) => a.x >= b.x + b.w - 0.1 || b.x >= a.x + a.w - 0.1 || a.y >= b.y + b.h - 0.1 || b.y >= a.y + a.h - 0.1;
+    if (plan.boxes.size !== tree.order.length) problems.push(`${what}: ${plan.boxes.size} of ${tree.order.length} placed`);
+    for (const [lead, kids] of tree.children) {
+      const boxes = kids.map((k) => plan.boxes.get(k));
+      if (!boxes.every((b) => inside(b, plan.boxes.get(lead)))) problems.push(`${what}: someone's outside ${lead}'s card`);
+      if (!boxes.every((b, i) => boxes.slice(i + 1).every((c) => apart(b, c)))) problems.push(`${what}: agents overlap in ${lead}'s card`);
+    }
+  };
+  for (const [name, w, h] of [["wide", 1200, 600], ["tall", 370, 600]]) {
+    for (const leadEvery of [8, 40]) {
+      const { agents, add, leads } = company(leadEvery);
+      const opts = { rootId: "a0", showFired: true, collapsed: new Set() };
+      const what = `${name}, a lead every ${leadEvery}`;
+      const start = performance.now();
+      let tree = buildTree(agents, opts);
+      let plan = layout(tree, { w, h });
+      const ms = performance.now() - start;
+      check(what, tree, plan);
+      if (ms > 1000) problems.push(`${what}: took ${Math.round(ms)} ms`);
+      const used = Math.min((plan.w * plan.zoom) / w, (plan.h * plan.zoom) / h);
+      if (used < 0.6) problems.push(`${what}: ${Math.round(plan.w)} x ${Math.round(plan.h)} isn't the view's shape`);
+      for (let i = 0; i < 5; i++) add(leads[(i * 7) % leads.length]);
+      tree = buildTree(agents, opts);
+      plan = layout(tree, { w, h }, plan);
+      check(`${what}, after hiring`, tree, plan);
+      opts.collapsed = new Set(leads.slice(1).map((a) => a.id));
+      tree = buildTree(agents, opts);
+      check(`${what}, collapsed`, tree, layout(tree, { w, h }, plan));
+    }
+  }
+  return problems;
+}"""
 
 
 def _png(width: int, height: int) -> bytes:
@@ -237,6 +294,22 @@ class Smoke:
             agents = self.agent_count()
             assert agents >= 9, f"expected the whole company in the chart, got {agents}"
 
+            step("find, watch and collapse on the org chart")
+            page.locator("#org-search").fill("engine")
+            expect(page.locator(".find-n")).to_have_text("2")
+            page.locator("#org-search").press("Enter")
+            expect(page.locator(".insp-title")).to_contain_text("EngineManager")
+            page.locator("#org-search").fill("")
+            self.on_chart("PhysicsWorker", clicks=1)
+            expect(page.locator(".insp-title")).to_contain_text("PhysicsWorker")
+            self.on_chart("EngineManager", clicks=2)
+            assert self.agent_count(at_least=agents - 4) == agents - 4, "not collapsed"
+            page.locator(".graph-tools button", has_text="Expand").click()
+            assert self.agent_count(at_least=agents) == agents, "not expanded again"
+            page.keyboard.press("Escape")
+            problems = page.evaluate(_BIG_CHART_JS)
+            assert not problems, "1,600 agents:\n" + "\n".join(problems)
+
             step("stats, files, report")
             page.locator("button.tab", has_text="Stats").click()
             expect(page.locator(".stats table tbody tr")).to_have_count(
@@ -311,7 +384,7 @@ class Smoke:
             page.locator(".mobilenav button", has_text="Org").click()
             self.agent_count()
             zoom = page.evaluate(
-                "() => { const g = window.__tgGraph; g.fit(false); return g.cy.zoom(); }"
+                "() => { const g = window.__tgGraph; g.fit(false); return g.zoom; }"
             )
             assert zoom >= 0.5, f"phone chart too small to read (zoom {zoom:.2f})"
             page.set_viewport_size({"width": 1280, "height": 720})
@@ -339,6 +412,20 @@ class Smoke:
                 return count
             time.sleep(0.2)
         return count
+
+    def on_chart(self, name: str, clicks: int) -> None:
+        """Click (or double-click) an agent's name on the org chart."""
+        # (Once the view stopped moving: a click's target is measured first.)
+        self.page.wait_for_timeout(700)
+        at = self.page.evaluate(
+            """(name) => { const g = window.__tgGraph;
+            const id = [...g.agents.values()].find((a) => a.name === name).id;
+            const r = g.canvas.getBoundingClientRect(), b = g.where(id);
+            return [r.x + b.x + 30, r.y + b.y + 14]; }""",
+            name,
+        )
+        self.page.mouse.click(*at, click_count=clicks)
+        self.page.wait_for_timeout(700)
 
     def step(self, name: str) -> None:
         print(f"[smoke] {name}", flush=True)

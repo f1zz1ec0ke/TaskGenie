@@ -238,25 +238,49 @@ input:focus, textarea:focus, button:focus-visible, a:focus-visible { outline: 2p
 .empty .btn { margin-top: 12px; }
 
 /* org chart */
-.org { position: relative; flex: 1; min-height: 0; }
+.org { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.graph-box { position: relative; flex: 1; min-height: 0; overflow: hidden; }
 .graph { position: absolute; inset: 0; }
+.graph canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+.graph canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .graph-empty { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; }
 .graph-empty .btn { pointer-events: auto; }
-.graph-tools {
-  position: absolute; top: 12px; left: 12px; display: flex; gap: 6px; flex-wrap: wrap;
+.graph-tools { display: flex; align-items: center; gap: 10px; padding: 8px var(--gutter); background: var(--panel); border-bottom: 1px solid var(--line); }
+.graph-tools .tools { display: flex; gap: 6px; margin-left: auto; flex: none; }
+.find { position: relative; flex: 0 1 220px; min-width: 130px; display: flex; align-items: center; color: var(--muted); }
+.find .icon { position: absolute; left: 9px; width: 15px; height: 15px; pointer-events: none; }
+.find input { width: 100%; padding: 5px 10px 5px 30px; font-size: 13px; }
+.find input::-webkit-search-cancel-button { display: none; }
+.find-n { position: absolute; right: 8px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.org-filters { display: flex; gap: 4px; flex: 1 1 0; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.org-filters::-webkit-scrollbar { display: none; }
+.filter {
+  display: inline-flex; align-items: center; gap: 5px; flex: none; padding: 5px 9px; border-radius: 999px; font: inherit; font-size: 12px;
+  color: var(--muted); background: none; border: 1px solid transparent; cursor: pointer; white-space: nowrap; font-variant-numeric: tabular-nums;
 }
+.filter b { color: var(--fg); font-weight: 600; }
+.filter:hover { background: var(--panel-2); }
+.filter.on { background: var(--accent-soft); border-color: var(--accent); color: var(--fg); }
 .tool {
-  display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 8px;
-  background: var(--panel); border-color: var(--line); color: var(--muted); font-size: 12px; box-shadow: 0 1px 2px rgba(0,0,0,0.06);
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 8px;
+  background: var(--panel); border-color: var(--line); color: var(--muted); font-size: 12px; white-space: nowrap;
 }
-.tool:hover { color: var(--fg); }
+.tool:hover { color: var(--fg); border-color: var(--line-strong); }
 .tool.on { color: var(--accent); border-color: var(--accent); }
 .tool .icon { width: 15px; height: 15px; }
+.zoomer { display: flex; }
+.zoomer .tool { padding: 5px 8px; }
+.zoomer .tool + .tool { margin-left: -1px; }
+.zoomer .tool:not(:first-child) { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.zoomer .tool:not(:last-child) { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.org { container-type: inline-size; }
+@container (max-width: 1000px) { .graph-tools .tool span { display: none; } .graph-tools .tool { padding: 6px 8px; } }
 .tooltip {
-  position: absolute; transform: translate(-50%, calc(-100% - 28px)); pointer-events: none; z-index: 5;
-  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow);
-  padding: 8px 10px; max-width: 320px; display: flex; flex-direction: column; gap: 4px;
+  position: absolute; transform: translate(-50%, calc(-100% - 8px)); pointer-events: none; z-index: 5;
+  background: var(--panel); border: 1px solid var(--line-strong); border-radius: 8px; box-shadow: var(--shadow);
+  padding: 8px 10px; width: max-content; max-width: 320px; display: flex; flex-direction: column; gap: 4px;
 }
+.tooltip.below { transform: translate(-50%, 8px); }
 
 /* inspector */
 .insp-head { display: flex; align-items: flex-start; gap: 8px; padding: 14px 16px 8px; }
@@ -348,7 +372,7 @@ input:focus, textarea:focus, button:focus-visible, a:focus-visible { outline: 2p
      column: the chart keeps the whole canvas (its fit leaves the card's
      corner clear) and can be panned underneath. */
   .main:has(> .org) { flex-direction: column; }
-  .main:has(> .org) > .prompt { position: absolute; top: 10px; right: 10px; margin: 0; }
+  .main:has(> .org) > .prompt { position: absolute; top: 58px; right: 10px; margin: 0; max-height: calc(100% - 68px); }
 }
 .prompt-question { border-top-color: var(--st-asking); }
 .prompt-blocker { border-top-color: var(--st-blocked); }
@@ -507,18 +531,19 @@ pre.code { background: var(--code-bg); padding: 12px; border-radius: 8px; overfl
   .markdown { padding: 14px 16px; }
   .session { flex-direction: column; align-items: stretch; }
   .session-side { flex-direction: row; justify-content: space-between; align-items: center; }
+  .graph-tools { flex-wrap: wrap; gap: 6px 8px; padding: 6px var(--gutter); }
+  .graph-tools .find { flex: 1 1 120px; }
+  .graph-tools .tool { padding: 8px; }
   .graph-tools .tool span { display: none; }
+  .org-filters { order: 3; flex: 1 0 100%; margin: 0 -4px; }
+  .zoomer .tool:not(:last-child) { display: none; }
+  .zoomer .tool:last-child { border-radius: 8px; }
   .act { grid-template-columns: 54px 1fr; }
   .act-kind { display: none; }
   .toasts { bottom: 70px; }
 }
 
 .composer-hint { padding: 12px 16px; border-top: 1px solid var(--line); }
-.graph-hint {
-  position: absolute; left: 12px; bottom: 12px; font-size: 12px; color: var(--muted);
-  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; pointer-events: none;
-}
-
 /* running-session switcher (header) */
 .switcher { position: relative; }
 .switcher .btn.attention { border-color: var(--st-asking); }

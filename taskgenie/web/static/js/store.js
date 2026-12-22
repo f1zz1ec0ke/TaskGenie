@@ -4,7 +4,7 @@
 // messages; this module folds them into `store`. Components re-render on
 // `store.version` changes (batched per animation frame).
 
-import { storageGet, storageSet, enc } from "./util.js";
+import { clip, enc, storageGet, storageSet } from "./util.js";
 
 const LOG_CAP = 2000;
 const CHAT_CAP = 500;
@@ -34,7 +34,6 @@ export const store = {
   showFired: storageGet("tg.showFired", true),
   showWaits: storageGet("tg.showWaits", false),
   collapsed: new Set(), // teams you collapsed
-  expanded: new Set(), // teams you expanded (overrides auto-collapse in big orgs)
   toasts: [],
   sessions: null,
   prefs: storageGet("tg.prefs", { sound: true, desktop: false }),
@@ -315,8 +314,9 @@ function handle(msg) {
       // session's prompt, so say so here.
       for (const r of runningSessions()) {
         if (r.session_id !== store.session?.session_id && r.needs_you && !before.get(r.session_id)?.needs_you) {
-          notify("Another session needs you", r.task || r.session_id);
-          toast(`Another session needs you: ${r.task}`, "warn");
+          const which = clip(r.task || r.session_id, 120);
+          notify("Another session needs you", which);
+          toast(`Another session needs you: ${which}`, "warn");
         }
       }
       return;
@@ -367,7 +367,8 @@ function onSnapshot(msg) {
       s.gen = null;
       s.follow = true;
       s.collapsed = new Set();
-      s.expanded = new Set();
+      // (On a phone the open sheet was about an agent of the last session.)
+      s.inspectorOpen = false;
     } else if (s.selected && !s.agents.has(s.selected)) {
       s.selected = null;
       s.detail = null;
@@ -476,9 +477,13 @@ function toolSlot(g, index) {
 
 export function selectAgent(id, opts = {}) {
   const apply = (s) => {
-    s.selected = id;
-    s.detail = null;
-    s.gen = null;
+    // (The one already shown keeps its details: the server sends them when an
+    // agent is picked, not again for the same one.)
+    if (id !== s.selected) {
+      s.selected = id;
+      s.detail = null;
+      s.gen = null;
+    }
     // Follow mode retargets the inspector quietly; only an explicit pick
     // opens it (on phones it's a full-screen sheet).
     if (!opts.keepFollow) {
@@ -665,18 +670,25 @@ function beep() {
 
 // -- the model queue ------------------------------------------------------------
 
-let queueCache = { sched: null, map: new Map() };
+let queueCache = { sched: null, rev: -1, map: new Map() };
 
-/** agent id -> {position (1-based), total, lane} for agents waiting for a model slot. */
+/** agent id -> {position (1-based), total, lane} for agents waiting for a model
+ *  slot. position is null past the part of a long queue the server lists. */
 export function queuePositions() {
-  const sched = store.sched;
-  if (queueCache.sched === sched) return queueCache.map;
+  const { sched, graphRev } = store;
+  if (queueCache.sched === sched && queueCache.rev === graphRev) return queueCache.map;
   const map = new Map();
-  const total = sched?.queue?.length || 0;
-  // Each waiting request is [agent id, lane, seconds waited].
-  sched?.queue?.forEach(([agentId, lane, waited], i) => {
-    if (agentId && !map.has(agentId)) map.set(agentId, { position: i + 1, total, lane, waited });
-  });
-  queueCache = { sched, map };
+  if (sched) {
+    const total = Object.values(sched.waiting || {}).reduce((n, k) => n + k, 0);
+    // Each waiting request is [agent id, lane, seconds waited].
+    sched.queue?.forEach(([agentId, lane, waited], i) => {
+      if (agentId && !map.has(agentId)) map.set(agentId, { position: i + 1, total, lane, waited });
+    });
+    const running = new Set((sched.running_agents || []).map((r) => r.agent_id));
+    if (total > (sched.queue?.length || 0)) {
+      for (const id of store.live) if (!running.has(id) && !map.has(id)) map.set(id, { position: null, total });
+    }
+  }
+  queueCache = { sched, rev: graphRev, map };
   return map;
 }
