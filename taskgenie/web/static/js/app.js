@@ -1209,7 +1209,18 @@ async function setHold(sid, on) {
   }
 }
 
-// A session's pause, as the server last said (pushed with the sessions).
+async function resumeSession(sid) {
+  try {
+    // (Reading a big session's files, or saving one, can take a while.)
+    await socket.request({ t: "resume_session", session_id: sid }, 120_000);
+    closeReplay();
+    setView("chat");
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+// A running session, as the server last said (pushed with the sessions).
 function holdOf(sid) {
   return runningSessions().find((r) => r.session_id === sid) || null;
 }
@@ -1351,8 +1362,8 @@ function ChatView() {
   const ended = !!sess && !running && !v.replay;
   // Running: answer / message the CEO. No session yet: start one (serve).
   const canType = !v.replay && (running || (!sess && serve));
-  const placeholder = v.replay ? "This is a replay"
-    : ended ? "This session has ended. Resume it from Sessions to keep talking."
+  const placeholder = v.replay ? "A replay: resume it to keep talking"
+    : ended ? "This session has ended: resume it to keep talking"
     : !sess ? (serve ? "What should the team do?" : "Starting…")
     : prompt?.kind === "question" ? "Answer the CEO…"
     : prompt?.kind === "blocker" ? "Tell the CEO how to get unblocked…"
@@ -1385,7 +1396,8 @@ function ChatView() {
       </div>`}
       ${(prompt?.kind === "question" || prompt?.kind === "blocker") && html`<div class="row gap chat-actions">
         <button class="btn small danger-ghost" onClick=${abandon}>Abandon the task</button></div>`}
-      ${ended && serve && html`<div class="row gap chat-actions"><button class="btn small" onClick=${() => setView("sessions")}>Sessions</button></div>`}
+      ${ended && serve && html`<div class="row gap chat-actions"><button class="btn small primary" onClick=${() => resumeSession(sess.session_id)}>Resume session</button>
+        <button class="btn small" onClick=${() => setView("sessions")}>Sessions</button></div>`}
       <div class="chat-input">
         <${GrowingText} boxRef=${input} rows="1" value=${text} disabled=${!canType} placeholder=${placeholder}
           onInput=${(e) => setText(e.target.value)} onKeyDown=${onKey} />
@@ -1975,6 +1987,7 @@ function SessionsView() {
   const serve = s.server?.mode === "serve";
   const running = runningSessions();
   const full = running.length >= (s.server?.max_sessions || 1);
+  const finished = running.filter((r) => r.phase === "awaiting_followup").length;
   const open = (sid) => {
     watchSession(sid);
     setView("chat");
@@ -1991,16 +2004,6 @@ function SessionsView() {
       toast(e.message, "error");
     } finally {
       setBusy(false);
-    }
-  };
-  const resume = async (sid) => {
-    try {
-      // (Reading a big session's files, or saving one, can take a while.)
-      await socket.request({ t: "resume_session", session_id: sid }, 120_000);
-      closeReplay();
-      setView("chat");
-    } catch (e) {
-      toast(e.message, "error");
     }
   };
   const stop = async (sid) => {
@@ -2022,7 +2025,8 @@ function SessionsView() {
       ? html`<section class="newtask">
         <h2>New task</h2>
         ${running.length > 0 && html`<p class="muted small">${running.length === 1 ? "One session is" : `${running.length} sessions are`} running; they share the model's slots.
-          ${full ? ` That's the limit (${s.server?.max_sessions}): stop or finish one to start another.` : ""}</p>`}
+          ${full ? ` That's the limit (${s.server?.max_sessions}): stop one to start or resume another. It's saved, and can be resumed too.` : ""}
+          ${full && finished > 0 ? ` ${finished === 1 ? "One is" : `${finished} are`} done, and only waiting for you.` : ""}</p>`}
         ${full
           ? null
           : html`<textarea rows="3" placeholder="What should the team do?" value=${task} onInput=${(e) => setTask(e.target.value)}
@@ -2036,7 +2040,7 @@ function SessionsView() {
     ${s.sessions?.length === 0 && html`<${Empty} title="No sessions yet" />`}
     <div class="session-list">
       ${s.sessions?.map((r) => {
-        // Paused (or pausing): as the server last said, for a live one.
+        // Paused (or pausing), or waiting for you: as the server last said.
         const live = r.active ? holdOf(r.session_id) : null;
         const held = live?.hold ? live : null;
         // (The list is what's on disk: the name the CEO just gave isn't yet.)
@@ -2052,7 +2056,9 @@ function SessionsView() {
             ? html`<${PhaseChip} phase=${r.status} />`
             : held
               ? html`<span class="chip warn" title=${holdText(held)}>${HOLD_CHIPS[held.hold]?.(held)}</span>`
-              : html`<span class="chip tone-working">Live</span>`}
+              : live?.needs_you
+                ? html`<${PhaseChip} phase=${live.phase} />`
+                : html`<span class="chip tone-working">Live</span>`}
           <div class="row gap">
             ${r.active
               ? html`<button class="btn small primary" onClick=${() => open(r.session_id)}>Open</button>
@@ -2060,7 +2066,7 @@ function SessionsView() {
                   onClick=${() => setHold(r.session_id, !held)}><${Icon} name=${held ? "play" : "pause"} />${held ? "Resume" : "Pause"}</button>
                 ${serve && html`<button class="btn small danger-ghost" onClick=${() => stop(r.session_id)}>Stop</button>`}`
               : html`<button class="btn small" onClick=${() => openReplay(r.session_id)}>Replay</button>`}
-            ${serve && !full && !r.active && html`<button class="btn small" onClick=${() => resume(r.session_id)}>Resume</button>`}
+            ${serve && !r.active && html`<button class="btn small" onClick=${() => resumeSession(r.session_id)}>Resume</button>`}
           </div>
         </div>
       </div>`;
@@ -2116,6 +2122,7 @@ function ReplayBar() {
     <button class="icon-btn" aria-label=${r.playing ? "Pause replay" : "Play replay"} onClick=${play}><${Icon} name=${r.playing ? "pause" : "play"} /></button>
     <input type="range" min="0" max=${r.total} value=${pos} onInput=${(e) => go(Number(e.target.value))} aria-label="Replay position" />
     <span class="small muted nowrap">${pos}/${r.total}${mark?.ts ? ` · ${fmtTime(mark.ts)}` : ""}</span>
+    ${!live && s.server?.mode === "serve" && html`<button class="btn small primary" onClick=${() => resumeSession(r.sid)}>Resume session</button>`}
     <button class="btn small" onClick=${() => { if (live) watchSession(r.sid); else { closeReplay(); setView("sessions"); } }}>${live ? "Back to live" : "Close"}</button>
   </div>`;
 }

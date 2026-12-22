@@ -1675,10 +1675,13 @@ class SessionManager:
         running = len(self.running())
         if running >= self.max_sessions:
             raise RuntimeError(
-                "a session is already running"
-                if self.max_sessions == 1
-                else f"{running} sessions are already running (the limit is "
-                f"{self.max_sessions}; see TASKGENIE_MAX_SESSIONS)"
+                (
+                    "a session is already running"
+                    if running == 1
+                    else f"{running} sessions are already running"
+                )
+                + f", and the limit is {self.max_sessions} (TASKGENIE_MAX_SESSIONS): "
+                "stop one first. It's saved, and can be resumed."
             )
 
     def start_new(self, task: str, project: str | None = None) -> ActiveSession:

@@ -221,6 +221,7 @@ class Smoke:
                 "TASKGENIE_WEB_TOKEN": TOKEN,
                 "TASKGENIE_MAX_CONCURRENT_LLM": "4",
                 "TASKGENIE_NARRATOR": "true",
+                "TASKGENIE_MAX_SESSIONS": "1",
             },
         )
         base = f"http://127.0.0.1:{web_port}"
@@ -469,9 +470,33 @@ class Smoke:
             page.locator("button.tab", has_text="Chat").click()
             page.locator(".chat-actions button", has_text="End session").click()
             page.locator(".dialog button", has_text="End session").click()
-            expect(page.locator(".chip", has_text="Ended")).to_be_visible(
-                timeout=20_000
-            )
+            ended = page.locator(".topbar .chip", has_text="Ended")
+            expect(ended).to_be_visible(timeout=20_000)
+
+            step("resume it from its replay")
+            page.locator("button.tab", has_text="Sessions").click()
+            row = page.locator(".session-list .session", has_text="Ball pit deluxe")
+            row.get_by_role("button", name="Replay").click()
+            page.locator(".replaybar").get_by_role(
+                "button", name="Resume session"
+            ).click()
+            expect(status).to_contain_text("Waiting for you", timeout=20_000)
+            expect(page.locator(".replaybar")).to_have_count(0)
+            page.locator(".chat-actions button", has_text="End session").click()
+            page.locator(".dialog button", has_text="End session").click()
+            expect(ended).to_be_visible(timeout=20_000)
+
+            step("at the limit, Resume says so")
+            page.locator("button.tab", has_text="Sessions").click()
+            page.locator(".newtask textarea").fill("Build another one")
+            page.locator(".newtask").get_by_role("button", name="Start").click()
+            expect(options.first).to_be_visible(timeout=30_000)
+            page.locator("button.tab", has_text="Sessions").click()
+            expect(page.locator(".newtask")).to_contain_text("That's the limit (1)")
+            other = page.locator(".session-list .session.active .chip")
+            expect(other).to_have_text("Waiting for you")
+            row.get_by_role("button", name="Resume").click()
+            expect(page.locator(".toast").last).to_contain_text("stop one first")
 
             browser.close()
         if self.console_errors:

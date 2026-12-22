@@ -560,8 +560,8 @@ pre.code { background: var(--code-bg); padding: 12px; border-radius: 8px; overfl
 .session-side { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; flex: none; }
 
 /* replay bar */
-.replaybar { display: flex; align-items: center; gap: 10px; padding: 8px var(--gutter); background: var(--panel); border-top: 1px solid var(--line); }
-.replaybar input[type="range"] { flex: 1; padding: 0; accent-color: var(--accent); }
+.replaybar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px var(--gutter); background: var(--panel); border-top: 1px solid var(--line); }
+.replaybar input[type="range"] { flex: 1 1 140px; padding: 0; accent-color: var(--accent); }
 
 /* dialogs & toasts */
 .overlay { position: fixed; inset: 0; background: rgba(8, 10, 16, 0.5); display: grid; place-items: center; z-index: 50; padding: var(--gutter); }
