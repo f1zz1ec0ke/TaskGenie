@@ -178,6 +178,16 @@ def _run_ps(
     )
 
 
+# TASKGENIE_PROJECTS_HOST_DIR in .env -> the folder the launchers make.
+_PROJECTS_DIRS = {
+    "": "{here}/TaskGenie-projects",
+    "./work": "{here}/work",
+    "/srv/my work": "/srv/my work",
+    '"/srv/my work"': "/srv/my work",
+    "'/srv/my work' ": "/srv/my work",
+}
+
+
 def _scratch() -> Path:
     d = Path(tempfile.mkdtemp())
     shutil.copy(ROOT / ".env.example", d / ".env.example")
@@ -270,6 +280,14 @@ def test_bash_launcher() -> None:
     assert env["TASKGENIE_BASE_URL"] == "http://localhost:1234/v1"
     assert "TASKGENIE_EXEC_BROWSER" not in env, "the image's setting isn't overridden"
 
+    # The projects folder: quoted or not, as compose reads it (it made one
+    # with the quotes in its name).
+    for value, want in _PROJECTS_DIRS.items():
+        d4 = _scratch()
+        (d4 / ".env").write_text(f"TASKGENIE_PROJECTS_HOST_DIR={value}\n")
+        r = _run_bash("projects_dir", d4)
+        assert r.stdout.strip() == want.format(here=d4), (value, r.stdout, r.stderr)
+
     # Numbers: "32" isn't a context window (TaskGenie's minimum is 1000).
     r = _run_bash('read_number "Context" 4096 1000', d, stdin="32\n32k\n")
     assert r.stdout.strip() == "32768" and "At least 1000" in r.stderr, (
@@ -316,6 +334,15 @@ def test_powershell_launcher() -> None:
     script = "".join(f"ConvertTo-ContainerUrl '{u}'\n" for u in _URLS)
     r = _run_ps(script, d)
     assert r.stdout.splitlines() == list(_URLS.values()), r.stdout + r.stderr
+
+    for value, want in _PROJECTS_DIRS.items():
+        d4 = _scratch()
+        (d4 / ".env").write_text(f"TASKGENIE_PROJECTS_HOST_DIR={value}\n")
+        r = _run_ps("Get-ProjectsDir", d4)
+        assert Path(r.stdout.strip()) == Path(want.format(here=d4)).absolute(), (
+            value,
+            r.stdout + r.stderr,
+        )
 
     # Dot-sourcing leaves the caller in its own folder (it moved it into the
     # repository, where a test's Write-EnvFile would replace the real .env).

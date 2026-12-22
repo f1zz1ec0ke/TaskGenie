@@ -305,7 +305,9 @@ open_ui() {
 
 projects_dir() {
   local dir
-  dir=$(grep -E '^[[:space:]]*TASKGENIE_PROJECTS_HOST_DIR=' .env 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r')
+  # (Quoted or not, as compose reads it.)
+  dir=$(grep -E '^[[:space:]]*TASKGENIE_PROJECTS_HOST_DIR=' .env 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r' |
+    sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/")
   dir=${dir:-TaskGenie-projects}
   case "$dir" in /*) echo "$dir" ;; *) echo "$PWD/${dir#./}" ;; esac
 }

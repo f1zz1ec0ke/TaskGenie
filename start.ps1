@@ -323,6 +323,7 @@ function Get-ProjectsDir {
     $line = Get-Content -LiteralPath ".env" -ErrorAction SilentlyContinue |
         Where-Object { $_ -match '^\s*TASKGENIE_PROJECTS_HOST_DIR=(.+)$' } | Select-Object -Last 1
     if ($line -match '=(.+)$') { $dir = $Matches[1].Trim() }
+    if ($dir -match '^(["''])(.*)\1$') { $dir = $Matches[2] }  # (as compose reads it)
     return [System.IO.Path]::GetFullPath([System.IO.Path]::Combine((Get-Location).Path, $dir))
 }
 
