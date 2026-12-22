@@ -923,6 +923,10 @@ class Agent:
         # Holding at a turn boundary now (paused, or its session is: see
         # settled()).
         self._held = False
+        # A model call of its own is on its way: in line, in progress, or
+        # between tries (a compaction's too). Else a run that isn't settled()
+        # is running a tool.
+        self.at_model = False
         # Workspace files as this agent last saw them (read or wrote):
         # path -> (mtime, size). Not saved: after a resume the overwrite
         # warning errs on the side of warning, until it reads or writes the
@@ -1147,6 +1151,7 @@ class Agent:
         outcome: str = "failed"
         new_messages_len = before
         after_tokens: int | None = None
+        self.at_model = True  # (until it has its summary, whoever writes it)
         try:
             try:
                 new_messages = await compact_messages(
@@ -1229,6 +1234,7 @@ class Agent:
             outcome = "success"
             return True
         finally:
+            self.at_model = False
             for call in outcome_info.get("archivist_calls", []):
                 self._count_archivist_call(call)
             duration_ms = (time.perf_counter() - start) * 1000
@@ -1545,6 +1551,7 @@ class Agent:
         history; the tools, model and lane are always this agent's, so
         every request it makes shares one cacheable prefix."""
         LIVE.begin(self.id, self.name)
+        before, self.at_model = self.at_model, True
         try:
             return await LLM.chat(
                 self.messages if messages is None else messages,
@@ -1556,6 +1563,7 @@ class Agent:
                 label=label or self.name,
             )
         finally:
+            self.at_model = before
             LIVE.end(self.id)
 
     async def _compaction_chat(self, messages: list[dict[str, Any]]) -> dict[str, Any]:

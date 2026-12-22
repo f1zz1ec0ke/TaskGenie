@@ -1121,9 +1121,22 @@ function holdOf(sid) {
 
 function holdText(live) {
   if (live.hold === "paused") return "Paused: every agent is holding at a turn boundary. Stopping now loses nothing.";
+  const jobs = jobsText(live);
+  if (live.hold === "jobs") return `Agents paused, ${jobs} still running. The model is free; what a job returns is saved, without a model call.`;
   const n = live.finishing;
-  return `Pausing: ${n ? `${n} agent${n === 1 ? " is" : "s are"}` : "agents are"} finishing the turn they're in…`;
+  return `Pausing: ${n ? `${n} agent${n === 1 ? " is" : "s are"}` : "agents are"} finishing a reply${live.jobs ? `, ${jobs} running` : ""}…`;
 }
+
+// "1 job": an agent whose tool (code, for the most part) is still running.
+function jobsText(live) {
+  return `${live.jobs} job${live.jobs === 1 ? "" : "s"}`;
+}
+
+const HOLD_CHIPS = {
+  paused: () => "Paused",
+  jobs: (live) => `Paused · ${jobsText(live)} running`,
+  pausing: (live) => `Pausing${live.finishing ? ` · ${live.finishing} finishing` : "…"}`,
+};
 
 // What the CEO is up to while you're not being asked anything.
 function ChatStatus({ ceo, prompt }) {
@@ -1896,8 +1909,11 @@ function SessionsView() {
     }
   };
   const stop = async (sid) => {
-    const body = holdOf(sid)?.hold === "paused"
+    const live = holdOf(sid);
+    const body = live?.hold === "paused"
       ? "Every agent is holding at a turn boundary: nothing in progress is lost. Resume it later."
+      : live?.hold === "jobs"
+      ? `The agents are paused, but ${jobsText(live)} ${live.jobs === 1 ? "is" : "are"} still running: stopping now cuts ${live.jobs === 1 ? "it" : "them"} off. Once it says "Paused", nothing is lost. The rest is saved; resume it later.`
       : "Work in progress is cut off (replies being written, code running) and the rest saved; resume it later. Pause first to let every agent finish its turn.";
     if (!(await confirmDialog({ title: "Stop this session?", body, confirm: "Stop", danger: true }))) return;
     try {
@@ -1938,7 +1954,7 @@ function SessionsView() {
           ${!r.active
             ? html`<${PhaseChip} phase=${r.status} />`
             : held
-              ? html`<span class="chip warn" title=${holdText(held)}>${held.hold === "paused" ? "Paused" : `Pausing${held.finishing ? ` · ${held.finishing} finishing` : "…"}`}</span>`
+              ? html`<span class="chip warn" title=${holdText(held)}>${HOLD_CHIPS[held.hold]?.(held)}</span>`
               : html`<span class="chip tone-working">Live</span>`}
           <div class="row gap">
             ${r.active

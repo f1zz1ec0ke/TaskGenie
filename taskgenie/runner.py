@@ -1448,6 +1448,10 @@ HOLD_SAVE_RETRY_SECONDS = 10.0
 _ENDED = "This session has ended. Resume it to go on."
 
 
+def _jobs(n: int) -> str:
+    return "1 job" if n == 1 else f"{n} jobs"
+
+
 def _let_go(active: ActiveSession, session: Session) -> None:
     """A session's thread is done: drop what holds its agents (nothing reads
     a finished session's org -- the UI checks it's running first)."""
@@ -1489,11 +1493,14 @@ class ActiveSession:
     # rebuilds from up to here, and takes the rest live).
     log_offset: int = 0
     runner: SessionRunner | None = None  # once it has started
-    # Paused (SessionManager.pause): None, "pausing" (agents are finishing
-    # the turn they're in: `finishing` of them) or "paused" (all holding,
-    # saved). Set on the session's thread, read anywhere.
+    # Paused (SessionManager.pause): None; "pausing" (`finishing` agents have
+    # a model call to finish); "jobs" (none has, and none makes another: the
+    # model is free; `jobs` of them still run a tool, code for the most part);
+    # or "paused" (all holding, saved). Set on the session's thread, read
+    # anywhere.
     hold: str | None = None
     finishing: int = 0
+    jobs: int = 0
     _hold_task: asyncio.Task[None] | None = None
     _cancel_requested: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -1960,7 +1967,9 @@ class SessionManager:
     async def pause(self, session_id: str) -> None:
         """Pause a session safely. Every agent finishes the turn it's in --
         the reply it's writing, the tool calls it made -- and holds at its
-        next turn boundary; agents hired meanwhile start held. When nobody
+        next turn boundary; agents hired meanwhile start held. The model is
+        free once the last reply is in ("jobs": code may still run; its result
+        goes into the agent's history, with no model call). When nobody
         is mid-turn the session is saved and "paused": `unpause` goes on
         from there, and a Stop loses nothing in progress (a Stop mid-turn
         cuts replies and runs off)."""
@@ -1988,7 +1997,9 @@ class SessionManager:
             return
         org.holding = True
         runner.session.data.paused_runs = None  # (recorded once it's paused)
-        active.hold, active.finishing = "pausing", 0
+        active.hold, active.finishing, active.jobs = "pausing", 0, 0
+        if active.narrator is not None:
+            active.narrator.hold(True)
         runner.notice(
             "Pausing: every agent finishes the turn it's in, then holds. Resume to "
             "go on; once it's paused, stopping loses nothing in progress."
@@ -2007,7 +2018,9 @@ class SessionManager:
         runner.session.data.paused_runs = None
         for agent in list(org.agents.values()):
             agent.release_hold()
-        active.hold, active.finishing = None, 0
+        active.hold, active.finishing, active.jobs = None, 0, 0
+        if active.narrator is not None:
+            active.narrator.hold(False)
         if active._hold_task is not None:
             active._hold_task.cancel()
             active._hold_task = None
@@ -2017,9 +2030,10 @@ class SessionManager:
     async def _watch_hold(
         self, active: ActiveSession, org: Org, runner: SessionRunner
     ) -> None:
-        """While the session is paused: how many agents are still finishing
-        their turn, told to the UI (at most every 2 s); when none, a save,
-        and "paused" once it's on disk. Watches on: one can start again (an
+        """While the session is paused: how many agents still have a reply
+        to finish, and how many a tool running, told to the UI (at most every
+        2 s, at once when the last reply is in); when none, a save, and
+        "paused" once it's on disk. Watches on: one can start again (an
         answer to a question starts the CEO's turn, which holds at once),
         and where it holds is saved too."""
         told_at = 0.0
@@ -2030,8 +2044,10 @@ class SessionManager:
             return not org.holding or active._cancel_requested or active.closing
 
         while not over():
-            finishing = sum(1 for a in list(org.agents.values()) if not a.settled())
-            if finishing == 0 and (
+            busy = [a for a in list(org.agents.values()) if not a.settled()]
+            finishing = sum(1 for a in busy if a.at_model)
+            running = len(busy) - finishing
+            if not busy and (
                 active.hold != "paused"
                 or paused_runs(org, runner.ceo) != data.paused_runs
             ):
@@ -2043,8 +2059,8 @@ class SessionManager:
                 if not saved:
                     # (_save said why.) Not "paused": a Stop now could lose
                     # what isn't on disk.
-                    if active.hold == "paused" or active.finishing:
-                        active.hold, active.finishing = "pausing", 0
+                    if active.hold != "pausing" or active.finishing or active.jobs:
+                        active.hold, active.finishing, active.jobs = "pausing", 0, 0
                         self._notify("hold", active)
                     await asyncio.sleep(HOLD_SAVE_RETRY_SECONDS)
                     continue
@@ -2054,19 +2070,29 @@ class SessionManager:
                         # got its result, a message): not on disk yet.
                         await asyncio.sleep(0.05)
                         continue
-                    active.hold, active.finishing = "paused", 0
+                    active.hold, active.finishing, active.jobs = "paused", 0, 0
                     runner.notice(
                         "Paused: every agent has finished its turn and is holding. "
                         "Resume to go on, or stop the session: nothing is lost."
                     )
                     self._notify("hold", active)
-            elif finishing and (
-                active.hold == "paused"
-                or (finishing != active.finishing and time.monotonic() - told_at >= 2)
-            ):
-                active.hold, active.finishing = "pausing", finishing
-                told_at = time.monotonic()
-                self._notify("hold", active)
+            elif busy:
+                hold = "pausing" if finishing else "jobs"
+                changed = (finishing, running) != (active.finishing, active.jobs)
+                if hold != active.hold or (changed and time.monotonic() - told_at >= 2):
+                    if hold == "jobs" and active.hold == "pausing":
+                        runner.notice(
+                            f"Agents paused, {_jobs(running)} still running. The model "
+                            "is free: nothing calls it until you resume. What a job "
+                            "returns is saved with the agent that ran it."
+                        )
+                    active.hold, active.finishing, active.jobs = (
+                        hold,
+                        finishing,
+                        running,
+                    )
+                    told_at = time.monotonic()
+                    self._notify("hold", active)
             await asyncio.sleep(0.5)
 
     # -- stopping ----------------------------------------------------------------

@@ -277,6 +277,8 @@ class StoryNarrator:
         # for told.
         self._new = 0
         self._closing = False  # the turn ended: narrate now
+        self._held = False  # its session is paused: no model calls
+        self._talking: asyncio.Task[None] | None = None  # the entry being made
 
     async def start(self) -> None:
         self._stop.clear()
@@ -302,6 +304,13 @@ class StoryNarrator:
             if self.on_switch is not None:
                 self.on_switch(on)
         return self.on
+
+    def hold(self, held: bool) -> None:
+        """Its session is paused (or goes on): the model is left alone, an
+        entry in progress included -- what it was about is told after."""
+        self._held = held
+        if held and self._talking is not None:
+            self._talking.cancel()
 
     def set_voices(self, choice: str | list[str]) -> list[str]:
         """Change who narrates, from the next entry on (on the session's
@@ -349,7 +358,7 @@ class StoryNarrator:
                     self._take(self._queue.get_nowait())
                 except asyncio.QueueEmpty:
                     break
-        if final and self._untold():
+        if final and not self._held and self._untold():
             try:
                 await asyncio.wait_for(self._narrate(), FINAL_SECONDS)
             except (TimeoutError, Exception):  # noqa: BLE001, S110 -- narration is cosmetic
@@ -427,6 +436,8 @@ class StoryNarrator:
                 except TimeoutError:
                     pass
 
+                if self._held:
+                    continue
                 now = time.time()
                 new_count = self._new
                 due = (
@@ -436,10 +447,18 @@ class StoryNarrator:
                 )
                 closing, self._closing = self._closing, False
                 if due or (closing and self._untold()):
+                    self._talking = asyncio.ensure_future(self._narrate())
                     try:
-                        await self._narrate()
+                        await self._talking
+                    except asyncio.CancelledError:
+                        me = asyncio.current_task()
+                        if not self._held or (me is not None and me.cancelling()):
+                            raise
+                        self._closing = closing  # (paused: said when it goes on)
                     except Exception:  # noqa: BLE001 -- narration is cosmetic; skip this update
                         self._last = time.time()
+                    finally:
+                        self._talking = None
         except asyncio.CancelledError:
             pass
         finally:

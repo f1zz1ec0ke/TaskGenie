@@ -199,6 +199,94 @@ async def test_what_changes_during_the_save_is_saved_too(tmp_path: Path) -> None
     print("[what_changes_during_the_save_is_saved_too] OK")
 
 
+async def test_the_model_is_free_while_a_job_runs(tmp_path: Path) -> None:
+    """An agent running code when its session is paused: the pause said
+    "pausing", as if the model were in use, until the code ended. The agents
+    are paused, a job is running; its result is saved without a model call,
+    and only then is it "paused"."""
+    from taskgenie.interaction import PromptBroker
+    from taskgenie.runner import RunOptions, SessionManager
+    from tests.helpers import quiet_console
+    from tests.test_sessions import _tc, _wait_for
+    from tests.test_web_ui import isolated
+
+    code = (
+        "import os, time\n"
+        "open('begun', 'w').close()\n"
+        "while not os.path.exists('go'): time.sleep(0.02)\n"
+        "print('42 laps')\n"
+    )
+
+    class CodeLLM(_TreeLLM):
+        async def chat(self, messages, tools=None, **kwargs):
+            reply = await super().chat(messages, tools, **kwargs)
+            if reply["tool_calls"][0]["name"] == "write_file":
+                reply["tool_calls"] = [
+                    _tc("x", "exec_code", language="python", code=code)
+                ]
+            return reply
+
+    saved_narrator = CONFIG.narrator
+    object.__setattr__(CONFIG, "narrator", False)
+    saved_llm = agent_module.LLM
+    told: list[tuple[Any, ...]] = []
+    with isolated(tmp_path):
+        llm = CodeLLM()
+        agent_module.LLM = llm  # type: ignore[assignment]
+        manager = SessionManager(
+            broker=PromptBroker(),
+            console=quiet_console(),
+            options=RunOptions(),
+            max_sessions=1,
+        )
+        tell = manager._notify
+
+        def notify(what: str, active: Any) -> None:
+            if what == "hold":
+                told.append((active.hold, active.finishing, active.jobs))
+            tell(what, active)
+
+        manager._notify = notify  # type: ignore[method-assign]
+        go = None
+        try:
+            active = manager.start_new("time a lap")
+            await _wait_for(lambda: len(llm.requests.get("Dev", [])) == 1)
+            await manager.pause(active.session_id)
+            # Dev's reply is still being written: the model is in use.
+            await _wait_for(lambda: (active.hold, active.finishing) == ("pausing", 1))
+            llm.release.set()
+            await _wait_for(lambda: active.hold == "jobs")
+            assert (active.finishing, active.jobs) == (0, 1)
+            org = active.org
+            assert org is not None
+            dev = next(a for a in org.agents.values() if a.name == "Dev")
+            begun = Path(dev.scratch_dir) / "begun"
+            await _wait_for(begun.exists)
+            calls = {who: len(r) for who, r in llm.requests.items()}
+            await asyncio.sleep(0.7)  # (the watch looks twice a second)
+            assert active.hold == "jobs", "paused before the code had ended"
+
+            go = Path(dev.scratch_dir) / "go"
+            go.touch()
+            await _wait_for(lambda: active.hold == "paused")
+            assert {w: len(r) for w, r in llm.requests.items()} == calls, "a model call"
+            saved = Session.load(active.session_id).data.agents[dev.id]["messages"]
+            assert saved[-1]["role"] == "tool" and "42 laps" in saved[-1]["content"]
+            # (Which of the first two it saw depends on when it looked.)
+            assert [t for t in told if t[0] != "pausing"] == [
+                *(("jobs", 0, 1), ("paused", 0, 0))
+            ], told
+            await manager.unpause(active.session_id)
+            await _wait_for(lambda: len(llm.requests["Dev"]) == 2)
+            assert "42 laps" in str(llm.requests["Dev"][1][-1]["content"])
+        finally:
+            llm.release.set()
+            await manager.shutdown()
+            agent_module.LLM = saved_llm
+            object.__setattr__(CONFIG, "narrator", saved_narrator)
+    print("[the_model_is_free_while_a_job_runs] OK")
+
+
 class _TreeLLM:
     """CEO -> Lead (a manager) -> Dev (a worker). Each lead hires, assigns
     and awaits, then completes; Dev writes a file -- its reply waits for
@@ -568,6 +656,7 @@ async def _async_tests(root: Path) -> None:
     await test_a_paused_session_finishes_its_turns_then_goes_on(root / "resume")
     await test_a_paused_session_stops_without_losing_anything(root / "stop")
     await test_what_changes_during_the_save_is_saved_too(root / "during")
+    await test_the_model_is_free_while_a_job_runs(root / "job")
     await test_a_paused_session_resumes_in_place_after_a_restart(root / "in-place")
     await test_an_answer_given_while_paused_survives_a_stop(root / "answer")
     await test_a_pause_is_paused_only_once_its_on_disk(root / "full")

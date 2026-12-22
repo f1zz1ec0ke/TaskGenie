@@ -727,6 +727,61 @@ async def test_switched_off_the_narrator_is_silent() -> None:
     print("[switched_off_the_narrator_is_silent] OK")
 
 
+async def test_a_paused_session_isnt_narrated() -> None:
+    """The narrator went on calling the model while its session was paused
+    (to leave the model free, say, to restart its server): the call it's
+    making stops, no more are made, and the story goes on after, with what
+    happened just before the pause."""
+    prompts: list[str] = []
+    asked, answer = asyncio.Event(), asyncio.Event()
+
+    class _Model:
+        async def chat(self, messages: list, **_kwargs: Any) -> dict[str, Any]:
+            prompts.append(messages[-1]["content"])
+            asked.set()
+            await answer.wait()
+            return {"content": "It goes on."}
+
+    def happens(*tools: str) -> None:
+        for tool in tools:
+            BUS.publish(Event("tool_call", "e1", "Engineer", data={"tool": tool}))
+
+    async def until_asked() -> None:
+        await asyncio.wait_for(asked.wait(), 10)
+        asked.clear()
+
+    saved = narrator_module.LLM
+    narrator_module.LLM = _Model()  # type: ignore[assignment]
+    token = SESSION_ID.set("s-hold")
+    n = narrator_module.StoryNarrator(session_id="s-hold", voices=["cynic"])
+    try:
+        await n.start()
+        await asyncio.sleep(0)  # (its loop subscribes)
+        happens("hire", "assign", "await_results")
+        await until_asked()  # it's talking...
+        n.hold(True)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert n._talking is None, "its call went on"
+        answer.set()
+        happens("read_file", "write_file", "exec_code")
+        await asyncio.sleep(1.3)  # (its loop looks once a second)
+        assert len(prompts) == 1 and n._task is not None and not n._task.done()
+
+        n.hold(False)
+        await until_asked()
+        assert "await_results" in prompts[1] and "exec_code" in prompts[1]
+        n.hold(True)
+        happens("fire", "fire", "fire")
+        await n.stop(final=True)
+        assert len(prompts) == 2, "a closing entry while paused"
+    finally:
+        n.set_on(False)
+        narrator_module.LLM = saved
+        SESSION_ID.reset(token)
+    print("[a_paused_session_isnt_narrated] OK")
+
+
 async def test_the_story_tab_switches_the_narrator(tmp_path: Path) -> None:
     """The switch, from the browser's command to the session's file: what was
     chosen holds for the session's next run, whatever TASKGENIE_NARRATOR says."""
@@ -778,6 +833,7 @@ async def _async_tests(root: Path) -> None:
     (root / "hub").mkdir()
     await test_the_story_tab_changes_the_voices(root / "hub")
     await test_switched_off_the_narrator_is_silent()
+    await test_a_paused_session_isnt_narrated()
     (root / "switch").mkdir()
     await test_the_story_tab_switches_the_narrator(root / "switch")
 

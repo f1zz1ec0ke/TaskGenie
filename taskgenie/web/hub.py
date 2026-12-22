@@ -501,10 +501,12 @@ class WebHub:
                     "started_at": active.session.data.started_at,
                     "phase": vm.phase if vm is not None else "starting",
                     "needs_you": vm is not None and vm.prompt is not None,
-                    # Paused: "pausing" (`finishing` agents still in a turn)
-                    # or "paused".
+                    # Paused: "pausing" (`finishing` agents still have a
+                    # model call to finish), "jobs" (none has; `jobs` still
+                    # run a tool) or "paused".
                     "hold": active.hold,
                     "finishing": active.finishing,
+                    "jobs": active.jobs,
                 }
             )
         return {
