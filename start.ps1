@@ -290,12 +290,19 @@ function Initialize-Toolbox {
 
 function Get-Link([int]$WaitSeconds = 120) {
     # The sign-in link the server printed (its token is kept between
-    # restarts), on the port this machine reaches it at.
+    # restarts), on the port this machine reaches it at. (Only what it said
+    # since it started: a restarted container's log still has the last run's
+    # line, and the browser opened before the server was up.)
     $deadline = (Get-Date).AddSeconds($WaitSeconds)
     $token = $null
     while (-not $token) {
-        $line = docker compose logs --no-log-prefix taskgenie 2>$null |
-            Select-String -Pattern 'Web UI:\s+https?://\S*\?token=([A-Za-z0-9_-]+)' | Select-Object -First 1
+        $line = $null
+        $id = docker compose ps -q taskgenie 2>$null | Select-Object -First 1
+        $since = if ($id) { docker inspect -f '{{.State.StartedAt}}' $id 2>$null }
+        if ($since) {
+            $line = docker compose logs --no-log-prefix --since $since taskgenie 2>$null |
+                Select-String -Pattern 'Web UI:\s+https?://\S*\?token=([A-Za-z0-9_-]+)' | Select-Object -First 1
+        }
         if ($line) {
             $token = $line.Matches[0].Groups[1].Value
         } elseif ((Get-Date) -gt $deadline) {

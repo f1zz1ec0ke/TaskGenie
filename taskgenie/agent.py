@@ -3532,6 +3532,16 @@ class Agent:
                     "hire. Do the work with the team you have, or `report_blocker`."
                 )
             }
+        if role_type == "worker" and self.role_type == "ceo" and CONFIG.max_depth > 1:
+            # (Its prompt says so too: a worker of its own has no lead to
+            # check its work, and the CEO doesn't know the code.)
+            return {
+                "error": (
+                    "you hire managers only, never workers: a manager hires the "
+                    "workers for its area and checks their work. Hire a manager for "
+                    "this (role_type 'manager'), or `assign` it to one you have."
+                )
+            }
         if role_type == "manager" and self.depth + 1 >= CONFIG.max_depth:
             return {
                 "error": (

@@ -638,6 +638,10 @@ def test_interpret_terminal_line() -> None:
     )
     assert interpret_terminal_line(q, "abandon") == (True, None)
     assert interpret_terminal_line(q, None) == (True, None)  # EOF
+    # An answer that was offered is one, whatever the word.
+    go = Prompt("question", {"options": ["Go on", "Stop"]})
+    assert interpret_terminal_line(go, "stop") == (True, "Stop")
+    assert interpret_terminal_line(go, "abandon") == (True, None)
     f = Prompt("followup", {})
     assert interpret_terminal_line(f, "/done") == (True, "/done")
     assert interpret_terminal_line(f, "exit") == (True, "exit"), (
@@ -675,9 +679,19 @@ def test_security_helpers(tmp_path: Path) -> None:
     assert valid_session_id("2026-12-03-build-a-game-ab12")
     for bad in ("../x", "a/b", "..", "", "a\\b", ".hidden"):
         assert not valid_session_id(bad), bad
-    assert origin_matches("http://127.0.0.1:8765", "127.0.0.1:8765", "http")
-    assert not origin_matches("http://evil.example", "127.0.0.1:8765", "http")
-    assert not origin_matches(None, "127.0.0.1:8765", "http")
+    here = "127.0.0.1:8765"
+    assert origin_matches(f"http://{here}", here, False)
+    assert not origin_matches("http://evil.example", here, False)
+    assert not origin_matches(None, here, False)
+    # HTTPS of its own: never a page over plain HTTP.
+    assert origin_matches(f"https://{here}", here, True)
+    assert not origin_matches(f"http://{here}", here, True)
+    # A proxy in front that does the HTTPS, passing the address on or not.
+    assert origin_matches("https://tg.example", "tg.example", False)
+    public = ["https://tg.example/"]
+    assert origin_matches("https://TG.example", here, False, public)
+    assert not origin_matches("http://tg.example", here, False, public)
+    assert not origin_matches("https://tg.example.evil", here, False, public)
 
     token = load_or_create_token(tmp_path)
     assert len(token) >= 24 and load_or_create_token(tmp_path) == token, "persisted"
@@ -1183,7 +1197,7 @@ class _TeamLLM:
 
 
 async def test_session_driven_from_a_websocket_client(tmp_path: Path) -> None:
-    with isolated(tmp_path):
+    with isolated(tmp_path, max_depth=1):  # (a CEO with workers of its own)
         agent_module.LLM = _TeamLLM()
         broker = PromptBroker()
         manager = SessionManager(

@@ -285,7 +285,7 @@ def test_replay_midpoints_give_the_same_view(tmp_path: Path) -> None:
                             "ts": 1.0,
                             "session_id": session.session_id,
                             "data": {
-                                "role_type": "worker",
+                                "role_type": "manager",
                                 "depth": 1,
                                 "parent_id": None,
                             },

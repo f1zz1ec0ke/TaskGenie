@@ -378,7 +378,7 @@ Key vars:
 | `TASKGENIE_WEB_TOKEN` | (generated) | Access token; empty = generate and keep in `.taskgenie/web_token` |
 | `TASKGENIE_WEB_OPEN_BROWSER` | `true` | Open the UI in a browser on start (`--no-browser` too) |
 | `TASKGENIE_WEB_ALLOWED_NETWORKS` | `private` | Who may connect: `private` and/or CIDRs. (In Docker every client arrives through Docker's network: what you publish the port on decides who can reach it) |
-| `TASKGENIE_PUBLIC_URL` | (none) | Where your phone reaches TaskGenie (comma-separated), for the pairing QR code: the address you published the port on (README: On your phone) |
+| `TASKGENIE_PUBLIC_URL` | (none) | Where your phone reaches TaskGenie (comma-separated), for the pairing QR code: the address you published the port on (README: On your phone). Behind a proxy, the address its pages have |
 | `TASKGENIE_WEB_CERT` / `_KEY` | (none) | Serve over HTTPS |
 | `TASKGENIE_TEMPERATURE` | `0.1` | Sampling temperature for every model call (dropped for a model that refuses one) |
 | `TASKGENIE_COMPACT_KEEP_RECENT` | `3` | How many of an agent's latest messages a compaction keeps word for word (a tool's reply always with the turn that called it) |
@@ -528,6 +528,7 @@ Everything listed above is implemented and tested. See
 [ARCHITECTURE.md](ARCHITECTURE.md) for internals.
 
 **Known limitations**: agents interrupted by a restart are not resumed
-automatically -- the CEO is told who was interrupted and re-assigns them;
+automatically -- the CEO is told who was interrupted and re-assigns them
+(those of a paused session go on where they were);
 bus queues drop oldest on overflow (the web UI resyncs when that
 happens); MCP uses stdio transport only.

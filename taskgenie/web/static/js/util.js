@@ -34,6 +34,7 @@ export const PHASE = {
   awaiting_followup: { label: "Done: your turn", tone: "done" },
   error: { label: "Error: your turn", tone: "error" },
   interrupted: { label: "Interrupted", tone: "interrupted" },
+  paused: { label: "Paused", tone: "interrupted" },
   ended: { label: "Ended", tone: "muted" },
   done: { label: "Done", tone: "done" },
   abandoned: { label: "Abandoned", tone: "muted" },

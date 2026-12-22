@@ -311,9 +311,14 @@ def test_bash_launcher() -> None:
 
     # The sign-in link: the server's own line, not a token= an agent wrote.
     r = _run_bash(
-        'docker() { case "$2" in\n'
-        "  logs) printf 'agent: see token=fake123\\n| Web UI:   http://127.0.0.1:8765/?token=REAL_tok-1 |\\n' ;;\n"
-        "  port) echo 0.0.0.0:9999 ;;\n"
+        'docker() { case "$1 $2" in\n'
+        '  "compose ps") echo c1 ;;\n'
+        '  "inspect -f") [ "$4" = c1 ] && echo 2026-01-02T03:04:05Z ;;\n'
+        # (Restarted: the last run's line, unless asked for what's since.)
+        '  "compose logs") case "$*" in *"--since 2026-01-02T03:04:05Z"*) ;;\n'
+        "    *) echo '| Web UI:   http://127.0.0.1:8765/?token=LAST_run |' ;; esac\n"
+        "    printf 'agent: see token=fake123\\n| Web UI:   http://127.0.0.1:8765/?token=REAL_tok-1 |\\n' ;;\n"
+        '  "compose port") echo 0.0.0.0:9999 ;;\n'
         "esac; }\n"
         "get_link 1",
         d,
@@ -399,7 +404,12 @@ def test_powershell_launcher() -> None:
     assert "already running" in r.stdout and "opened" in r.stdout, r.stdout + r.stderr
 
     r = _run_ps(
-        "function docker { if ($args[1] -eq 'logs') { 'agent: see token=fake123'; "
+        "function docker { if ($args[1] -eq 'ps') { 'c1' } "
+        "elseif ($args[0] -eq 'inspect') { '2026-01-02T03:04:05Z' } "
+        "elseif ($args[1] -eq 'logs') { "
+        "if ($args -notcontains '2026-01-02T03:04:05Z') { "
+        "'| Web UI:   http://127.0.0.1:8765/?token=LAST_run |' }; "
+        "'agent: see token=fake123'; "
         "'| Web UI:   http://127.0.0.1:8765/?token=REAL_tok-1 |' } "
         "elseif ($args[1] -eq 'port') { '0.0.0.0:9999' } }; Get-Link 1",
         d,

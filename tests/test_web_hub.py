@@ -68,6 +68,26 @@ async def test_a_new_browser_does_not_swallow_updates_for_the_others(
     print("[a_new_browser_does_not_swallow_updates_for_the_others] OK")
 
 
+async def test_a_page_behind_an_https_proxy_connects(tmp_path: Path) -> None:
+    """Its page loaded and its WebSocket was refused: nothing ever came."""
+    with isolated(tmp_path, public_url="https://tg.example, http://10.0.0.2:8765"):
+        async with web_client(FakeManager()) as (client, _hub, _broker):
+            await sign_in(client)
+            here = origin(client)
+            for page in (
+                here,
+                here.replace("http://", "https://"),
+                "https://tg.example",
+            ):
+                ws = await client.ws_connect("/ws", headers={"Origin": page})
+                assert (await ws.receive_json(timeout=5))["t"] == "snapshot", page
+                await ws.close()
+            for page in ("https://evil.example", "http://tg.example", "null"):
+                refused = await client.get("/ws", headers={"Origin": page})
+                assert refused.status == 403, page
+    print("[a_page_behind_an_https_proxy_connects] OK")
+
+
 async def test_watching_an_agent_does_not_duplicate_its_activity(
     tmp_path: Path,
 ) -> None:
@@ -394,6 +414,7 @@ async def test_non_ascii_sessions_work_on_the_web(tmp_path: Path) -> None:
 
 async def _async_tests(root: Path) -> None:
     await test_a_new_browser_does_not_swallow_updates_for_the_others(root / "sync")
+    await test_a_page_behind_an_https_proxy_connects(root / "proxy")
     await test_watching_an_agent_does_not_duplicate_its_activity(root / "watch")
     await test_a_message_for_another_session_is_refused(root / "route")
     await test_a_malformed_command_doesnt_end_the_connection(root / "ws")

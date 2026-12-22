@@ -68,6 +68,7 @@ from taskgenie.web.security import (
     cookie_name,
     csp_connect_src,
     origin_matches,
+    public_urls,
     token_matches,
     valid_session_id,
 )
@@ -216,8 +217,9 @@ class WebApp:
         return response
 
     async def _ws(self, request: web.Request) -> web.StreamResponse:
-        scheme = "https" if self.tls else "http"
-        if not origin_matches(request.headers.get("Origin"), request.host, scheme):
+        if not origin_matches(
+            request.headers.get("Origin"), request.host, self.tls, public_urls()
+        ):
             return web.Response(status=403, text="Forbidden: cross-origin WebSocket\n")
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1024**2)
         await ws.prepare(request)
@@ -233,11 +235,7 @@ class WebApp:
         return web.json_response(self.hub.server_state(), dumps=_dumps)
 
     async def _pair(self, request: web.Request) -> web.Response:
-        public = [
-            u.strip().rstrip("/") + "/"
-            for u in CONFIG.public_url.split(",")
-            if u.strip()
-        ]
+        public = public_urls()
         # In Docker the addresses here are the container's own (172.x):
         # no phone reaches those. Only TASKGENIE_PUBLIC_URL says where.
         container = os.path.exists("/.dockerenv")
@@ -314,7 +312,7 @@ class WebApp:
             # Older logs have no session events, and headless runs end
             # without a closing phase; for a finished session the saved
             # status is the truth.
-            vm.phase = session.data.status
+            vm.phase = await asyncio.to_thread(lambda: session.shown_status)
         final_report_html = None
         if vm.report is None:
             # Sessions from before `report` events: use the last report saved

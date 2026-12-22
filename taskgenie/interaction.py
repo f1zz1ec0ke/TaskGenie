@@ -236,9 +236,13 @@ def interpret_terminal_line(
     if not text:
         return False, None
     if prompt.kind in ("question", "blocker"):
+        options = prompt.data.get("options") or []
+        # (Offered as an answer, "Stop" is one: it abandoned the session.)
+        for option in options:
+            if text.lower() == str(option).strip().lower():
+                return True, option
         if text.lower() in ABANDON_WORDS:
             return True, None
-        options = prompt.data.get("options") or []
         if prompt.kind == "question" and options and text.isdigit():
             idx = int(text) - 1
             if 0 <= idx < len(options):

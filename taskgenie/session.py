@@ -584,7 +584,9 @@ class Session:
                     "task": d.get("task", ""),
                     "started_at": d.get("started_at", ""),
                     "last_saved_at": d.get("last_saved_at", ""),
-                    "status": d.get("status", "?"),
+                    "status": _shown_status(
+                        sub, d.get("status", "?"), bool(d.get("paused_runs"))
+                    ),
                     "agent_count": len(agents_dict),
                     "prompt_tokens": total_prompt_tokens,
                     "completion_tokens": total_completion_tokens,
@@ -939,6 +941,12 @@ class Session:
         self.data.agents = agents
         self._fingerprints = fingerprints
 
+    @property
+    def shown_status(self) -> str:
+        """Its status as `list_all` gives it."""
+        paused = bool(self.data.paused_runs)
+        return _shown_status(self.root_dir, self.data.status, paused)
+
     @staticmethod
     def run_lock_held(root_dir: Path) -> bool:
         """Whether a process holds `root_dir`'s run lock (it's running that
@@ -1163,6 +1171,15 @@ def _atomic_write_text(path: Path, text: str) -> None:
     _atomic_write_bytes(path, encode_text(text))
 
 
+def _shown_status(root: Path, status: str, paused: bool) -> str:
+    """What a saved status is to the user: one saved "running" that no process
+    runs any more was stopped or cut off (or paused, and goes on from there).
+    It said "Running" for good."""
+    if status != "running" or Session.run_lock_held(root):
+        return status
+    return "paused" if paused else "interrupted"
+
+
 def _take_run_lock(root: Path, make: bool = True) -> int:
     """The OS lock on a session folder's lock file, as an open fd (see
     `Session.acquire_run_lock`). RuntimeError if another process has it.
@@ -1170,13 +1187,20 @@ def _take_run_lock(root: Path, make: bool = True) -> int:
     if make:
         root.mkdir(parents=True, exist_ok=True)
     fd = os.open(root / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as e:
-        os.close(fd)
-        raise RuntimeError(
-            "that session is running in another TaskGenie process"
-        ) from e
+    # (Twice: a look at whether it's held, `run_lock_held`, holds it itself
+    # for an instant, and a Resume just then was refused.)
+    for again in (True, False):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError as e:
+            if again:
+                time.sleep(0.02)
+                continue
+            os.close(fd)
+            raise RuntimeError(
+                "that session is running in another TaskGenie process"
+            ) from e
     return fd
 
 

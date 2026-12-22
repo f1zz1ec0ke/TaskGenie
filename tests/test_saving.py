@@ -72,7 +72,7 @@ class _StuckTeamLLM:
             return reply(tc("d", "complete", report="done"))
         if n == 0:
             return reply(
-                tc("h", "hire", name="Builder", role_type="worker", role_prompt="b")
+                tc("h", "hire", name="Builder", role_type="manager", role_prompt="b")
             )
         if n == 1:
             return reply(
@@ -149,7 +149,7 @@ class _BusyTeamLLM:
             return reply(tc(f"l{n}", "list_workspace"))
         if n == 0:
             return reply(
-                tc("h", "hire", name="Builder", role_type="worker", role_prompt="b")
+                tc("h", "hire", name="Builder", role_type="manager", role_prompt="b")
             )
         if n == 1:
             aid = next(r["agent_id"] for r in results if "agent_id" in r)

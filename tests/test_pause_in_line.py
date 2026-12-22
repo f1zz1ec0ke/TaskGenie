@@ -91,7 +91,7 @@ class Company:
         turn = sum(1 for m in messages if m.get("role") == "assistant")
         if turn == 0:
             hires = (
-                _call("hire", name=f"W{i}", role_type="worker", role_prompt="b")
+                _call("hire", name=f"W{i}", role_type="manager", role_prompt="b")
                 for i in range(self.size)
             )
             return await _calls(request, *hires)

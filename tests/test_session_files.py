@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 from taskgenie import session as session_module
@@ -130,6 +131,36 @@ def test_a_session_runs_in_one_process_at_a_time(tmp_path: Path) -> None:
             session.release_run_lock()
         assert other() == "got it"
     print("[a_session_runs_in_one_process_at_a_time] OK")
+
+
+def test_only_a_session_thats_run_is_listed_as_running(tmp_path: Path) -> None:
+    """A stopped one (or cut off by a restart) said "Running" for good, in
+    the list and in its replay."""
+
+    def shown(session: Session) -> str:
+        (row,) = Session.list_all()
+        assert row["status"] == session.shown_status
+        return str(row["status"])
+
+    with isolated(tmp_path):
+        session = Session.create("stopped")
+        session.acquire_run_lock()
+        session.save()
+        assert shown(session) == "running"
+        session.release_run_lock()
+        assert shown(session) == "interrupted"
+        session.data.paused_runs = {"ceo": {}}
+        session.save()
+        assert shown(session) == "paused"
+        session.mark_done("report")
+        session.save()
+        assert shown(session) == "done"
+
+        # The look takes the lock for an instant: a Resume just then waits.
+        fd = session_module._take_run_lock(session.root_dir)
+        threading.Timer(0.005, session_module._drop_run_lock, (fd,)).start()
+        Session.lock_and_load(session.session_id).release_run_lock()
+    print("[only_a_session_thats_run_is_listed_as_running] OK")
 
 
 def test_a_running_session_isnt_deleted_or_loaded_unlocked(tmp_path: Path) -> None:
@@ -260,6 +291,7 @@ def main() -> int:
     test_project_names_that_point_elsewhere_are_refused()
     test_session_folders_and_their_list(root / "folders")
     test_a_session_runs_in_one_process_at_a_time(root / "lock")
+    test_only_a_session_thats_run_is_listed_as_running(root / "listed")
     test_a_running_session_isnt_deleted_or_loaded_unlocked(root / "delete")
     test_old_scratch_moves_past_odd_files(root / "odd")
     test_old_scratch_moves_whole_or_not_at_all(root / "move")

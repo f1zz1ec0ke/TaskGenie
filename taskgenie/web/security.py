@@ -26,6 +26,7 @@ import ipaddress
 import os
 import re
 import secrets
+from collections.abc import Iterable
 from pathlib import Path
 
 from taskgenie.config import CONFIG
@@ -128,11 +129,24 @@ def valid_session_id(session_id: str) -> bool:
     )
 
 
-def origin_matches(origin: str | None, host: str | None, scheme: str) -> bool:
-    """True if a WebSocket handshake's Origin is this server's own origin."""
+def public_urls() -> list[str]:
+    """The addresses in TASKGENIE_PUBLIC_URL, each ending in "/"."""
+    urls = (u.strip() for u in CONFIG.public_url.split(","))
+    return [u.rstrip("/") + "/" for u in urls if u]
+
+
+def origin_matches(
+    origin: str | None, host: str | None, tls: bool, public: Iterable[str] = ()
+) -> bool:
+    """True if a WebSocket handshake's Origin is this server's own page: at
+    the address it was asked by, or one of `public`. (Without TLS of its own,
+    https:// is right too: a proxy in front does the HTTPS -- the page loaded
+    behind one and never connected.)"""
     if not origin or not host:
         return False
-    return origin.rstrip("/").lower() == f"{scheme}://{host}".lower()
+    ours = [f"https://{host}", *([] if tls else [f"http://{host}"])]
+    ours += [url.rstrip("/") for url in public]
+    return origin.rstrip("/").lower() in (o.lower() for o in ours)
 
 
 CSP = (

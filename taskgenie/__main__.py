@@ -378,6 +378,8 @@ def _list_sessions(filter_text: str | None = None) -> int:
         "done": "green",
         "blocked": "yellow",
         "running": "blue",
+        "paused": "yellow",
+        "interrupted": "yellow",
         "abandoned": "red",
         "error": "red",
     }

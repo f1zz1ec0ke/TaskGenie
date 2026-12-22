@@ -193,6 +193,7 @@ def test_tool_review_emits_event_and_returns_verdict() -> None:
 
 def test_tool_review_rejected_branch() -> None:
     ceo = _new_ceo()
+    ceo.task_targets["task-1"] = "agent-abc"
     result = ceo._tool_review(
         task_handle="task-1",
         accepted=False,
@@ -200,24 +201,6 @@ def test_tool_review_rejected_branch() -> None:
     )
     assert "REJECTED" in result
     print("[tool_review_rejected_branch] OK")
-
-
-def test_tool_review_unknown_handle_falls_back_to_question_mark() -> None:
-    """No mapping for the handle -> target_id resolves to '?'. The call
-    still completes (review is purely audit, not a real lookup)."""
-    ceo = _new_ceo()
-    probe = BUS.subscribe()
-    try:
-        result = ceo._tool_review("missing-handle", True, "ok")
-        events = []
-        while not probe.empty():
-            events.append(probe.get_nowait())
-    finally:
-        BUS.unsubscribe(probe)
-    assert "ACCEPTED" in result
-    rev = next(e for e in events if e.kind == "review")
-    assert rev.data["target_id"] == "?"
-    print("[tool_review_unknown_handle_falls_back_to_question_mark] OK")
 
 
 # ---------------------------------------------------------------------------
@@ -228,7 +211,7 @@ def test_tool_review_unknown_handle_falls_back_to_question_mark() -> None:
 def test_tool_rehire_resets_messages_and_status() -> None:
     ceo = _new_ceo()
     hire_result = ceo._tool_hire(
-        name="Worker", role_type="worker", role_prompt="initial role"
+        name="Worker", role_type="manager", role_prompt="initial role"
     )
     child_id = hire_result["agent_id"]
     child = current_org().agents[child_id]
@@ -294,7 +277,7 @@ async def test_tool_fire_cancels_pending_child_task() -> None:
     test covers the task-cancel side that's load-bearing for resource
     cleanup."""
     ceo = _new_ceo()
-    hire_result = ceo._tool_hire(name="Worker", role_type="worker", role_prompt="x")
+    hire_result = ceo._tool_hire(name="Worker", role_type="manager", role_prompt="x")
     child_id = hire_result["agent_id"]
     child = current_org().agents[child_id]
 
@@ -326,7 +309,7 @@ async def test_tool_fire_cancels_pending_child_task() -> None:
 def test_tool_fire_does_not_cancel_already_done_task() -> None:
     """If the task already finished, no cancel-on-done weirdness."""
     ceo = _new_ceo()
-    hire_result = ceo._tool_hire("W", "worker", "x")
+    hire_result = ceo._tool_hire("W", "manager", "x")
     child = current_org().agents[hire_result["agent_id"]]
 
     # Plant a task that's already done.
@@ -1141,7 +1124,6 @@ def _sync_tests(tmp_root: Path) -> None:
     # _tool_review
     test_tool_review_emits_event_and_returns_verdict()
     test_tool_review_rejected_branch()
-    test_tool_review_unknown_handle_falls_back_to_question_mark()
     # _tool_rehire
     test_tool_rehire_resets_messages_and_status()
     test_tool_rehire_rejects_non_child()

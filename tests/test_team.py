@@ -30,6 +30,8 @@ from tests.helpers import (
     make_pair,
     make_team,
     new_ceo,
+    restore_config,
+    set_config,
     tc,
 )
 
@@ -102,6 +104,24 @@ def test_hiring_at_the_depth_limit() -> None:
         object.__setattr__(CONFIG, "max_depth", saved)
         restore()
     print("[hiring_at_the_depth_limit] OK")
+
+
+def test_the_ceo_hires_managers_only() -> None:
+    """Its prompt said so; the tool didn't mind."""
+    ceo, mgr, _dev = make_team()
+    before = list(ceo.children)
+    refused = ceo._tool_hire("W", "worker", "x")
+    assert "managers only" in refused["error"] and "`assign`" in refused["error"]
+    assert ceo.children == before
+    assert "agent_id" in ceo._tool_hire("M", "manager", "x")
+    assert "agent_id" in mgr._tool_hire("W", "worker", "x")
+    # (With one level below it, workers are all it can hire.)
+    saved = set_config(max_depth=1)
+    try:
+        assert "agent_id" in ceo._tool_hire("W", "worker", "x")
+    finally:
+        restore_config(saved)
+    print("[the_ceo_hires_managers_only] OK")
 
 
 def test_agent_ids_never_collide() -> None:
@@ -343,7 +363,7 @@ async def test_reply_runs_and_rehires_leave_nothing_behind() -> None:
 async def test_tool_fire_emits_state_event(tmp_path: Path) -> None:
     ceo = new_ceo(str(tmp_path))
     # Hire a child first so we have someone to fire.
-    res = ceo._tool_hire(name="Hand", role_type="worker", role_prompt="do stuff")
+    res = ceo._tool_hire(name="Hand", role_type="manager", role_prompt="do stuff")
     child_id = res["agent_id"]
 
     probe = BUS.subscribe()
@@ -418,6 +438,7 @@ def main() -> int:
     test_hire_at_max_depth_returns_error()
     test_hire_below_max_depth_succeeds()
     test_hiring_at_the_depth_limit()
+    test_the_ceo_hires_managers_only()
     test_agent_ids_never_collide()
     test_the_agent_limit()
     test_a_fired_agent_isnt_rehired()

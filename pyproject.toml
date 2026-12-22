@@ -12,7 +12,7 @@ dependencies = [
     # CallToolResult.isError -> snake_case) and changed call_tool's result
     # types; under 2.x no MCP tool registers. Pinned until mcp_client is ported.
     "mcp>=1.0.0,<2",
-    # Web UI server (REST + WebSocket); runs inside the agents' event loop.
+    # Web UI server (REST + WebSocket); on an event loop of its own.
     "aiohttp>=3.9",
     # Markdown -> safe HTML for reports (was only a transitive dep via rich).
     "markdown-it-py>=3.0",

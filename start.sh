@@ -274,11 +274,16 @@ toolbox() {
 }
 
 # The sign-in link the server printed (its token is kept between restarts),
-# on the port this machine reaches it at. $1: seconds to wait for it.
+# on the port this machine reaches it at. $1: seconds to wait for it. (Only
+# what it said since it started: a restarted container's log still has the
+# last run's line, and the browser opened before the server was up.)
 get_link() {
-  local deadline=$((SECONDS + ${1:-120})) token="" mapped port=8765
+  local deadline=$((SECONDS + ${1:-120})) token="" mapped port=8765 since
   while [ -z "$token" ]; do
-    token=$(docker compose logs --no-log-prefix taskgenie 2>/dev/null |
+    since=$(docker inspect -f '{{.State.StartedAt}}' \
+      "$(docker compose ps -q taskgenie 2>/dev/null)" 2>/dev/null)
+    [ -n "$since" ] && token=$(
+      docker compose logs --no-log-prefix --since "$since" taskgenie 2>/dev/null |
       grep -m 1 -oE 'Web UI: +https?://[^ ]*\?token=[A-Za-z0-9_-]+' | sed -E 's/.*token=//')
     if [ -z "$token" ]; then
       [ "$SECONDS" -ge "$deadline" ] && return 1
