@@ -37,7 +37,7 @@ from rich.text import Text
 
 from taskgenie import stats as stats_module
 from taskgenie import terminal
-from taskgenie.agent import Agent, mail_mark
+from taskgenie.agent import Agent, cancel_and_wait, mail_mark
 from taskgenie.archivist import ARCHIVED_SUMMARY_PREFIX, PINNED_INSTRUCTION_MARKER
 from taskgenie.artifacts import (
     REPORT_HTML_VERSION,
@@ -316,13 +316,7 @@ async def cancel_tree_tasks(org: Org, timeout: float = 2.0) -> None:
         ]
         if not pending:
             return
-        for t in pending:
-            t.cancel()
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(*pending, return_exceptions=True), timeout=timeout
-            )
-        except TimeoutError:
+        if not await cancel_and_wait(pending, timeout):
             return  # best-effort; a stuck child must not hang shutdown
 
 
@@ -2019,7 +2013,7 @@ class SessionManager:
             "go on; once it's paused, stopping loses nothing in progress."
         )
         for agent in list(org.agents.values()):
-            agent.leave_line()
+            agent.hold_now()
         self._notify("hold", active)
         active._hold_task = asyncio.get_running_loop().create_task(
             self._watch_hold(active, org, runner), name="hold"

@@ -2944,7 +2944,16 @@ async def _run_argv(
         return f"[{label} error] {NO_RUNNER}"
     env = _scrubbed_env(agent)
     home = session_home(agent) if getattr(agent, "scratch_dir", None) else None
+    holding = getattr(agent, "_holding_here", lambda: False)
     while not _EXEC_SLOTS.acquire(blocking=False):
+        if holding():
+            # (Run after the pause began, one after the other, those in line
+            # kept a busy session from being paused for as long as it took.)
+            return (
+                "[paused] The session was paused while this code was in line to "
+                "run: it hasn't run, and nothing was changed. Make the same call "
+                "again."
+            )
         await asyncio.sleep(0.05)
     # What the workspace's history gives this agent: what changes while its
     # code runs (versions.py) -- not while it waits for a slot.

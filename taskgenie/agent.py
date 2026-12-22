@@ -251,6 +251,20 @@ def mail_mark() -> int:
     return next(_MAIL_SEQ)
 
 
+async def cancel_and_wait(tasks: list[asyncio.Task[Any]], seconds: float) -> bool:
+    """Cancel `tasks` and wait until they've ended, `seconds` at most: one
+    stuck where it can't be interrupted mustn't hold up the rest. Whether all
+    did. (`wait_for` around a `gather` is no limit: it waits for what it
+    cancels, however long that takes.)"""
+    for t in tasks:
+        t.cancel()
+    done, stuck = await asyncio.wait(tasks, timeout=seconds)
+    for t in done:
+        if not t.cancelled():
+            t.exception()  # (looked at, or asyncio logs it as never retrieved)
+    return not stuck
+
+
 # How long an agent awaited by its manager must have been waiting for a
 # message before await_results tells the manager (a worker polling with
 # short waits isn't holding for anything).
@@ -1363,11 +1377,7 @@ class Agent:
                 self.compaction_stats["failed"] += 1
             self._emit("compaction_end", **end_payload)
 
-    # Bounded shutdown for the drain. A child stuck in a non-cancellable
-    # path (synchronous MCP RPC, exec_code subprocess that hasn't reached a
-    # checkpoint) would otherwise hang the parent's `run()` indefinitely.
-    # 2s is generous for normal cancellation; missed cleanups print the
-    # familiar asyncio warning rather than freeze the CLI.
+    # How long an ending agent waits for its team's tasks to stop.
     _DRAIN_TIMEOUT_SECONDS: float = 2.0
 
     async def _drain_pending_assignments(self) -> None:
@@ -1380,13 +1390,8 @@ class Agent:
         expects child handles to still be awaitable -- draining there
         would convert in-flight work into 'cancelled' on resume.
 
-        Shielded against external cancellation so a Ctrl+C arriving
-        during the drain doesn't itself orphan the children we're
-        trying to clean up. Bounded by `_DRAIN_TIMEOUT_SECONDS` so a
-        stuck child can't hang shutdown. Exceptions from the drain
-        itself are suppressed so they don't mask the original return
-        value (or the original exception unwinding through `run()`) --
-        except this task's OWN cancellation, which is re-raised.
+        Cancelled itself meanwhile (Ctrl+C, its parent fired it), it stops
+        waiting and says so; they go on unwinding.
         """
         pending = [t for t in self.task_assignments.values() if not t.done()]
         # Finishing ends its team's work too: tasks left running under a
@@ -1400,29 +1405,8 @@ class Agent:
             for t in [*member.task_assignments.values(), *member.side_tasks]
             if not t.done()
         ]
-        if not pending:
-            return
-        for t in pending:
-            t.cancel()
-        try:
-            await asyncio.shield(
-                asyncio.wait_for(
-                    asyncio.gather(*pending, return_exceptions=True),
-                    timeout=self._DRAIN_TIMEOUT_SECONDS,
-                )
-            )
-        except TimeoutError:
-            pass  # best-effort: a stuck child must not hang shutdown
-        except asyncio.CancelledError:
-            # The shield keeps the children unwinding either way. Re-raise
-            # if THIS task is being cancelled (Ctrl+C, our parent fired us):
-            # swallowing it would let this agent -- and, through `await t`,
-            # its parent -- carry on after being told to stop.
-            current = asyncio.current_task()
-            if current is not None and current.cancelling():
-                raise
-        except Exception:  # noqa: BLE001, S110 -- never mask run()'s own result
-            pass
+        if pending:
+            await cancel_and_wait(pending, self._DRAIN_TIMEOUT_SECONDS)
 
     # Run kinds that mean the agent is FINISHED -- terminal exits where
     # the parent will not call `run()` again on this agent (or, if it
@@ -1726,6 +1710,19 @@ class Agent:
         if self._waits and self._call is not None and self._holding_here():
             self._waits, self._left_line = False, True
             self._call.cancel()
+
+    def hold_now(self) -> None:
+        """A pause has begun (its own, or its session's): what doesn't wait
+        for its next turn boundary."""
+        self.leave_line()
+        self._pause_jobs()
+
+    def _pause_jobs(self) -> None:
+        """Paused while in `wait_for_messages`: its background jobs stop now
+        (jobs don't survive a pause), not once that wait is over -- until
+        then it counts as holding, and they went on writing files."""
+        if self._in_mail_wait and self._holding_here():
+            jobs.stop_agent(self.id, jobs.PAUSE_REASON)
 
     async def _compaction_chat(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         """The agent's own call for its compaction summary: its normal
@@ -2535,6 +2532,7 @@ class Agent:
         self._mail_waits += 1
         self._in_mail_wait = True
         self._mail_wait_since = time.monotonic()
+        self._pause_jobs()  # (begun by a reply that came in after the pause)
         if self.parent is not None:
             # (Its manager may be awaiting this agent's task: it can't finish
             # while it waits for mail -- see _tool_await_results.)
@@ -2785,7 +2783,7 @@ class Agent:
         if self.paused:
             return
         self.paused = True
-        self.leave_line()
+        self.hold_now()
         self._emit("control", action="pause")
 
     def resume(self) -> None:

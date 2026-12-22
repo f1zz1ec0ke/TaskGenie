@@ -12,8 +12,10 @@ from __future__ import annotations
 import asyncio
 import socket
 import sys
+import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from taskgenie.config import CONFIG
@@ -186,6 +188,87 @@ async def test_a_pause_stops_jobs_and_job_status_says_so() -> None:
     print("[a_pause_stops_jobs_and_job_status_says_so] OK")
 
 
+async def test_a_pause_stops_the_jobs_of_who_waits_for_messages() -> None:
+    """An agent in `wait_for_messages` counts as holding at once: its jobs
+    ran on through the pause, up to 15 minutes. Its session's pause or its
+    own, begun before the wait or during it."""
+    restore = install(ScriptLLM({}))
+    try:
+        ceo, _mgr, dev = make_team()
+        dev.status = "working"
+
+        def pause(on: bool, own: bool) -> None:
+            if own:
+                (dev.pause if on else dev.resume)()
+                return
+            dev.org.holding = on
+            for a in list(dev.org.agents.values()) if on else ():
+                a.hold_now()  # (as SessionManager.pause does)
+
+        for own, first in ((True, "wait"), (False, "wait"), (False, "pause")):
+            code = {"code": "sleep 600", "language": "shell"}
+            job_id = _id(await jobs._start_job(dev, code))
+            if first == "pause":
+                pause(True, own)
+                assert jobs._running(dev.id), "it's mid-turn: not yet"
+            wait = asyncio.ensure_future(dev._tool_wait_for_messages(60))
+            await _until(lambda: dev.waiting_on)
+            if first == "wait":
+                assert jobs._running(dev.id)
+                pause(True, own)
+            assert dev.settled()
+            await _until(lambda: not jobs._running(dev.id))
+            status = await jobs._job_status(dev, {"job_id": job_id})
+            assert "STOPPED" in status and "pause" in status, status
+            pause(False, own)
+            dev.receive_mail("go", ceo)
+            await asyncio.wait_for(wait, 5)
+            dev.inbox.clear()
+            dev._mail_waiter().clear()
+    finally:
+        jobs.stop_all(wait=2)
+        restore()
+    print("[a_pause_stops_the_jobs_of_who_waits_for_messages] OK")
+
+
+async def test_a_pause_empties_the_line_for_code_too() -> None:
+    """Snippets waiting for a slot ran after the pause had begun, one after
+    the other: with a slow one in front, the session wasn't paused for as
+    long as they all took."""
+    restore = install(ScriptLLM({}))
+    slots, work._EXEC_SLOTS = work._EXEC_SLOTS, threading.BoundedSemaphore(1)
+    try:
+        _ceo, _mgr, dev = make_team()
+        scratch = Path(dev.scratch_dir)
+        first = "touch begun; while [ ! -e go ]; do sleep 0.05; done; echo finished"
+
+        def run(code: str) -> asyncio.Task[str]:
+            args = {"code": code, "language": "shell"}
+            return asyncio.create_task(work._exec_code(dev, args))
+
+        running = run(first)
+        await _until((scratch / "begun").exists)
+        in_line = [run(f"touch ran{i}") for i in range(3)]
+        await asyncio.sleep(0.2)
+        dev.org.holding = True
+        done, _ = await asyncio.wait(in_line, timeout=5)
+        assert len(done) == 3, "still in line, or running"
+        for t in in_line:
+            said = t.result()
+            assert said.startswith("[paused]") and "hasn't run" in said, said
+        # The one that had begun finishes, and its output is kept.
+        assert not running.done()
+        (scratch / "go").touch()
+        assert "finished" in await asyncio.wait_for(running, 20)
+        assert not list(scratch.glob("ran*"))
+        # (A call made in a turn that's finishing runs, if there's a slot.)
+        assert "exit_code=0" in await run("touch ran-later")
+    finally:
+        work._EXEC_SLOTS = slots
+        restore()
+    print("[a_pause_empties_the_line_for_code_too] OK")
+
+
 async def test_the_caps_refuse() -> None:
     restore = install(ScriptLLM({}))
     old = (CONFIG.jobs_per_agent, CONFIG.jobs_total)
@@ -272,6 +355,8 @@ async def _async_tests() -> None:
     await test_a_job_that_fails_to_start_says_so()
     await test_jobs_end_with_the_agents_run()
     await test_a_pause_stops_jobs_and_job_status_says_so()
+    await test_a_pause_stops_the_jobs_of_who_waits_for_messages()
+    await test_a_pause_empties_the_line_for_code_too()
     await test_the_caps_refuse()
     await test_a_job_stops_at_its_maximum_lifetime()
     await test_a_timed_out_snippet_returns_what_it_printed()

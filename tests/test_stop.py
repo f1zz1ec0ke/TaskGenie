@@ -28,7 +28,13 @@ from taskgenie.interaction import PromptBroker
 from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
-from taskgenie.runner import ActiveSession, RunOptions, SessionManager, reset_team
+from taskgenie.runner import (
+    ActiveSession,
+    RunOptions,
+    SessionManager,
+    cancel_tree_tasks,
+    reset_team,
+)
 from taskgenie.session import Session
 from tests.fakes import ScriptLLM, TeamLLM, reply
 from tests.helpers import (
@@ -153,6 +159,42 @@ async def test_drain_reraises_its_own_cancellation() -> None:
     finally:
         restore()
     print("[drain_reraises_its_own_cancellation] OK")
+
+
+async def test_a_stuck_task_holds_nobody_up_past_the_limit() -> None:
+    """The limits on waiting for cancelled tasks weren't any: they waited
+    for one that took its time to end, however long."""
+    restore = install(ScriptLLM({}))
+
+    async def stuck() -> None:
+        end = time.monotonic() + 3
+        while (left := end - time.monotonic()) > 0:
+            try:
+                await asyncio.sleep(left)
+            except asyncio.CancelledError:
+                pass
+
+    async def fails() -> None:
+        raise RuntimeError("it broke as it ended")
+
+    try:
+        ceo, mgr, _dev = make_team()
+        mgr._DRAIN_TIMEOUT_SECONDS = 0.2  # type: ignore[misc]
+        for stop in (
+            lambda: cancel_tree_tasks(ceo.org, 0.2),
+            mgr._drain_pending_assignments,
+        ):
+            tasks = [asyncio.create_task(stuck()), asyncio.create_task(fails())]
+            mgr.task_assignments = {f"h{i}": t for i, t in enumerate(tasks)}
+            await asyncio.sleep(0)
+            began = time.monotonic()
+            await stop()
+            took = time.monotonic() - began
+            assert took < 1.5, f"a limit of 0.2 s took {took:.1f} s"
+            await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        restore()
+    print("[a_stuck_task_holds_nobody_up_past_the_limit] OK")
 
 
 # fire couldn't stop a manager; didn't cascade.
@@ -715,6 +757,7 @@ async def _async_tests(root: Path) -> None:
     await test_ctrl_c_during_await_results_propagates()
     await test_await_results_still_reports_cancelled_child()
     await test_drain_reraises_its_own_cancellation()
+    await test_a_stuck_task_holds_nobody_up_past_the_limit()
     await test_fire_stops_manager_in_await_results_and_cascades()
     await test_fire_cancels_workers_of_a_paused_manager()
     await test_reset_team_cancels_grandchild_tasks()
