@@ -1,8 +1,8 @@
 """Persistence: snapshot a TaskGenie run to disk and resume it later.
 
-Conservative checkpointing: only saves at clean quiescent points (after the
-CEO's run loop returns). State is JSON for readability; the per-agent scratch
-directories live alongside.
+Saved when a CEO turn starts and ends, and every TASKGENIE_AUTOSAVE_SECONDS in
+between: agents mid-turn load back as 'interrupted', their open tool calls
+sealed. State is JSON for readability.
 
 Each agent is saved under `agents/` as two files: a small head (everything
 but its history) and a journal of its messages (`.jsonl`, one per line). A

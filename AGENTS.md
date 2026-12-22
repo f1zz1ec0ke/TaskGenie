@@ -141,7 +141,9 @@ Two storage zones per session:
   another thread (the web hub, the terminal, a test) reaches them with
   `await active.call(lambda: ...)` -- never calls an agent method or
   sets an asyncio primitive of a session directly -- and waits for a
-  session with `active.wait()`, not its task. Things shared between
+  session with `active.wait()`, not its task. `active.running` is over once
+  the session is `closing` (`call` refuses, its slot is free); its files and
+  their lock are its own until it has `finished`. Things shared between
   sessions must be thread-safe (the bus, the model queue, `LIVE`, the
   prompt broker are); a callback a session fires into the UI (live
   tokens, prompt and session listeners) runs on the session's thread and

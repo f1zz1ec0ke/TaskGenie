@@ -7,9 +7,9 @@ snapshot state at every quiescent point.
 
 `SessionManager` owns the session lifecycle for both the one-shot CLI
 (`taskgenie "task"`) and the persistent server (`taskgenie --serve`). Each
-session runs in its own task with its own `Org` (agents, scratch and
-workspace roots) and SESSION_ID set, so every event it produces is tagged
-with its id; the server can run several at once.
+session runs on its own thread and event loop with its own `Org` (agents,
+scratch and workspace roots) and SESSION_ID set, so every event it produces
+is tagged with its id; the server can run several at once.
 """
 
 from __future__ import annotations
@@ -697,6 +697,7 @@ class SessionRunner:
         console: Console,
         event_logger: JSONLEventLogger | None,
         options: RunOptions,
+        on_closing: Callable[[], None] | None = None,
     ) -> None:
         self.session = session
         self.ceo = ceo
@@ -707,10 +708,13 @@ class SessionRunner:
         self._stats_acc: stats_module.StatsAccumulator | None = None
         self.options = options
         self.last_report = ""
-        # Ending (a Stop, a shutdown): what its cancelling leaves isn't where
-        # a paused session's agents were (`paused_runs`), so it isn't saved
-        # as that.
+        # Where its log was when this run began (_ceo_replies).
+        self._log_start = 0
+        # Ending (see _close). What its cancelling leaves isn't where a
+        # paused session's agents were (`paused_runs`), so it isn't saved as
+        # that.
         self._stopping = False
+        self._on_closing = on_closing
         if ceo.org.versions is not None:
             ceo.org.versions.on_trouble = self._history_trouble
 
@@ -733,10 +737,20 @@ class SessionRunner:
             **detail,
         )
 
-    async def _save(self) -> None:
+    def _close(self) -> None:
+        """The session is over: nobody reads what's sent to it from here on.
+        Said before the last save is staged, so a message is either in that
+        save or refused (`ActiveSession.call`) -- never dropped."""
+        if self._stopping:
+            return
+        self._stopping = True
+        if self._on_closing is not None:
+            self._on_closing()
+
+    async def _save(self) -> bool:
         """Save the session. A failure (a full disk, a file held open) is
         reported, not fatal: nothing is marked saved, so the next save
-        writes it all again."""
+        writes it all again. Returns whether it was saved."""
         org = self.ceo.org
         if not org.holding:
             self.session.data.paused_runs = None
@@ -751,6 +765,8 @@ class SessionRunner:
             self.notice(
                 f"Couldn't save the session ({e}); will retry at the next save.", "warn"
             )
+            return False
+        return True
 
     def notice(self, text: str, level: str = "info") -> None:
         self._publish("session", notice=text, level=level)
@@ -777,7 +793,7 @@ class SessionRunner:
         try:
             return await self._run(message, plan)
         except (KeyboardInterrupt, asyncio.CancelledError):
-            self._stopping = True
+            self._close()
             # On Python 3.11+ asyncio.Runner turns SIGINT into a cancel of
             # the main task; either way, snapshot so --resume works.
             if self.options.headless:
@@ -790,20 +806,23 @@ class SessionRunner:
                 emit_json_result("error", error="interrupted")
             return 130
         finally:
-            self._stopping = True
-            if autosave is not None:
-                autosave.cancel()
-                await asyncio.gather(autosave, return_exceptions=True)
-            await cancel_tree_tasks(self.ceo.org)
-            # Save once more now that nothing is running: subordinates that
-            # were still working under a question/blocker pause are only
-            # 'interrupted' (with their tool batches sealed) after the
-            # cancel above, and anything done at the last prompt (a fire, a
-            # message) happened after the turn's own save.
+            self._close()
             try:
-                await self._save()
-            except Exception:
-                logger.warning("final session save failed", exc_info=True)
+                if autosave is not None:
+                    autosave.cancel()
+                    await asyncio.gather(autosave, return_exceptions=True)
+                await cancel_tree_tasks(self.ceo.org)
+            finally:
+                # Save once more now that nothing is running: subordinates that
+                # were still working under a question/blocker pause are only
+                # 'interrupted' (with their tool batches sealed) after the
+                # cancel above, and anything done at the last prompt (a fire, a
+                # message) happened after the turn's own save. (In a `finally`:
+                # a Stop landing on the waits above mustn't skip it.)
+                try:
+                    await self._save()
+                except Exception:
+                    logger.warning("final session save failed", exc_info=True)
 
     async def _run(self, message: str | None, plan: ResumePlan | None) -> int:
         last_followup: str | None = None
@@ -1339,6 +1358,9 @@ class _ExitCode(Exception):
 
 _T = TypeVar("_T")
 
+# What someone who sends an ended session something is told.
+_ENDED = "This session has ended. Resume it to go on."
+
 
 def _let_go(active: ActiveSession, session: Session) -> None:
     """A session's thread is done: drop what holds its agents (nothing reads
@@ -1361,7 +1383,8 @@ class ActiveSession:
     task: asyncio.Task[int | None] | None = None  # on the session's loop
     org: Org | None = None  # set once the session's task has started
     ceo: Agent | None = None
-    # Story Mode's narrator, while the session runs (it may be switched off).
+    # Story Mode's narrator, while the session runs (it may be switched off)
+    # and writes its closing entry.
     narrator: StoryNarrator | None = None
     loop: asyncio.AbstractEventLoop | None = None
     # The session's context (its id, its org), for calls made into it.
@@ -1370,6 +1393,12 @@ class ActiveSession:
     finished: concurrent.futures.Future[int | None] = field(
         default_factory=concurrent.futures.Future
     )
+    # Over: nobody reads what's sent to it any more, and it isn't running as
+    # far as the user is concerned. What's left is its own -- the last save,
+    # Story Mode's closing entry (up to a minute), its log, its history's
+    # commits -- and it keeps its files' lock until `finished`. Set on its
+    # own loop (SessionRunner._close), read anywhere.
+    closing: bool = False
     # The size of its log before this run wrote to it (the web view
     # rebuilds from up to here, and takes the rest live).
     log_offset: int = 0
@@ -1389,7 +1418,9 @@ class ActiveSession:
 
     @property
     def running(self) -> bool:
-        return not self.finished.done()
+        """Whether it can still be talked to (not once it's `closing`; its
+        thread and its lock are gone only when it has `finished`)."""
+        return not self.closing and not self.finished.done()
 
     async def wait(self) -> int | None:
         """Wait (on any loop) for the session to end; its exit code."""
@@ -1421,7 +1452,9 @@ class ActiveSession:
         events tagged, its org current), and return its result here. Raises
         RuntimeError if the session isn't running."""
         loop = self.loop
-        if loop is None or self.context is None or self.finished.done():
+        if self.closing or self.finished.done():
+            raise RuntimeError(_ENDED)
+        if loop is None or self.context is None:
             raise RuntimeError("This session isn't running.")
         if loop is asyncio.get_running_loop():
             return self.context.copy().run(fn)
@@ -1431,6 +1464,9 @@ class ActiveSession:
             if not result.set_running_or_notify_cancel():
                 return
             try:
+                # (Again, here on its loop: it may have ended on the way.)
+                if self.closing:
+                    raise RuntimeError(_ENDED)
                 result.set_result(fn())
             except BaseException as e:  # noqa: BLE001 -- handed to the caller
                 result.set_exception(e)
@@ -1438,7 +1474,7 @@ class ActiveSession:
         try:
             loop.call_soon_threadsafe(run, context=self.context.copy())
         except RuntimeError as e:
-            raise RuntimeError("This session isn't running.") from e
+            raise RuntimeError(_ENDED) from e
         answer = asyncio.wrap_future(result)
         ended = asyncio.ensure_future(self.wait())
         waiters: set[asyncio.Future[Any]] = {answer, ended}
@@ -1449,18 +1485,20 @@ class ActiveSession:
         if answer in done:
             return answer.result()
         answer.cancel()
-        raise RuntimeError("This session isn't running.")
+        raise RuntimeError(_ENDED)
 
 
-# (event, active): "starting" / "ended", or "hold" (its pause changed)
+# (event, active): "starting", "closing" (over: see ActiveSession.closing),
+# "ended", or "hold" (its pause changed)
 SessionListener = Callable[[str, ActiveSession], None]
 
 
 class SessionManager:
-    """Starts, resumes and tracks sessions. Each runs in its own task with
-    its own `Org` (agents, scratch, workspace) and its events tagged with
-    its id, so several can run side by side (`max_sessions`). They share
-    the model through one queue (`LLM.scheduler`)."""
+    """Starts, resumes and tracks sessions. Each runs on its own thread and
+    loop (`ActiveSession`) with its own `Org` (agents, scratch, workspace)
+    and its events tagged with its id, so several can run side by side
+    (`max_sessions`). They share the model through one queue
+    (`LLM.scheduler`)."""
 
     def __init__(
         self,
@@ -1529,8 +1567,13 @@ class SessionManager:
     # -- starting ----------------------------------------------------------------
 
     def _check_capacity(self, session_id: str | None = None) -> None:
-        if session_id is not None and self.is_running(session_id):
-            raise RuntimeError("that session is already running")
+        old = self.get(session_id)
+        if old is not None and not old.finished.done():
+            raise RuntimeError(
+                "that session is already running"
+                if old.running
+                else "that session is still finishing: try again in a moment"
+            )
         if session_id is not None and session_id in self._resuming:
             raise RuntimeError("that session is already being resumed")
         running = len(self.running())
@@ -1577,9 +1620,16 @@ class SessionManager:
         files are read in a thread -- with hundreds of agents and long
         histories that takes seconds, which would freeze every session,
         stream and browser in the meantime."""
+        old = self.sessions.get(session_id)
+        if old is not None and old.closing:
+            # Over, but not done with its files: Story Mode's closing entry
+            # (it can take a minute) is cut short, the rest waited for.
+            if old.narrator is not None:
+                old.cancel()
+            await old.wait()
         self._check_capacity(session_id)
         old = self.sessions.get(session_id)
-        if old is not None and not old.running:
+        if old is not None and old.finished.done():
             del self.sessions[session_id]  # (its last run: no second copy kept)
         self._resuming.add(session_id)
         load = asyncio.ensure_future(
@@ -1706,6 +1756,11 @@ class SessionManager:
                     )
                     active.narrator = narrator
                     await narrator.start()
+
+                def closing() -> None:
+                    active.closing = True
+                    self._notify("closing", active)
+
                 runner = SessionRunner(
                     session,
                     ceo,
@@ -1713,6 +1768,7 @@ class SessionManager:
                     console=self.console,
                     event_logger=event_logger,
                     options=self.options,
+                    on_closing=closing,
                 )
                 active.runner = runner
                 try:
@@ -1723,7 +1779,6 @@ class SessionManager:
                 self._crashed(session, exc)
                 return 1
             finally:
-                active.narrator = None
                 # Each step runs even if one before it fails or is cancelled
                 # (a Stop during the closing narration): the run lock always
                 # goes, and the listeners always hear "ended". (Last in,
@@ -1745,12 +1800,13 @@ class SessionManager:
                         # model then.
                         me = asyncio.current_task()
                         final = not (me and me.cancelling())
+                        cleanup.callback(setattr, active, "narrator", None)
                         cleanup.push_async_callback(narrator.stop, final)
 
         # Forget finished sessions the moment a new one starts: their state
         # is on disk, and the web UI keeps its own view of them.
         for sid, old in list(self.sessions.items()):
-            if not old.running:
+            if old.finished.done():
                 del self.sessions[sid]
         self.sessions[session.session_id] = active
         self.latest = active
@@ -1898,8 +1954,7 @@ class SessionManager:
         active = self.get(session_id)
         if active is None:
             return None
-        if active.running:
-            active.cancel()
+        active.cancel()  # (no more than a wait for one that's over)
         return await active.wait()
 
     async def shutdown(self) -> int | None:
@@ -1910,8 +1965,8 @@ class SessionManager:
         ids = list(self.sessions)
         for sid in ids:
             active = self.get(sid)
-            if active is not None and active.running:
-                active.cancel()
+            if active is not None:
+                active.cancel()  # (also one that's `closing`)
         results = await asyncio.gather(*(self.stop(sid) for sid in ids))
         # Background jobs end with their agents' runs; anything left is
         # ended here (and at exit).

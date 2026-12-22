@@ -1511,7 +1511,7 @@ async def test_session_manager_runs_one_session_at_a_time(tmp_path: Path) -> Non
         finally:
             await manager.shutdown()
         assert code == 0 and not manager.busy
-        assert events == ["starting", "ended"]
+        assert events == ["starting", "closing", "ended"]
     print("[session_manager_runs_one_session_at_a_time] OK")
 
 

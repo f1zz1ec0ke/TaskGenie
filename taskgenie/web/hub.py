@@ -857,7 +857,9 @@ class WebHub:
     ) -> dict[str, Any] | None:
         active = self.manager.get(conn.session_id)
         if active is None or not active.running or active.org is None:
-            raise CommandError("This session isn't running.")
+            raise CommandError(
+                "This session isn't running. Resume it to reach its agents."
+            )
         org = active.org
         aid = msg.get("agent_id")
         text = ""
