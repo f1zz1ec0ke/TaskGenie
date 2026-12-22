@@ -509,6 +509,8 @@ class ViewModel:
         if view is None:
             return
         view.status = data.get("status", view.status)
+        if data.get("restored") and view.status == "blocked" and view.question:
+            view.status = "asking"  # (it answered a message meanwhile)
         if view.status != "working" and (view.waiting_on or view.awaiting):
             view.waiting_on = []  # stopped (fired, interrupted...) mid-wait
             view.awaiting = False

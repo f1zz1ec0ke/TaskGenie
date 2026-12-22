@@ -1728,8 +1728,8 @@ class Agent:
 
     def post_user_message(self, text: str) -> str:
         """A message the user typed: an idle agent is woken to answer it (not
-        the CEO: its session gives it the user's messages). Returns when
-        it'll be read."""
+        the CEO: its session starts a turn with it). Returns when it'll be
+        read."""
         return self._post(text)
 
     def post_notice(self, text: str) -> str:
@@ -1785,20 +1785,21 @@ class Agent:
         forever. (It was: no message from such a run, but down the team. In a
         company where everyone was answering someone, nobody could wake an
         idle lead: nine messages waited for it to be given work.)"""
-        if self.role_type == "ceo" or self.status == "fired":
+        if self.status == "fired" or entry.get("reply") or entry.get("notice"):
             return False
-        if entry.get("reply") or entry.get("notice"):
-            return False
+        if self.role_type == "ceo" and not entry.get("from_id"):
+            return False  # (the user's: its session starts a turn with it)
         if sender_id := entry.get("from_id"):
             sender = self.org.agents.get(sender_id)
             if sender is None or sender.status == "fired":
                 return False  # (nobody to answer)
         return entry.get("hops", 0) <= _MAX_MAIL_HOPS
 
-    def _wake_for_mail(self) -> None:
+    def wake_for_mail(self) -> None:
         """A run just ended, and mail that came as it did -- after its last
         look -- would lie unread until the next, though its sender was told
-        it's read at the next step: answer it now."""
+        it's read at the next step: answer it now. (The CEO's session says
+        when: not once its turn is over, and its team stopped with it.)"""
         if self._busy():
             return
         for entry in self.inbox:
@@ -1868,8 +1869,8 @@ class Agent:
                 self._run_task = None
                 self._run_answering = False
                 self._mail_hops = 0
-                if not done.cancelled():
-                    self._wake_for_mail()
+                if not done.cancelled() and self.role_type != "ceo":
+                    self.wake_for_mail()
 
         task.add_done_callback(release)
 
@@ -1940,10 +1941,11 @@ class Agent:
         """Wake an idle agent to answer a message: its `complete` report is
         mailed back as the reply (to the user: shown in the conversation)."""
         sender = self.org.agents.get(entry.get("from_id") or "")
+        floor = " (it's the user's turn to speak)" if self.role_type == "ceo" else ""
         prompt = (
             f"{self._mail_label(entry)}: {entry['text']}\n\n"
-            f"You're between assignments and {sender.name if sender else 'the user'} "
-            "is waiting for your answer. Do only what the message asks (check your "
+            f"You're between assignments{floor} and "
+            f"{sender.name if sender else 'the user'} is waiting for your answer. Do only what the message asks (check your "
             "files or your team if you must), then call `complete`: your report is "
             "sent back to them as your reply. Keep it short."
         )
@@ -2020,6 +2022,28 @@ class Agent:
             self._emit("user_message", text=entry["text"], delivered=True)
         else:
             self._emit("mail_read", count=1)
+
+    async def finish_answering(self, seconds: float) -> None:
+        """Until this agent isn't in a reply run: one that takes longer is
+        stopped (whom it was answering hears so)."""
+        while (run := self._run_task) is not None and self._run_answering:
+            await asyncio.wait([run], timeout=seconds)
+            if not run.done():
+                run.cancel()
+                await asyncio.wait([run])
+            await asyncio.sleep(0)  # (its release: _own_run)
+
+    def _only_answering_refusal(self) -> str | None:
+        """An error for what ends the CEO's turn for the user, in a run that
+        only answers a manager: the user has its last question or report, and
+        their next message starts the next turn."""
+        if self.role_type != "ceo" or not self._run_answering:
+            return None
+        return (
+            "[error] You're only answering a message now; the user's next message "
+            "starts your next turn. `complete` with your answer to the sender. If "
+            "the user should know something before that, `reply_to_user`."
+        )
 
     def _reply_work_refusal(self) -> str | None:
         """An error for a reply run's `complete` while work it assigned is
@@ -2168,7 +2192,9 @@ class Agent:
         read at the next turn, and there wouldn't be one -- the sender was
         told they'd read it, and waited for an answer that never came. Once
         per new piece of mail."""
-        fresh = [e for e in self.inbox if e.get("seq", 0) > self._mail_refused_seq]
+        fresh = [
+            e for e in self._mail_now() if e.get("seq", 0) > self._mail_refused_seq
+        ]
         if not fresh:
             return None
         self._mail_refused_seq = max(e.get("seq", 0) for e in fresh)
@@ -2240,13 +2266,21 @@ class Agent:
         kind = "Reply from" if entry.get("reply") else "Message from"
         return f"[{kind} {who} (id {sender_id})]"
 
+    def _mail_now(self) -> list[dict[str, Any]]:
+        """The mail this run is to read: all of it -- but the CEO, answering a
+        manager, leaves what the user typed, which starts its next turn."""
+        if self.role_type == "ceo" and self._run_answering:
+            return [m for m in self.inbox if m.get("from_id") or m.get("notice")]
+        return list(self.inbox)
+
     def _deliver_mail(self) -> None:
         """Turn the mailbox into one `user` message (start of a turn)."""
         if self._mail_event is not None:
             self._mail_event.clear()
-        if not self.inbox:
+        pending = self._mail_now()
+        if not pending:
             return
-        pending, self.inbox = self.inbox, []
+        self.inbox = [m for m in self.inbox if m not in pending]
         if self._run_answering:
             # Someone nearer to real work asks too: what it does now is as
             # much for them.
@@ -2329,16 +2363,12 @@ class Agent:
         how = target.receive_mail(text, self)
         if how == "parked":
             # (Told to wait for an answer, agents waited, and sent it again.)
-            why = (
-                "their turn is over, and the user's next message starts the next"
-                if target.role_type == "ceo"
-                else "they're between assignments, and this is the last of a chain of "
-                "messages, each sent to answer the one before: those end here"
-            )
             return (
-                f"Left for {target.name} ({was}), who isn't woken for it: {why}. "
-                "They'll read it when they next run. Don't send it again or wait for "
-                f"an answer: say in your report what you needed from {target.name}."
+                f"Left for {target.name} ({was}), who isn't woken for it: they're "
+                "between assignments, and this is the last of a chain of messages, "
+                "each sent to answer the one before: those end here. They'll read it "
+                "when they next run. Don't send it again or wait for an answer: say "
+                f"in your report what you needed from {target.name}."
             )
         self._awaiting[target.id] = time.time()
         # A new message: its answer is worth a warning of its own.
@@ -2868,6 +2898,13 @@ class Agent:
                 self._emit("tool_call", tool=name, args=args)
                 self.last_tool = (name, time.time(), _short_args(args))
 
+                if name in ("stand_by", "ask_user", "report_blocker") and (
+                    refusal := self._only_answering_refusal()
+                ):
+                    self.messages.append(
+                        {"role": "tool", "tool_call_id": tc["id"], "content": refusal}
+                    )
+                    continue
                 if name in ("stand_by", "complete", "report_blocker") and (
                     refusal := self._unread_mail_refusal(name)
                     or (name != "report_blocker" and self._unanswered_refusal(name))

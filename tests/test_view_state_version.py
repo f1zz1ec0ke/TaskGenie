@@ -18,7 +18,7 @@ from taskgenie.replay import VIEW_STATE_VERSION
 from taskgenie.viewmodel import ViewModel
 
 # (VIEW_STATE_VERSION, digest of the view `_EVENTS` give with it)
-RECORDED = (8, "0e668006dc6fddbd")
+RECORDED = (8, "825a0c2b2903f2d9")
 
 _CEO, _LEAD, _DEV = "ceo-1", "lead-1", "dev-1"
 
@@ -114,6 +114,8 @@ def _events() -> list[dict[str, Any]]:
     add("tool_result", _CEO, tool="await_results", result="{}")
     tool(_CEO, "check_status", "Lead: blocked")
     add("question", _CEO, question="Which key?", options=["a", "b"], context="c")
+    add("state", _CEO, status="working", task="[Message ...", reply=True)
+    add("state", _CEO, status="blocked", task="go", restored=True)
     add("session", "session", phase="asking")
     add("prompt", "session", action="open", prompt={"id": "p1", "kind": "question"})
     add("prompt", "session", action="close", prompt={"id": "p1"})

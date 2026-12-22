@@ -690,6 +690,10 @@ class RunOptions:
     extra_output: Path | None = None
 
 
+# How long the CEO's next turn waits for the answer it's giving a manager.
+_CEO_ANSWER_SECONDS = 30.0
+
+
 class SessionRunner:
     def __init__(
         self,
@@ -952,6 +956,8 @@ class SessionRunner:
                         f"{result.question}"
                     )
                 self.phase("asking")
+                # Its team goes on, and may need it before the user answers.
+                self.ceo.wake_for_mail()
                 # Typed in the chat after the question showed up but before
                 # this prompt opened (it waits for the save): the answer.
                 answer = self._take_parked_messages(since=turn_ended_at)
@@ -987,6 +993,7 @@ class SessionRunner:
                         f"| needs: {result.needs or '(none)'}"
                     )
                 self.phase("blocked")
+                self.ceo.wake_for_mail()
                 guidance = self._take_parked_messages(since=turn_ended_at)
                 if guidance is None:
                     guidance = await self._ask(
@@ -1049,12 +1056,17 @@ class SessionRunner:
         # Saved before the turn starts (the first save of a new session) --
         # unless it was, with the input it answers (_stage_turn's callers).
         data = self.session.data
-        if data.pending_turn != message or data.pending_turn_at != len(
-            self.ceo.messages
-        ):
+        while True:
+            # (It may be answering a manager: then its turn starts after.)
+            await self.ceo.finish_answering(_CEO_ANSWER_SECONDS)
+            if data.pending_turn == message and data.pending_turn_at == len(
+                self.ceo.messages
+            ):
+                break
             self._stage_turn(message)
             await self._save()
         ceo_task = asyncio.create_task(self.ceo.run(message), name="ceo")
+        self.ceo._own_run(ceo_task)
         try:
             result = await ceo_task
             self.session.data.pending_turn = None  # its outcome is saved next
@@ -1072,6 +1084,7 @@ class SessionRunner:
             self.ceo.resume_paused(entry["task"], entry["waits"], entry["note"]),
             name="ceo",
         )
+        self.ceo._own_run(ceo_task)
         try:
             result = await ceo_task
             self.session.data.pending_turn = None  # its outcome is saved next

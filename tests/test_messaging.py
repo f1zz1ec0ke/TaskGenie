@@ -542,8 +542,6 @@ async def test_firing_stops_a_reply_and_wakes_run_downhill() -> None:
         await ceo._tool_message(mgr.id, "How are things?")
         await _wait_until(lambda: "Dev" in started)
         assert wkr._in_reply_run, "a manager answering may wake its own team"
-        # The CEO is never woken by mail: its turns are its session's.
-        assert ceo.receive_mail("x", wkr) == "parked"
         ceo._tool_fire(mgr.id, "reorg")
         await _wait_until(lambda: not mgr.side_tasks and not wkr.side_tasks)
         assert mgr.status == "fired" and wkr.status == "fired"
