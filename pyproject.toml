@@ -30,8 +30,10 @@ dev = [
     "pytest>=7.0",
     "pytest-asyncio>=0.21",
     "pytest-timeout>=2.1",
-    "ruff>=0.4.0",
-    "mypy>=1.8",
+    # Pinned (ruff in ci.yml and pylint in pylint.yml too): a new release's
+    # rules failed main without a change here. Raise them on purpose.
+    "ruff==0.17.8",
+    "mypy==2.5.0",
 ]
 
 [tool.setuptools.packages.find]

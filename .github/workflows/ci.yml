@@ -14,7 +14,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install ruff
+      # (Pinned, as in pyproject.toml.)
+      - run: pip install ruff==0.17.8
       - run: ruff check taskgenie/ tests/
       - run: ruff format --check taskgenie/ tests/
 

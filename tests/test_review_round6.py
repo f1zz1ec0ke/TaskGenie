@@ -836,6 +836,7 @@ async def test_a_request_that_never_works_stops() -> None:
     """Pass 1 let a call's window start over after every recovery: a stream
     that always started, then dropped, was retried forever (27 tries in 8 s
     with a 1 s window) -- and an always-429 request too."""
+    from taskgenie import llm as llm_module
     from tests.test_review_round4 import _client, _ok, _restore, _setting
     from tests.test_web_ui import STREAM, _client_with, _FakeStream
 
@@ -846,6 +847,12 @@ async def test_a_request_that_never_works_stops() -> None:
         return _FakeStream(STREAM, fail_after=2)
 
     saved = _setting(stream=True, llm_retry_seconds=1)
+    # The backoff's random part (0 to 0.5 s), fixed: how many tries fit in the
+    # 1 s window depends on it (5 to 11, and one run in twenty had 7 or more).
+    real_random, llm_module.random = (
+        llm_module.random,
+        SimpleNamespace(uniform=lambda _low, high: high),  # type: ignore[assignment]
+    )
     try:
         client = _client_with(dropping)
         client.endpoint._PROBE_MAX_SECONDS = 0.05
@@ -857,6 +864,7 @@ async def test_a_request_that_never_works_stops() -> None:
         )
         assert calls["n"] <= 6, calls
     finally:
+        llm_module.random = real_random
         _restore(saved)
 
     tries = {"x": 0}
