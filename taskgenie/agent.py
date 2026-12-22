@@ -33,6 +33,7 @@ from taskgenie.org import Org, current_org
 from taskgenie.prompts import (
     CUT_OFF_NUDGE,
     NO_TOOL_CALL_NUDGE,
+    UNFINISHED_PREFIX,
     manager_prompt,
     worker_prompt,
 )
@@ -131,16 +132,61 @@ def _norm_rel(path: str) -> str:
     return posixpath.normpath(path.replace("\\", "/")).lstrip("/")
 
 
+def _whole_text(text: str) -> str:
+    """`text` with no half characters in it: a UTF-16 surrogate a model wrote
+    alone ("\\ud83d", half an emoji) can't be encoded, so one in a report
+    failed everything it went into -- the files written from it, and every
+    later request with it in the history. A pair that came in two pieces is
+    one character again; a lone half becomes U+FFFD."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    return text
+
+
+def _whole_values(value: Any) -> Any:
+    """`_whole_text` on every string in a call's arguments."""
+    if isinstance(value, str):
+        return _whole_text(value)
+    if isinstance(value, dict):
+        return {_whole_text(str(k)): _whole_values(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_whole_values(v) for v in value]
+    return value
+
+
+def _not_json(constant: str) -> Any:
+    raise ValueError(f"{constant} isn't JSON (leave it out, or send a number)")
+
+
+def _load_arguments(raw: Any) -> dict[str, Any]:
+    """A tool call's arguments: a JSON object, or ValueError / TypeError.
+    Strictly JSON: Python's NaN and Infinity went on to the browser, which
+    couldn't read the message they were in."""
+    if not raw:
+        return {}
+    raw = _whole_text(raw)
+    args = json.loads(raw, parse_constant=_not_json)
+    if not isinstance(args, dict):
+        raise TypeError(f"arguments must be a JSON object, not {type(args).__name__}")
+    # (Escaped, half a character is still only text: \\ud83d.)
+    return _whole_values(args) if "\\ud" in raw.lower() else args
+
+
 def _object_arguments(raw: Any) -> str:
     """A tool call's arguments as stored: the model's own string when it's
     a JSON object (so the request matches what the server generated), else
     "{}"."""
     if isinstance(raw, str) and raw.strip():
         try:
-            if isinstance(json.loads(raw), dict):
-                return raw
-        except ValueError:
-            pass
+            args = _load_arguments(raw)
+        except (TypeError, ValueError):
+            return "{}"
+        raw = _whole_text(raw)
+        if "\\ud" in raw.lower() and args != json.loads(raw):
+            return json.dumps(args, ensure_ascii=False)
+        return raw
     return "{}"
 
 
@@ -196,7 +242,7 @@ _FILE_EXTS = frozenset(
     ttf otf woff woff2 pdf zip gz tgz tar 7z wasm map
     c h cc cpp hpp rs go java kt swift rb php lua cs vue svelte
     glsl vert frag wgsl hlsl ipynb diff patch
-    """.split()
+    """.split()  # noqa: SIM905 -- a hundred quoted words don't read better
 )
 
 # Words around a path in a report naming it as missing on purpose: an error
@@ -269,8 +315,7 @@ def _in_workspace(base: Path, rel: str, scratch: Path | None = None) -> bool:
             return True
         if scratch is not None and os.path.lexists(scratch / rel):
             return True
-        if rel.startswith("workspace/"):
-            rel = rel[len("workspace/") :]
+        rel = rel.removeprefix("workspace/")
         if os.path.lexists(base / rel):
             return True
         name = posixpath.basename(rel)
@@ -322,8 +367,9 @@ def _fit_args(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | No
     unambiguous -- an object where a string belongs becomes its JSON (a task
     sent as a dict would otherwise sit in a message's `content` and fail
     every later request), a lone string where a list belongs becomes a
-    one-item list, "3" where an integer belongs becomes 3. Returns the
-    arguments, or what's wrong with them."""
+    one-item list, "3" or 3.0 where an integer belongs becomes 3, and an
+    optional argument sent as null is left out. Returns the arguments, or
+    what's wrong with them."""
     schema = REGISTRY.get(name)
     if schema is None:
         return args, None
@@ -358,7 +404,11 @@ def _fit_args(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | No
         if key not in out or not isinstance(spec, dict):
             continue
         value, want = out[key], spec.get("type")
-        if want == "string" and not isinstance(value, str):
+        if value is None and isinstance(want, str) and want != "null":
+            # Optional (the required ones are checked above): null says "not
+            # given", as many models write it.
+            del out[key]
+        elif want == "string" and not isinstance(value, str):
             out[key] = _as_text(value)
         elif want == "array":
             if isinstance(value, str):
@@ -371,9 +421,14 @@ def _fit_args(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | No
         elif want == "integer" and (
             isinstance(value, bool) or not isinstance(value, int)
         ):
+            text = str(value).strip()
             try:
-                out[key] = int(str(value).strip())
+                # (30.0 is 30 -- some models write every number that way.)
+                whole = float(text).is_integer()
+                out[key] = int(float(text)) if "." in text else int(text)
             except ValueError:
+                whole = False
+            if not whole:
                 return args, f"`{key}` must be an integer"
         elif want == "boolean" and not isinstance(value, bool):
             text = str(value).strip().lower()
@@ -783,7 +838,9 @@ class Agent:
                     data={"status": agent.status, "replay": True},
                 )
             )
-            if agent.status == "blocked":
+            # (With no reason it's the CEO at a question: the session's
+            # prompt says so.)
+            if agent.status == "blocked" and agent.blocker_reason:
                 BUS.publish(
                     Event(
                         "blocked",
@@ -848,6 +905,9 @@ class Agent:
         # _missing_files_refusal).
         self._missing_refused_in: asyncio.Task[Any] | None = None
         self._release_refused_in: asyncio.Task[Any] | None = None
+        # The run told that work it assigned is still going on (see
+        # _running_work_refusal).
+        self._work_refused_in: asyncio.Task[Any] | None = None
         # Holding at a turn boundary now (paused, or its session is: see
         # settled()).
         self._held = False
@@ -865,6 +925,8 @@ class Agent:
         # come from the session runner and show as status 'working'.)
         self._run_task: asyncio.Task[Any] | None = None
         self._run_answering = False
+        # During a reply run: who the reply goes to.
+        self._answering_to: Agent | None = None
         self.current_task = ""
         self.status_since = time.time()
         # (tool, when, short args) of the last tool call; for check_status
@@ -1225,6 +1287,11 @@ class Agent:
         files_before, self._run_files = self._run_files, set()
         self.messages.append({"role": "user", "content": task})
         self.current_task = task
+        if not answering:
+            # What stopped it before has been dealt with: kept, a resumed
+            # session showed it again (the CEO's question under a blocker
+            # answered long ago).
+            self.blocker_reason = self.blocker_needs = ""
         # (A reply run: tagged, so the view keeps a blocker or question it
         # isn't answering -- it goes back to it after.)
         self._set_status("working", task=task, **({"reply": True} if answering else {}))
@@ -1567,6 +1634,14 @@ class Agent:
         self._wake()
         return "when they next run"
 
+    def _blocker_text(self, reason: str, needs: str, partial: str) -> str:
+        text = f"[Blocker] {self.name} is blocked: {reason}"
+        if needs:
+            text += f"\nIt needs: {needs}"
+        if partial:
+            text += f"\nDone so far: {partial}"
+        return text[:MAX_MESSAGE_CHARS]
+
     def _mail_blocker_to_parent(self, reason: str, needs: str, partial: str) -> None:
         """A blocker reaches the lead as mail, so a manager waiting on
         something else (or idle) hears of it now, not when it next looks. The
@@ -1574,12 +1649,9 @@ class Agent:
         parent = self.parent
         if parent is None or parent.status == "fired":
             return
-        text = f"[Blocker] {self.name} is blocked: {reason}"
-        if needs:
-            text += f"\nIt needs: {needs}"
-        if partial:
-            text += f"\nDone so far: {partial}"
-        text = text[:MAX_MESSAGE_CHARS]
+        if parent is self._answering_to:
+            return  # (the reply it's writing them says it: see _start_reply_run)
+        text = self._blocker_text(reason, needs, partial)
         self._emit("mail", to_id=parent.id, to_name=parent.name, text=text)
         parent.receive_mail(text, self)
 
@@ -1705,8 +1777,14 @@ class Agent:
         async def answer() -> None:
             stopped = False
             try:
+                self._answering_to = sender
                 result = await self.run(prompt, answering=True)
-                text = result.report or result.reason or result.error or "(no answer)"
+                if result.kind == "blocked":
+                    text = self._blocker_text(
+                        result.reason, result.needs, result.partial_progress
+                    )
+                else:
+                    text = result.report or result.error or "(no answer)"
                 if result.follow_ups:
                     # Suggested while answering (a TOOL REQUEST, say): a reply
                     # run's result goes nowhere else.
@@ -1729,6 +1807,8 @@ class Agent:
                 text = f"({self.name} was stopped before answering: {why})"
             except Exception as e:  # noqa: BLE001 -- the sender still hears back
                 text = f"(couldn't answer: {type(e).__name__}: {e})"
+            finally:
+                self._answering_to = None
             send_reply(text)
             if stopped:
                 raise asyncio.CancelledError
@@ -1772,6 +1852,33 @@ class Agent:
             "running: `await_results` it, so your answer can say how it went. (Or "
             "`complete` again to answer now -- the work goes on, and its result "
             "waits for your next assignment.)"
+        )
+
+    def _running_work_refusal(self) -> str | None:
+        """An error for a `complete` while tasks it assigned are still
+        running: finishing ends them where they are (see
+        `_drain_pending_assignments`), and nobody was told -- its manager got
+        a plain "done". Once per run: called again, it goes."""
+        if self._run_answering:
+            return None
+        run = asyncio.current_task()
+        if run is not None and run is self._work_refused_in:
+            return None
+        running = [h for h, t in self.task_assignments.items() if not t.done()]
+        if not running:
+            return None
+        self._work_refused_in = run
+        named = []
+        for h in running[:8]:
+            who = self.org.agents.get(self.task_targets.get(h, ""))
+            named.append(f"{h} ({who.name})" if who is not None else h)
+        shown = ", ".join(named) + (" ..." if len(running) > 8 else "")
+        return (
+            f"[error] Work you assigned is still going on: {shown}. Ending your task "
+            "now stops it where it is, and what it had to say is lost. "
+            "`await_results` those handles first, then `complete` with how they went. "
+            "(If you don't need that work any more, call `complete` again: that stops "
+            "it.)"
         )
 
     def _placeholder_refusal(self, args: dict[str, Any]) -> str | None:
@@ -2412,14 +2519,14 @@ class Agent:
                         error=f"Session token budget of {CONFIG.max_session_tokens} tokens exceeded (used {total})",
                     )
 
-            content = response.get("content", "") or ""
+            content = _whole_text(response.get("content", "") or "")
             tool_calls = response.get("tool_calls", []) or []
             waiting_turn = bool(tool_calls) and all(
                 tc.get("name") in _WAIT_TOOLS for tc in tool_calls
             )
             tools_started = time.monotonic()
             news_then = self._news
-            reasoning = response.get("reasoning", "") or ""
+            reasoning = _whole_text(response.get("reasoning", "") or "")
             if response.get("finish_reason") == "length":
                 # Thinking that ran to the output limit is usually a loop:
                 # resent whole with every turn, it would fill the context
@@ -2442,6 +2549,28 @@ class Agent:
                 empty_turn_count += 1
                 cut_off = response.get("finish_reason") == "length"
                 said = content.strip()
+                if (
+                    empty_turn_count >= 2
+                    and said
+                    and (
+                        unfinished := self._unread_mail_refusal("complete")
+                        or self._unanswered_refusal("complete")
+                        or self._running_work_refusal()
+                        or self._reply_work_refusal()
+                    )
+                ):
+                    # Taken as its report below, that would end its task over
+                    # mail it hasn't read or work still going on, as a
+                    # `complete` would: told the same.
+                    self.messages.append(
+                        {
+                            "role": "user",
+                            "content": UNFINISHED_PREFIX
+                            + unfinished.removeprefix("[error] "),
+                        }
+                    )
+                    empty_turn_count = 0
+                    continue
                 if empty_turn_count >= 2 and said:
                     # It's answering in prose instead of calling `complete`:
                     # take that as its report.
@@ -2477,11 +2606,7 @@ class Agent:
             for i, tc in enumerate(tool_calls):
                 name = tc["name"]
                 try:
-                    args = json.loads(tc["arguments"]) if tc["arguments"] else {}
-                    if not isinstance(args, dict):
-                        raise TypeError(
-                            f"arguments must be a JSON object, not {type(args).__name__}"
-                        )
+                    args = _load_arguments(tc["arguments"])
                 except (ValueError, TypeError) as e:  # JSONDecodeError is a ValueError
                     # (The stored call already holds {}: _build_assistant_message.)
                     err = (
@@ -2522,6 +2647,7 @@ class Agent:
                     refusal := self._unread_mail_refusal(name)
                     or (name != "report_blocker" and self._unanswered_refusal(name))
                     or (name == "complete" and self._placeholder_refusal(args))
+                    or (name == "complete" and self._running_work_refusal())
                     or (name == "complete" and self._reply_work_refusal())
                 ):
                     self.messages.append(
@@ -3213,22 +3339,59 @@ class Agent:
             full_prompt = manager_prompt(child.name, self.name, new_role_prompt)
         else:
             full_prompt = worker_prompt(child.name, self.name, new_role_prompt)
-        child.system_prompt = full_prompt
-        child.messages = [{"role": "system", "content": full_prompt}]
-        # State derived from the old history resets with it. A stale
-        # compaction floor would suppress compaction until the new history
-        # outgrew the old one; stale read paths would fire lost-update
-        # warnings for files the new charter never read.
-        child._compaction_floor = 0
-        # (And its back-off after failed compactions: kept, a 1-message
-        # history waited for hundreds before compacting again.)
-        child._compaction_failures = 0
-        child._compaction_retry_at = 0
-        child._usage_anchor = None
-        child.read_workspace_paths = set()
+        stopped = child._start_over(full_prompt)
         child._set_status("idle", reason="rehired")
-        self._emit("rehire", agent_id=agent_id, new_role_prompt=new_role_prompt)
-        return f"Rehired {child.name} with new charter."
+        self._emit(
+            "rehire",
+            agent_id=agent_id,
+            agent_name=child.name,
+            new_role_prompt=new_role_prompt,
+        )
+        note = (
+            f" {stopped} task(s) its team was still on under the old charter were "
+            "stopped."
+            if stopped
+            else ""
+        )
+        return f"Rehired {child.name} with new charter.{note}"
+
+    def _start_over(self, system_prompt: str) -> int:
+        """A new charter and a new history, and with them everything that
+        came from the old one. Returns how many of its team's tasks were
+        still running and are stopped now."""
+        self.system_prompt = system_prompt
+        self.messages = [{"role": "system", "content": system_prompt}]
+        # A stale compaction floor would suppress compaction until the new
+        # history outgrew the old one. (And its back-off after failed
+        # compactions: kept, a 1-message history waited for hundreds before
+        # compacting again.)
+        self._compaction_floor = 0
+        self._compaction_failures = 0
+        self._compaction_retry_at = 0
+        self._usage_anchor = None
+        # Files the old charter read or wrote: kept, the new one could
+        # overwrite a version it has never seen, and its fact sheet named
+        # files as its own work.
+        self.read_workspace_paths = set()
+        self.workspace_stamps = {}
+        self.files_touched = {}
+        self._reports_saved = {}
+        self.blocker_reason = self.blocker_needs = ""
+        self.current_task = self.last_said = ""
+        self.last_tool = None
+        self._awaiting = {}
+        self._warned_unanswered = frozenset()
+        # A blocked manager's team works on (a pause doesn't drain): nobody
+        # has those handles any more.
+        running = [
+            t
+            for member in _subtree(self)
+            for t in member.task_assignments.values()
+            if not t.done()
+        ]
+        for t in running:
+            t.cancel()
+        return len(running)
 
     def _tool_fire(self, agent_id: str, reason: str) -> str:
         child = self._lookup_child(agent_id)

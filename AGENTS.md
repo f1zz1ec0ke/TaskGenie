@@ -246,7 +246,10 @@ Two storage zones per session:
   `stand_by` / `complete` refuse (once) while an agent it messaged is
   still working on the answer (`Agent._unanswered_refusal`): ending the
   turn cancels them, and the answer would be lost. A reply run always
-  answers its sender, even if cancelled before its first step.
+  answers its sender, even if cancelled before its first step. Same for
+  work it assigned that's still running (`_running_work_refusal`) and mail
+  it hasn't read; a turn that ends in prose instead of `complete` goes
+  through the same checks.
 
 - **Leads talk to leads; workers stay in their chain.** `_resolve_recipient`:
   anyone may message their own team and their own manager; a lead (CEO or

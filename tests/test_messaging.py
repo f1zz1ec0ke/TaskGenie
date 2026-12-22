@@ -340,8 +340,12 @@ async def test_stand_by_waits_for_running_work() -> None:
     def ceo_script(n: int, messages: list) -> dict[str, Any]:
         if n == 0:
             return reply(tc("a", "stand_by"))
-        assert "still running" in messages[-1]["content"]
-        return reply(tc("b", "complete", report="ok"))
+        if n == 1:
+            assert "still running" in messages[-1]["content"]
+            return reply(tc("b", "complete", report="ok"))
+        # (`complete` asks too, once: it would stop that work.)
+        assert "still going on" in messages[-1]["content"]
+        return reply(tc("c", "complete", report="ok"))
 
     restore = _install(ScriptLLM({"CEO": ceo_script}))
     try:

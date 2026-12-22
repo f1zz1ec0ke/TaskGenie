@@ -693,8 +693,9 @@ def test_runs_get_the_images_node_commands() -> None:
     tsc or playwright, for the daemon's life); a run's home gets them."""
     import shutil
 
-    if shutil.which("npm") is None:
-        print("[runs_get_the_images_node_commands] skipped (no Node in this image)")
+    if shutil.which("npm") is None or shutil.which("tsc") is None:
+        # (Node alone isn't enough: GitHub's machines have it, and no tsc.)
+        print("[runs_get_the_images_node_commands] skipped (not TaskGenie's image)")
         return
     home = tempfile.mkdtemp()  # (this user's -- uid 1000, as the run)
     r = subprocess.run(

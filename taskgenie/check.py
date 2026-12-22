@@ -125,6 +125,8 @@ def classify(content: str) -> str | None:
             return "unread_mail"
         if "still working on an answer to your message" in body:
             return "unanswered"
+        if body.startswith("Work you assigned is still going on"):
+            return "complete_tasks_running"
         if body.startswith("You assigned ") and "while answering" in body:
             return "reply_work"
         if "task(s) still running" in body:

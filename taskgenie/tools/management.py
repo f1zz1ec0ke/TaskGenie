@@ -127,7 +127,8 @@ _REHIRE_SCHEMA = {
         "name": "rehire",
         "description": (
             "Replace a subordinate's role prompt — same agent identity, new charter. "
-            "Resets their message history. Use this when they're capable but mis-scoped."
+            "Resets their message history, and stops work their own team is still on. "
+            "Use this when they're capable but mis-scoped."
         ),
         "parameters": {
             "type": "object",
@@ -164,7 +165,8 @@ _COMPLETE_SCHEMA = {
     "function": {
         "name": "complete",
         "description": (
-            "Return your final report to whoever assigned you the task. Ends your run. "
+            "Return your final report to whoever assigned you the task. Ends your run, and "
+            "any work you assigned that's still going on: `await_results` it first. "
             "Make the report self-contained — your parent will not see your internal narration."
         ),
         "parameters": {

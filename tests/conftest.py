@@ -9,10 +9,15 @@ from taskgenie.org import current_org
 
 @pytest.fixture(autouse=True)
 def clean_agent_registry():
-    """Ensure current_org().agents is clean before and after each test."""
-    current_org().agents.clear()
+    """Each test starts with no agents, and leaves the default org's folders as
+    they were: one that set them (many do) had a later test's CEO working in
+    its workspace, and refused for the files it found there."""
+    org = current_org()
+    roots = org.scratch_root, org.workspace_root
+    org.agents.clear()
     yield
-    current_org().agents.clear()
+    org.agents.clear()
+    org.scratch_root, org.workspace_root = roots
 
 
 @pytest.fixture

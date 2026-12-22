@@ -233,6 +233,13 @@ CUT_OFF_NUDGE = (
 )
 
 
+# Before what a `complete` would have been refused for (mail it hasn't read,
+# work still going on), when an agent ends its task in prose instead.
+UNFINISHED_PREFIX = (
+    "Your last reply called no tool, which ends your task with that text as your "
+    "report. Not yet: "
+)
+
 # What the harness itself says as a `user` message: never the agent's
 # instruction (compaction keeps the latest instruction pinned).
 HARNESS_NUDGES = frozenset({NO_TOOL_CALL_NUDGE, CUT_OFF_NUDGE})
