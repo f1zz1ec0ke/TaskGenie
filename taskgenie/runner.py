@@ -356,7 +356,7 @@ async def reset_team(session: Session, ceo: Agent) -> int:
     # (Its unread results from a resumed team too: kept, the CEO's fact
     # sheet listed the disbanded team's tasks as unread, for good.)
     ceo._restored_results = {}
-    ceo._delivered_handles = set()
+    ceo._read_results = {}
     ceo.messages.append(
         {
             "role": "user",

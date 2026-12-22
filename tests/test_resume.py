@@ -218,6 +218,79 @@ async def test_unread_results_survive_snapshot_and_stale_handles_explain() -> No
     print("[unread_results_survive_snapshot_and_stale_handles_explain] OK")
 
 
+def _restarted(agent_id: str) -> Agent:
+    """Every agent saved, and loaded again as a new process would."""
+    saved = json.dumps({a.id: a.to_dict() for a in current_org().agents.values()})
+    Agent.bulk_load(json.loads(saved))
+    return current_org().agents[agent_id]
+
+
+async def test_a_result_waits_through_any_number_of_restarts() -> None:
+    """A result counted as read once a wait for it began, not when it was
+    handed over. Waiting for two, with the first one in, a lead was told
+    after a second restart to assign it again: the finished work was lost."""
+    restore = install(ScriptLLM({}))
+    try:
+        boss, kid = make_pair()
+
+        async def finished() -> RunResult:
+            return RunResult(kind="done", report="part A, all of it")
+
+        boss.task_assignments["h-a"] = asyncio.create_task(finished())
+        boss.task_targets.update({"h-a": kid.id, "h-b": kid.id})
+        other: asyncio.Task[Any] | None = None
+        for _restart in range(3):
+            # (B goes on after each restart: runner.reattach_paused_runs.)
+            other = asyncio.create_task(forever())
+            boss.task_assignments["h-b"] = other
+            wait = asyncio.create_task(boss._tool_await_results(["h-a", "h-b"]))
+            await wait_for(lambda b=boss: b.waiting_on)
+            boss = _restarted(boss.id)
+            for t in (wait, other):
+                t.cancel()
+            await asyncio.gather(wait, other, return_exceptions=True)
+        res = await boss._tool_await_results(["h-a"])
+        assert res["h-a"]["report"] == "part A, all of it", res
+    finally:
+        restore()
+    print("[a_result_waits_through_any_number_of_restarts] OK")
+
+
+async def test_a_result_read_before_a_restart_isnt_lost_work() -> None:
+    """Awaited again after a restart, a result it had read was "no longer
+    live: `assign` it again"; and its fact sheet forgot where the reports
+    are."""
+    restore = install(ScriptLLM({}))
+    try:
+        boss, kid = make_pair()
+
+        async def ended(kind: Any) -> RunResult:
+            return RunResult(kind=kind, report="the numbers", reason="no key")
+
+        for h, kind in (("h-done", "done"), ("h-stuck", "blocked")):
+            boss.task_assignments[h] = asyncio.create_task(ended(kind))
+            boss.task_targets[h] = kid.id
+        first = await boss._tool_await_results(["h-done", "h-stuck"])
+        assert first["h-done"]["report"] == "the numbers", first
+
+        boss = _restarted(boss.id)
+        assert f"h-done -> reports/h-done-{kid.name}.md" in boss._compaction_facts()
+        res = await boss._tool_await_results(["h-done", "h-stuck"])
+        done, stuck = res["h-done"], res["h-stuck"]
+        assert (done["status"], stuck["status"]) == ("done", "blocked"), res
+        assert done["report_saved"] == first["h-done"]["report_saved"], res
+        for told in (done, stuck):
+            assert "don't assign it again" in told["message"], told
+        assert "report_saved" not in stuck, stuck
+        # (And after another one.)
+        boss = _restarted(boss.id)
+        res = await boss._tool_await_results(["h-done"])
+        assert res["h-done"]["report_saved"] == done["report_saved"], res
+    finally:
+        restore()
+    print("[a_result_read_before_a_restart_isnt_lost_work] OK")
+
+
 async def test_a_replayed_turn_says_who_was_interrupted() -> None:
     restore = install(ScriptLLM({}))
     try:
@@ -500,6 +573,8 @@ async def test_a_stop_during_the_answers_save_keeps_it(tmp_path: Path) -> None:
 
 async def _async_tests(root: Path) -> None:
     await test_unread_results_survive_snapshot_and_stale_handles_explain()
+    await test_a_result_waits_through_any_number_of_restarts()
+    await test_a_result_read_before_a_restart_isnt_lost_work()
     await test_a_replayed_turn_says_who_was_interrupted()
     await test_resume_reads_in_a_thread_once(root / "resume-reads-in")
     await test_a_cancelled_resume_gives_its_lock_back(root / "a-cancelled-resume")

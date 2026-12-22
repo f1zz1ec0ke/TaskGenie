@@ -620,11 +620,13 @@ class Agent:
         # RunResult. Each result carries only the new ones, so a child
         # re-assigned several times doesn't re-deliver old suggestions.
         self._follow_ups_delivered: int = 0
-        # Task handles whose result has been returned via await_results.
-        # Results of finished-but-unread handles are persisted in
-        # `to_dict` so an interrupted session doesn't lose them.
-        self._delivered_handles: set[str] = set()
-        # Undelivered results restored from a snapshot, keyed by handle.
+        # What became of each task it gave out (`task_targets`), across
+        # restarts: running (`task_assignments`), finished and unread
+        # (`_undelivered_results`, saved), read (here, saved: handle ->
+        # {"status": ..., "report": its file in scratch}), or none of these:
+        # it stopped with the process it ran in.
+        self._read_results: dict[str, dict[str, str]] = {}
+        # The unread ones of an earlier process.
         self._restored_results: dict[str, dict[str, Any]] = {}
         # Messages from the user (web UI) waiting to be delivered: appended
         # to `messages` at the start of this agent's next turn.
@@ -682,6 +684,7 @@ class Agent:
             "cached_tokens": self.cached_tokens,
             "task_targets": dict(self.task_targets),
             "pending_results": self._undelivered_results(),
+            "read_results": dict(self._read_results),
             "inbox": list(self.inbox),
             "files_touched": dict(self.files_touched),
             "deliverables": self.deliverables.to_dict() if self.deliverables else None,
@@ -708,10 +711,10 @@ class Agent:
         out = {
             h: p
             for h, p in self._restored_results.items()
-            if h not in self._delivered_handles
+            if h not in self._read_results
         }
         for h, t in self.task_assignments.items():
-            if h in self._delivered_handles or not t.done() or t.cancelled():
+            if h in self._read_results or not t.done() or t.cancelled():
                 continue
             exc = t.exception()
             if exc is not None:
@@ -754,7 +757,7 @@ class Agent:
         # (Older sessions didn't save handles or unread results.)
         agent.task_targets = dict(d.get("task_targets", {}) or {})
         agent._restored_results = dict(d.get("pending_results", {}) or {})
-        agent._delivered_handles = set()
+        agent._read_results = dict(d.get("read_results", {}) or {})
         agent._usage_anchor = None
         # Sent before this process started: before every mail_mark() here.
         agent.inbox = [
@@ -901,7 +904,7 @@ class Agent:
             self.status,
             len(self.children),
             len(self.task_targets),
-            len(self._delivered_handles),
+            len(self._read_results),
             sum(1 for t in self.task_assignments.values() if t.done()),
             len(self.inbox),
             len(self.follow_ups),
@@ -921,8 +924,6 @@ class Agent:
         self.side_tasks: set[asyncio.Task[Any]] = set()  # reply runs
         # Workspace files this run (assignment) wrote: in its result.
         self._run_files: set[str] = set()
-        # Handle -> the file in scratch its report was saved to.
-        self._reports_saved: dict[str, str] = {}
         # The run whose report was refused for naming missing files (see
         # _missing_files_refusal).
         self._missing_refused_in: asyncio.Task[Any] | None = None
@@ -1768,11 +1769,10 @@ class Agent:
                 f"Your `deliverables`, {done} of {total} done: "
                 + self.deliverables.brief()
             )
-        if self._reports_saved:
-            recent = list(self._reports_saved.items())[-20:]
+        if saved := [(h, r["report"]) for h, r in self._read_results.items() if r["report"]]:
             lines.append(
                 "Reports you received, saved in your scratch (`read_file`): "
-                + ", ".join(f"{h} -> {rel}" for h, rel in recent)
+                + ", ".join(f"{h} -> {rel}" for h, rel in saved[-20:])
             )
         for where in ("workspace", "scratch"):
             paths = sorted(p for p, w in self.files_touched.items() if w == where)
@@ -3598,7 +3598,6 @@ class Agent:
             t = self.task_assignments.get(h)
             if t is None:
                 results[h] = self._result_for_missing_handle(h)
-                self._delivered_handles.add(h)
             else:
                 live[h] = t
         mail = self._mail_waiter()
@@ -3656,7 +3655,6 @@ class Agent:
                     if isinstance(r, RunResult)
                     else {"status": "done", "report": str(r)}
                 )
-            self._delivered_handles.add(h)
             self._task_ended(h, t)  # (its callback may not have run yet)
         for h, payload in results.items():
             items = self.deliverables.of_task(h)
@@ -3665,7 +3663,17 @@ class Agent:
                     **payload,
                     "deliverables": [self.deliverables.line(i) for i in items],
                 }
-        await self._save_reports(results)
+        reports = await self._save_reports(results)
+        # Read only now that it's handed over: counted as read when the wait
+        # began, a result was in no save any more, and gone if the process
+        # ended before the wait did.
+        for h, payload in results.items():
+            ended = h in live or h in self._restored_results
+            if ended and payload["status"] != "still_running":
+                self._read_results[h] = {
+                    "status": payload["status"],
+                    "report": reports.get(h, ""),
+                }
         if holding and not mail.is_set():
             names = ", ".join(a.name for a in holding)
             results["_note"] = {
@@ -3689,11 +3697,11 @@ class Agent:
             }
         return results
 
-    async def _save_reports(self, results: dict[str, dict[str, Any]]) -> None:
+    async def _save_reports(self, results: dict[str, dict[str, Any]]) -> dict[str, str]:
         """Keep each finished report in this agent's scratch (reports/), and
         say where: after a compaction the handle -- and the report -- were
         gone from the history, and a lead had its worker write a long report
-        again from scratch."""
+        again from scratch. Returns handle -> file."""
         todo = []
         for h, payload in results.items():
             if payload.get("status") != "done" or not payload.get("report"):
@@ -3710,13 +3718,13 @@ class Agent:
             )
             todo.append((h, rel, text))
         if not todo or not self.scratch_dir:
-            return
+            return {}
         from taskgenie.tools.work import _make_parents, _safe_path, _write_text_safe
 
         base = Path(self.scratch_dir)
 
-        def write() -> list[str]:
-            done = []
+        def write() -> dict[str, str]:
+            done = {}
             for h, rel, text in todo:
                 try:
                     p = _safe_path(str(base), rel)
@@ -3724,24 +3732,38 @@ class Agent:
                     _write_text_safe(p, base, text, "overwrite")
                 except (OSError, ValueError):
                     continue
-                done.append(h)
+                done[h] = rel
             return done
 
-        for h in await asyncio.to_thread(write):
-            rel = next(r for k, r, _ in todo if k == h)
+        saved = await asyncio.to_thread(write)
+        for h, rel in saved.items():
             results[h]["report_saved"] = f"{rel} (in your scratch: `read_file`)"
-            self._reports_saved[h] = rel
+        return saved
 
     def _result_for_missing_handle(self, handle: str) -> dict[str, Any]:
-        """Payload for a handle with no live task in this process: either a
-        result persisted before an interruption, or a handle whose task was
-        lost when the session stopped (task objects don't survive a
-        restart). The latter gets an actionable message instead of a bare
+        """Payload for a handle with no live task in this process: a result
+        saved before a restart, one that was read before it, or a handle whose
+        task was lost when the session stopped (task objects don't survive a
+        restart). The last gets an actionable message instead of a bare
         'unknown task_handle', since the parent's own history still
         references it."""
         restored = self._restored_results.get(handle)
         if restored is not None:
             return restored
+        if read := self._read_results.get(handle):
+            where = (
+                {"report_saved": f"{read['report']} (in your scratch: `read_file`)"}
+                if read["report"]
+                else {}
+            )
+            return {
+                "status": read["status"],
+                **where,
+                "message": (
+                    "You were given this result already, before the session was "
+                    "restarted. The task has ended: don't assign it again to see it."
+                ),
+            }
         target_id = self.task_targets.get(handle)
         if target_id is None:
             return {"status": "error", "error": "unknown task_handle"}
@@ -3753,12 +3775,24 @@ class Agent:
             "error": (
                 f"task_handle {handle} is no longer live: the session was "
                 f"interrupted after it was assigned. {name} is now '{status}' "
-                "with its history intact; `assign` it again to continue."
+                "with its history intact; `assign` it again to continue. (Unless you "
+                "had its result before: reports are in your scratch, `reports/`.)"
             ),
         }
 
     def _tool_review(self, task_handle: str, accepted: bool, feedback: str) -> str:
-        target_id = self.task_targets.get(task_handle, "?")
+        target_id = self.task_targets.get(task_handle)
+        if target_id is None:
+            given = ", ".join(
+                f"{h} ({a.name})"
+                for h, aid in list(self.task_targets.items())[-10:]
+                if (a := self.org.agents.get(aid)) is not None
+            )
+            return (
+                f"[error] Nothing was reviewed: you gave out no task {task_handle!r}. "
+                "`review` takes the task_handle `assign` returned"
+                + (f"; your latest: {given}." if given else ".")
+            )
         self._emit(
             "review",
             task_handle=task_handle,
@@ -3844,7 +3878,13 @@ class Agent:
         self.files_touched = {}
         self._items_changed(self.deliverables.end(f"{self.name} got a new charter"))
         self._works_on = None
-        self._reports_saved = {}
+        # (What was assigned under it and still runs is stopped below.)
+        self.task_assignments = {
+            h: t for h, t in self.task_assignments.items() if not t.done()
+        }
+        self.task_targets = {h: self.task_targets[h] for h in self.task_assignments}
+        self._restored_results = {}
+        self._read_results = {}
         self.blocker_reason = self.blocker_needs = ""
         self.current_task = self.last_said = ""
         self.last_tool = None

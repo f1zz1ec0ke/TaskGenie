@@ -59,7 +59,7 @@ async def test_await_results_wakes_for_mail_and_resumes() -> None:
             and result["h1"]["agent_name"] == "Eng"
         )
         assert result["_note"]["status"] == "woken" and ceo.waiting_on == []
-        assert "h1" not in ceo._delivered_handles
+        assert "h1" not in ceo._read_results
 
         ceo._deliver_mail()
         assert ceo.messages[-1]["content"] == (

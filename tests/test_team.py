@@ -20,8 +20,18 @@ from taskgenie.agent import Agent
 from taskgenie.config import CONFIG
 from taskgenie.events import BUS, Event
 from taskgenie.org import current_org
+from taskgenie.result import RunResult
 from tests.fakes import ScriptLLM, reply
-from tests.helpers import dangling, forever, install, make_pair, make_team, new_ceo, tc
+from tests.helpers import (
+    BusRecorder,
+    dangling,
+    forever,
+    install,
+    make_pair,
+    make_team,
+    new_ceo,
+    tc,
+)
 
 # -- hiring -------------------------------------------------------------------------
 
@@ -232,6 +242,60 @@ async def test_rehire_refuses_running_child_and_resets_state() -> None:
     print("[rehire_refuses_running_child_and_resets_state] OK")
 
 
+async def test_a_rehired_lead_has_none_of_its_old_tasks() -> None:
+    """Results of work given out under the old charter counted as unread
+    under the new one: its fact sheet told it to await them."""
+    restore = install(ScriptLLM({}))
+    try:
+        ceo, mgr, dev = make_team()
+
+        async def finished() -> RunResult:
+            return RunResult(kind="done", report="old work")
+
+        for h in ("h-read", "h-unread"):
+            mgr.task_assignments[h] = asyncio.create_task(finished())
+            mgr.task_targets[h] = dev.id
+        mgr._restored_results = {"h-before": {"status": "done", "report": "older"}}
+        mgr.task_targets["h-before"] = dev.id
+        await mgr._tool_await_results(["h-read"])
+        running = asyncio.create_task(forever())
+        mgr.task_assignments["h-running"] = running
+        mgr.task_targets["h-running"] = dev.id
+        await asyncio.sleep(0)
+        assert set(mgr._undelivered_results()) == {"h-unread", "h-before"}
+
+        assert "Rehired" in ceo._tool_rehire(mgr.id, "You are Eng, on other work")
+        await asyncio.gather(running, return_exceptions=True)
+        assert running.cancelled()
+        saved = mgr.to_dict()
+        assert saved["pending_results"] == {} and saved["read_results"] == {}
+        # (The one that was still running is known until it has stopped.)
+        assert set(saved["task_targets"]) == {"h-running"}, saved["task_targets"]
+    finally:
+        restore()
+    print("[a_rehired_lead_has_none_of_its_old_tasks] OK")
+
+
+def test_only_a_task_that_was_given_out_is_reviewed() -> None:
+    """A handle nobody gave out (a typo, an agent's id) was "ACCEPTED"."""
+    from taskgenie.check import classify
+
+    bus = BusRecorder()
+    try:
+        _ceo, mgr, dev = make_team()
+        mgr.task_targets["task-1"] = dev.id
+        said = mgr._tool_review("task-nope", True, "good")
+        assert said.startswith("[error] Nothing was reviewed"), said
+        assert "task-1 (Dev)" in said, said
+        assert classify(said) == "review_unknown_task"
+        assert not [e for e in bus.events() if e.kind == "review"]
+        assert "ACCEPTED" in mgr._tool_review("task-1", True, "good")
+        assert len([e for e in bus.events() if e.kind == "review"]) == 1
+    finally:
+        bus.close()
+    print("[only_a_task_that_was_given_out_is_reviewed] OK")
+
+
 def test_a_fired_agent_isnt_rehired() -> None:
     restore = install(ScriptLLM({}))
     try:
@@ -266,12 +330,12 @@ async def test_reply_runs_and_rehires_leave_nothing_behind() -> None:
     from taskgenie.runner import reset_team
 
     ceo._restored_results = {"task-x": {"status": "done"}}
-    ceo._delivered_handles = {"task-y"}
+    ceo._read_results = {"task-y": {"status": "done", "report": ""}}
     fake = SimpleNamespace(
         data=SimpleNamespace(retired_tokens=0), mark_reset=lambda _n: None
     )
     await reset_team(fake, ceo)  # type: ignore[arg-type]
-    assert ceo._restored_results == {} and ceo._delivered_handles == set()
+    assert ceo._restored_results == {} and ceo._read_results == {}
     print("[reply_runs_and_rehires_leave_nothing_behind] OK")
 
 
@@ -342,6 +406,7 @@ def test_check_status_stays_small_for_a_big_org() -> None:
 async def _async_tests(root: Path) -> None:
     await test_one_agent_never_runs_twice()
     await test_rehire_refuses_running_child_and_resets_state()
+    await test_a_rehired_lead_has_none_of_its_old_tasks()
     await test_reply_runs_and_rehires_leave_nothing_behind()
     await test_tool_fire_emits_state_event(root / "tool-fire-emits")
 
@@ -356,6 +421,7 @@ def main() -> int:
     test_agent_ids_never_collide()
     test_the_agent_limit()
     test_a_fired_agent_isnt_rehired()
+    test_only_a_task_that_was_given_out_is_reviewed()
     test_check_status_stays_small_for_a_big_org()
     print("All team tests passed.")
     return 0
