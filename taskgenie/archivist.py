@@ -69,7 +69,7 @@ from taskgenie.context import (
     dumped_part_bytes,
 )
 from taskgenie.images import part_text
-from taskgenie.llm import LLM, is_context_length_error
+from taskgenie.llm import LLM, WaitCallback, is_context_length_error
 from taskgenie.prompts import (
     DATE_NOTE_PREFIX,
     HARNESS_NUDGES,
@@ -106,6 +106,19 @@ SELF_COMPACTION_MARKER = "[Context compaction]"
 # The agent's own model call: its history (plus the instruction) in, the
 # reply out. Sends the agent's tools so the request matches its cache.
 InContextChat = Callable[[list[dict[str, Any]]], Awaitable[dict[str, Any]]]
+
+# Makes a model call that says when it waits (`LLM.chat`'s on_wait).
+InLine = Callable[
+    [Callable[[WaitCallback | None], Awaitable[dict[str, Any]]]],
+    Awaitable[dict[str, Any]],
+]
+
+
+async def _straight(
+    call: Callable[[WaitCallback | None], Awaitable[dict[str, Any]]],
+) -> dict[str, Any]:
+    return await call(None)
+
 
 ARCHIVIST_SYSTEM_PROMPT = (
     "You are an Archivist. An agent's context window is filling up, so you "
@@ -601,6 +614,7 @@ async def _summary_by_archivist(
     plan: _Plan,
     agent_id: str | None,
     calls: list[dict[str, Any]] | None = None,
+    in_line: InLine = _straight,
 ) -> str:
     """The Archivist (its own prompt, no tools) summarises the middle band
     from a transcript. Reads the band afresh: nothing comes from a cache.
@@ -619,24 +633,27 @@ async def _summary_by_archivist(
         # being compacted can't continue until this returns), capped by
         # max_concurrent_system_llm. The caller holds no slot here:
         # _maybe_compact runs BEFORE the agent's own LLM.chat.
-        response = await LLM.chat(
-            messages=[
-                {"role": "system", "content": ARCHIVIST_SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": f"{header}\n\n--- TRANSCRIPT ---\n{transcript}",
-                },
-            ],
-            tools=None,
-            lane="system",
-            agent_id=agent_id,
-            label=f"Archivist for {target_name}",
-            # Streamed (the pieces are dropped): the request timeout then
-            # applies between pieces, not to a whole summary of a huge
-            # history read cold.
-            on_delta=_discard,
-            # Its own cache: this prompt isn't the agent's.
-            conversation=f"{agent_id}/archivist" if agent_id else "archivist",
+        response = await in_line(
+            lambda on_wait: LLM.chat(
+                messages=[
+                    {"role": "system", "content": ARCHIVIST_SYSTEM_PROMPT},
+                    {
+                        "role": "user",
+                        "content": f"{header}\n\n--- TRANSCRIPT ---\n{transcript}",
+                    },
+                ],
+                tools=None,
+                lane="system",
+                agent_id=agent_id,
+                label=f"Archivist for {target_name}",
+                # Streamed (the pieces are dropped): the request timeout then
+                # applies between pieces, not to a whole summary of a huge
+                # history read cold.
+                on_delta=_discard,
+                # Its own cache: this prompt isn't the agent's.
+                conversation=f"{agent_id}/archivist" if agent_id else "archivist",
+                on_wait=on_wait,
+            )
         )
         if calls is not None:
             calls.append(response)  # counted by the caller (stats, the budget)
@@ -740,6 +757,7 @@ async def compact_messages(
     history_dir: str | None = None,
     number: int = 1,
     between_tasks: bool = False,
+    in_line: InLine = _straight,
 ) -> list[dict[str, Any]]:
     """Return a compacted copy of `messages`.
 
@@ -769,7 +787,8 @@ async def compact_messages(
 
     `history_dir` is where the replaced messages are kept (the agent's
     `number`th compaction: `_save_history`). `between_tasks`: a new task is
-    the reason, not a full window; the agent is told so.
+    the reason, not a full window; the agent is told so. `in_line` makes the
+    Archivist's call (`Agent._in_line`: held if the agent is paused).
     """
     if keep_recent is None:
         keep_recent = CONFIG.compact_keep_recent
@@ -801,7 +820,7 @@ async def compact_messages(
                 # window, uncached).
                 outcome["archivist_calls"] = calls
             summary = await _summary_by_archivist(
-                target_name, messages, plan, agent_id, calls
+                target_name, messages, plan, agent_id, calls, in_line
             )
     except (CompactionSkipped, CompactionTransientFailure):
         if spilled is None:

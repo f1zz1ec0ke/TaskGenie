@@ -1,7 +1,8 @@
-"""Pausing a session: every agent finishes the turn it's in -- its reply,
-its tool calls -- and holds at its next turn boundary; agents that start
-meanwhile hold at once. When nobody is mid-turn the session is saved and
-"paused": Resume goes on from there, and a Stop loses nothing in progress.
+"""Pausing a session: every agent finishes the reply it's writing and its tool
+calls, and holds at its next turn boundary; agents that start meanwhile hold
+at once (those in line for the model: tests/test_pause_in_line.py). When
+nobody is mid-turn the session is saved and "paused": Resume goes on from
+there, and a Stop loses nothing in progress.
 
 Standalone: `python -m tests.test_session_pause`. No model is used.
 """

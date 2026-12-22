@@ -386,6 +386,14 @@ def coalesce_user_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+WaitCallback = Callable[[bool], None]
+"""Hears whether a call only waits (True) or its request is out (False)."""
+
+
+def _unheard(waits: bool) -> None:
+    pass
+
+
 DeltaCallback = Callable[[dict[str, Any]], None]
 """Receives streaming deltas, one dict per piece:
   {"type": "reset"}                                -- (re)starting a request
@@ -863,12 +871,19 @@ class LMStudioClient:
         model_override: str | None = None,
         on_delta: DeltaCallback | None = None,
         conversation: str | None = None,
+        on_wait: WaitCallback | None = None,
     ) -> dict[str, Any]:
         """A chat request, with the retries it may need: `_chat` (transient
         errors), `_chat_with_pictures`, and here, a model found by asking the
         server that it has no more (another was loaded since): the one it
-        lists now, once."""
+        lists now, once.
+
+        `on_wait` hears when the call starts to wait (True: in line for a
+        slot, for a server that's down, before another try) and when its
+        request goes out (False). Cancelled while it waits, the server never
+        saw it."""
         seq = self.scheduler.new_seq()
+        on_wait = on_wait or _unheard
 
         async def send(model: str) -> dict[str, Any]:
             return await self._chat_with_pictures(
@@ -881,8 +896,10 @@ class LMStudioClient:
                 on_delta=on_delta,
                 conversation=conversation,
                 seq=seq,  # a retry keeps its place in line
+                on_wait=on_wait,
             )
 
+        on_wait(True)
         model = model_override or await self.model_name()
         try:
             return await send(model)
@@ -891,6 +908,7 @@ class LMStudioClient:
                 raise
             if self._model == model:  # (else another call has asked already)
                 self._model = None
+            on_wait(True)
             now = await self.model_name()
             if now == model:
                 raise
@@ -909,6 +927,7 @@ class LMStudioClient:
         on_delta: DeltaCallback | None,
         conversation: str | None,
         seq: int,
+        on_wait: WaitCallback,
     ) -> dict[str, Any]:
         """`_chat`, for a server that may not take pictures. A picture
         (view_image's) stays in an agent's history: if the server refused it,
@@ -934,6 +953,7 @@ class LMStudioClient:
                 on_delta=on_delta,
                 conversation=conversation,
                 seq=seq,
+                on_wait=on_wait,
             )
 
         try:
@@ -1068,6 +1088,7 @@ class LMStudioClient:
         conversation: str | None = None,
         seq: int | None = None,
         max_tokens: int | None = None,
+        on_wait: WaitCallback | None = None,
     ) -> dict[str, Any]:
         """Send a chat-completion request with retry-on-transient errors.
 
@@ -1137,6 +1158,7 @@ class LMStudioClient:
         queued = 0.0
         if seq is None:
             seq = self.scheduler.new_seq()
+        on_wait = on_wait or _unheard
         # Transient failures (the server restarting, reloading a model, out
         # of memory for a while) are retried for up to
         # TASKGENIE_LLM_RETRY_SECONDS: ending agents' runs on them would
@@ -1196,6 +1218,7 @@ class LMStudioClient:
             own_answer = self.endpoint.last_success
 
         while True:
+            on_wait(True)
             wait = self.endpoint.wait_for(probe)
             if wait:
                 if out_of_time(failed=False):
@@ -1214,6 +1237,7 @@ class LMStudioClient:
                         ticket.granted_at or ticket.enqueued_at
                     ) - ticket.enqueued_at
                     progress.clear()  # (this attempt's own, not the last one's)
+                    on_wait(False)
                     asked = time.perf_counter()
                     if stream:
                         assert on_delta is not None
@@ -1275,6 +1299,7 @@ class LMStudioClient:
                         delay = 2.0 ** min(rate_limited, 5)
                     delay = min(max(delay, 1.0), 60.0, max(0.0, rate_deadline - now))
                     logger.warning("rate limited: retrying in %.0fs", delay)
+                    on_wait(True)
                     await asyncio.sleep(delay)
                     continue
                 # The server answered with an error while others' calls went
@@ -1294,6 +1319,7 @@ class LMStudioClient:
                         raise
                     failed_at = time.monotonic()
                     logger.warning("LLM call failed (this request only): %s", e)
+                    on_wait(True)
                     await asyncio.sleep(min(2.0**alone, 8.0))
                     continue
                 failed_at = time.monotonic()

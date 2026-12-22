@@ -281,6 +281,12 @@ function ConnectionBanner() {
   const s = useStore();
   const outage = s.conn === "open" && s.sched?.outage;
   if (outage) {
+    // Nobody asks it while everyone holds: it may be back.
+    const on = runningSessions();
+    if (on.length && on.every((r) => r.hold === "paused" || r.hold === "jobs")) {
+      return html`<div class="banner warn" title=${outage.error || ""}>
+        The model server wasn't answering when the agents were paused (since ${fmtTime(outage.since)}). They ask it again when you resume.</div>`;
+    }
     return html`<div class="banner warn" title=${outage.error || ""}>
       The model server isn't answering (since ${fmtTime(outage.since)}). Agents wait and retry; nothing is lost.</div>`;
   }
@@ -1147,7 +1153,7 @@ function ChatStatus({ ceo, prompt }) {
     return html`<div class="chat-status you"><span class="queued-dot"></span>${holdText(live)}
       <button class="link small" onClick=${() => setHold(sid, false)}>Resume</button></div>`;
   }
-  const pause = live && html` <button class="link small" title="Every agent finishes the turn it's in, then holds: a safe stop" onClick=${() => setHold(sid, true)}>Pause</button>`;
+  const pause = live && html` <button class="link small" title="Replies being written and code running are finished; agents waiting for the model hold at once. A safe stop" onClick=${() => setHold(sid, true)}>Pause</button>`;
   if (prompt) return html`<div class="chat-status you"><span class="queued-dot"></span>Waiting for you${pause}</div>`;
   if (!ceo || !sessionRunning()) return null;
   const queued = queuePositions().get(ceo.id);
@@ -1961,7 +1967,7 @@ function SessionsView() {
           <div class="row gap">
             ${r.active
               ? html`<button class="btn small primary" onClick=${() => open(r.session_id)}>Open</button>
-                <button class="btn small" title=${held ? "Every agent goes on" : "Every agent finishes the turn it's in, then holds: a safe stop"}
+                <button class="btn small" title=${held ? "Every agent goes on" : "Replies being written and code running are finished; agents waiting for the model hold at once. A safe stop"}
                   onClick=${() => setHold(r.session_id, !held)}><${Icon} name=${held ? "play" : "pause"} />${held ? "Resume" : "Pause"}</button>
                 ${serve && html`<button class="btn small danger-ghost" onClick=${() => stop(r.session_id)}>Stop</button>`}`
               : html`<button class="btn small" onClick=${() => openReplay(r.session_id)}>Replay</button>`}

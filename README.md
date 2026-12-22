@@ -35,7 +35,7 @@ the hood.
 - **Web UI** -- Chat, live org chart, per-agent live generation (including the model's "thinking"), activity, history, files with who-wrote-what, stats, a Story Mode narrator in ten voices (or two taking turns, as a commentary duo), replay of past sessions. Works on a phone.
 - **Leads talk to each other** -- Any manager messages any other lead directly (a `directory` says who owns what): the CEO isn't everyone's relay.
 - **Steer any agent** -- Message an agent, pause it, or fire it (its manager is told).
-- **Pause a whole session** -- Every agent finishes the reply it's writing, then holds. Code it's running goes on ("Agents paused, 1 job still running": the model is free from here, and the result is saved with the agent, without a model call; a search is stopped, and made again after). It says "Paused" once all of it is done and saved. Resume goes on from there, and a Stop then loses nothing in progress. Paused, stopped and resumed (say, around an update), the session picks up in place: agents that were working carry on, those waiting on their team wait again, and nobody has to be woken or re-assigned.
+- **Pause a whole session** -- Replies being written are finished; agents in line for the model hold at once and get in line again on Resume, so a pause is quick with hundreds of them queued, and with the server down. Code that's running goes on ("Agents paused, 1 job still running": the model is free from here, and the result is saved with the agent, without a model call; a search is stopped, and made again after). It says "Paused" once all of it is done and saved. Resume goes on from there, and a Stop then loses nothing in progress. Paused, stopped and resumed (say, around an update), the session picks up in place: agents that were working carry on, those waiting on their team wait again, and nobody has to be woken or re-assigned.
 - **Blockers + questions** -- Agents `report_blocker` up the chain; only the CEO asks you (`ask_user`).
 - **MCP tools** -- Drop a `mcp.json` and workers get external tools automatically.
 
@@ -151,8 +151,9 @@ Prompts can be answered in the browser **or** typed in the terminal.
   slot), **Report**, **Sessions** (start / pause / resume / stop / replay
   with a timeline scrubber). The CEO names a session when it starts; the
   pencil next to the name (also at the top of the page) changes it. Pause
-  (also under the chat) lets every agent finish its turn, then holds the
-  session: the safe way to stop one (and to restart TaskGenie under it:
+  (also under the chat) lets every agent finish the reply it's writing and
+  the code it's running, then holds the session: the safe way to stop one
+  (to restart the model server, or TaskGenie, under it:
   Resume puts everyone back where they were).
 - With several sessions running, the header switches between them and
   flags any that needs you.

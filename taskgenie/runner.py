@@ -1967,7 +1967,9 @@ class SessionManager:
     async def pause(self, session_id: str) -> None:
         """Pause a session safely. Every agent finishes the turn it's in --
         the reply it's writing, the tool calls it made -- and holds at its
-        next turn boundary; agents hired meanwhile start held. The model is
+        next turn boundary; one whose model call is still waiting (in line,
+        for a server that's down) holds at once, and gets in line again when
+        the pause ends; agents hired meanwhile start held. The model is
         free once the last reply is in ("jobs": code may still run; its result
         goes into the agent's history, with no model call). When nobody
         is mid-turn the session is saved and "paused": `unpause` goes on
@@ -2001,9 +2003,12 @@ class SessionManager:
         if active.narrator is not None:
             active.narrator.hold(True)
         runner.notice(
-            "Pausing: every agent finishes the turn it's in, then holds. Resume to "
+            "Pausing: every agent finishes the reply it's writing, then holds; those "
+            "waiting for the model hold now, and get in line again after. Resume to "
             "go on; once it's paused, stopping loses nothing in progress."
         )
+        for agent in list(org.agents.values()):
+            agent.leave_line()
         self._notify("hold", active)
         active._hold_task = asyncio.get_running_loop().create_task(
             self._watch_hold(active, org, runner), name="hold"

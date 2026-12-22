@@ -9,6 +9,7 @@ import posixpath
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -29,7 +30,7 @@ from taskgenie.context import (
 from taskgenie.events import BUS, Event
 from taskgenie.images import ImageReply
 from taskgenie.live import LIVE
-from taskgenie.llm import LLM
+from taskgenie.llm import LLM, WaitCallback
 from taskgenie.llm import is_context_length_error as _is_context_length_error
 from taskgenie.org import Org, current_org
 from taskgenie.prompts import (
@@ -927,6 +928,13 @@ class Agent:
         # between tries (a compaction's too). Else a run that isn't settled()
         # is running a tool.
         self.at_model = False
+        # That call, whether it only waits so far, and whether a pause has
+        # just taken it out of the line (see _in_line).
+        self._call: asyncio.Future[dict[str, Any]] | None = None
+        self._waits = False
+        self._left_line = False
+        # How long it has held in all (not a compaction's time, say).
+        self._held_seconds = 0.0
         # Workspace files as this agent last saw them (read or wrote):
         # path -> (mtime, size). Not saved: after a resume the overwrite
         # warning errs on the side of warning, until it reads or writes the
@@ -1136,7 +1144,7 @@ class Agent:
             mode=mode,
             **why,
         )
-        start = time.perf_counter()
+        start, held = time.perf_counter(), self._held_seconds
         end_payload: dict[str, Any] = {
             "before_messages": before,
             "before_tokens": before_tokens,
@@ -1168,6 +1176,7 @@ class Agent:
                     history_dir=self.scratch_dir,
                     number=int(self.compaction_stats["count"]) + 1,
                     between_tasks=between_tasks,
+                    in_line=self._in_line,
                 )
                 end_payload["by"] = outcome_info.get("by", mode)
             except CompactionSkipped as e:
@@ -1237,7 +1246,9 @@ class Agent:
             self.at_model = False
             for call in outcome_info.get("archivist_calls", []):
                 self._count_archivist_call(call)
-            duration_ms = (time.perf_counter() - start) * 1000
+            # (Not a pause it held through before its request went out.)
+            held = self._held_seconds - held
+            duration_ms = (time.perf_counter() - start - held) * 1000
             end_payload["duration_ms"] = duration_ms
             # Tally for the parent-visible telemetry. duration_ms is
             # cumulative across every attempt (success/skipped/failed)
@@ -1550,21 +1561,73 @@ class Agent:
         show the reply as it's generated. `messages` defaults to the
         history; the tools, model and lane are always this agent's, so
         every request it makes shares one cacheable prefix."""
-        LIVE.begin(self.id, self.name)
+
+        async def ask(on_wait: WaitCallback | None) -> dict[str, Any]:
+            LIVE.begin(self.id, self.name)
+            try:
+                return await LLM.chat(
+                    self.messages if messages is None else messages,
+                    tools=self.tools,
+                    model_override=model_override,
+                    on_delta=self._on_live_delta,
+                    lane=lane_for_role(self.role_type),
+                    agent_id=self.id,
+                    label=label or self.name,
+                    on_wait=on_wait,
+                )
+            finally:
+                LIVE.end(self.id)
+
+        # (A turn's call: held, it's back at the turn boundary, and goes on
+        # with what came meanwhile. Not a compaction's: its history is being
+        # replaced as it was.)
+        return await self._in_line(ask, turn=messages is None)
+
+    async def _in_line(
+        self,
+        call: Callable[[WaitCallback | None], Awaitable[dict[str, Any]]],
+        *,
+        turn: bool = False,
+    ) -> dict[str, Any]:
+        """Make a model call. While it waits (in line for a slot, for a
+        server that's down), a pause takes it out of the line and holds the
+        agent here (`leave_line`): nothing was sent, so nothing is lost; the
+        call is made again once the pause ends. A session of hundreds of
+        agents was "pausing" until each had had its turn, and one whose
+        server was down until that came back."""
         before, self.at_model = self.at_model, True
         try:
-            return await LLM.chat(
-                self.messages if messages is None else messages,
-                tools=self.tools,
-                model_override=model_override,
-                on_delta=self._on_live_delta,
-                lane=lane_for_role(self.role_type),
-                agent_id=self.id,
-                label=label or self.name,
-            )
+            while True:
+                if self._holding_here():
+                    await self._hold()
+                    if turn:
+                        self._tell_date()
+                        self._deliver_mail()
+                self._waits = self._left_line = False
+                self._call = asyncio.ensure_future(call(self._on_wait))
+                try:
+                    return await self._call
+                except (asyncio.CancelledError, Exception):
+                    # (An error, if it gave up waiting at that very moment:
+                    # it tries again after the pause all the same.)
+                    me = asyncio.current_task()
+                    if not self._left_line or (me is not None and me.cancelling()):
+                        raise
+                finally:
+                    self._call = None
         finally:
             self.at_model = before
-            LIVE.end(self.id)
+
+    def _on_wait(self, waits: bool) -> None:
+        """The model client: the call waits now, or its request goes out."""
+        self._waits = waits
+        self.leave_line()
+
+    def leave_line(self) -> None:
+        """Paused, with a model call that's only waiting: it holds now."""
+        if self._waits and self._call is not None and self._holding_here():
+            self._waits, self._left_line = False, True
+            self._call.cancel()
 
     async def _compaction_chat(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         """The agent's own call for its compaction summary: its normal
@@ -2388,12 +2451,13 @@ class Agent:
         )
 
     def pause(self) -> None:
-        """Hold this agent at its next turn boundary. An agent blocked in
-        `await_results` keeps waiting for its team first; its subordinates
-        are not paused."""
+        """Hold this agent at its next turn boundary, or now if its model
+        call is still waiting. An agent blocked in `await_results` keeps
+        waiting for its team first; its subordinates are not paused."""
         if self.paused:
             return
         self.paused = True
+        self.leave_line()
         self._emit("control", action="pause")
 
     def resume(self) -> None:
@@ -2411,6 +2475,11 @@ class Agent:
         """The turn boundary: hold here while this agent, or its whole
         session, is paused (the turn it was in has finished: its reply, its
         tool calls), then deliver the mail that came meanwhile."""
+        await self._hold()
+        self._deliver_mail()
+
+    async def _hold(self) -> None:
+        """Wait here while it's paused, or its session is."""
         if self._holding_here():
             # Background jobs don't survive a pause (job_status says so).
             jobs.stop_agent(self.id, jobs.PAUSE_REASON)
@@ -2420,12 +2489,12 @@ class Agent:
             self._resume_event.clear()
             if not self._holding_here():  # resumed between the check and the clear
                 break
-            self._held = True
+            self._held, since = True, time.perf_counter()
             try:
                 await self._resume_event.wait()
             finally:
                 self._held = False
-        self._deliver_mail()
+                self._held_seconds += time.perf_counter() - since
 
     def release_hold(self) -> None:
         """Its session's pause has ended: go on, unless it's paused itself."""
@@ -2433,8 +2502,8 @@ class Agent:
             self._resume_event.set()
 
     def settled(self) -> bool:
-        """Nothing a session's pause must wait for: holding at a turn
-        boundary, waiting on others (await_results / wait_for_messages --
+        """Nothing a session's pause must wait for: holding (at a turn
+        boundary, or before its model call went out), waiting on others (await_results / wait_for_messages --
         it holds when the wait ends), or not running at all."""
         if self._held or self.waiting_on:
             return True
