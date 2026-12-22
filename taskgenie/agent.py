@@ -34,9 +34,11 @@ from taskgenie.llm import is_context_length_error as _is_context_length_error
 from taskgenie.org import Org, current_org
 from taskgenie.prompts import (
     CUT_OFF_NUDGE,
+    DATE_NOTE_PREFIX,
     NO_TOOL_CALL_NUDGE,
     UNFINISHED_PREFIX,
     manager_prompt,
+    today,
     worker_prompt,
 )
 from taskgenie.result import RunResult
@@ -661,6 +663,7 @@ class Agent:
             "follow_ups_delivered": self._follow_ups_delivered,
             "read_workspace_paths": sorted(self.read_workspace_paths),
             "compaction_floor": self._compaction_floor,
+            "told_date": self._told_date,
             "compaction_stats": dict(self.compaction_stats),
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
@@ -763,6 +766,8 @@ class Agent:
         # sessions don't immediately re-compact on the first turn after
         # restart.
         agent._compaction_floor = d.get("compaction_floor", len(agent.messages))
+        # (None, a session from before: told at its next turn.)
+        agent._told_date = d.get("told_date")
         # Restore compaction telemetry from the snapshot; default to a
         # zeroed-out shape so resumed sessions still track activity from
         # the new run (cumulative across resumes, like read_workspace_paths).
@@ -950,6 +955,11 @@ class Agent:
         self._team_waiting: asyncio.Event | None = None
         # Child id -> the wait of theirs await_results last reported.
         self._mail_waits_reported: dict[str, int] = {}
+        # The date it was last told (its system prompt has it): _tell_date.
+        self._told_date: str | None = today()
+        # Where in its history the task it was just given is, until its first
+        # turn: the finished work before it may be compacted (_maybe_compact).
+        self._new_task_at: int | None = None
         # Compactions that failed in a row, and the history length the next
         # attempt waits for (see _maybe_compact).
         self._compaction_failures = 0
@@ -984,9 +994,9 @@ class Agent:
         `await_results` -> `RunResult.to_tool_payload`) sees the same
         snapshot regardless of which exit branch fired.
         """
-        # Since this run (this assignment) began: a parent's rule "compacted
-        # 3+ times, split the work" is about this task, not the agent's
-        # whole life. (The saved stats stay cumulative.)
+        # Since this run (this assignment) began: the parent is reading about
+        # this task, not the agent's whole life. (The saved stats stay
+        # cumulative.)
         base = self._run_compaction_base
         stats = {k: v - base.get(k, 0) for k, v in self.compaction_stats.items()}
         return RunResult(
@@ -1013,6 +1023,30 @@ class Agent:
             return 0
         return prompt_tokens + count_tokens(self.messages[sent_len:])
 
+    def _tell_date(self) -> None:
+        """Tell the agent when the day has changed since it was last told: a
+        session goes on for days, and its system prompt has the first one's
+        date. (A message of its own: what's in the history stays as it is.)"""
+        now = today()
+        if now != self._told_date:
+            self._told_date = now
+            self.messages.append(
+                {"role": "user", "content": f"{DATE_NOTE_PREFIX}{now}.]"}
+            )
+
+    def _long_history_before(self, task_at: int | None) -> bool:
+        """Whether an agent just given a new task (at `task_at` in its
+        history) has enough history from before it to compact that first.
+        Carried along, it's read again with every step of the new task, and
+        compacted in the middle of it. What an earlier compaction left doesn't
+        count, or it would be compacted again with each task."""
+        limit = CONFIG.compact_between_tasks_tokens
+        if task_at is None or not limit or not CONFIG.compact_at_pct:
+            return False
+        limit = min(limit, CONFIG.ctx_window_tokens // 4)
+        start = max(2, self._compaction_floor)  # (after its prompt and first task)
+        return count_tokens(self.messages[start:task_at]) >= limit
+
     async def _maybe_compact(
         self, force: bool = False, *, after_cut_off: bool = False
     ) -> bool:
@@ -1029,6 +1063,10 @@ class Agent:
         limit (thinking in circles, likelier the longer the history), so a
         history over _CUT_OFF_COMPACT_AT_PCT of the window is compacted
         before it tries again.
+
+        An agent just given a new task (`_new_task_at`) compacts a long
+        history of its earlier ones before it starts
+        (`_long_history_before`), rather than in the middle of it.
 
         Returns True if compaction actually shrank the history.
 
@@ -1047,12 +1085,15 @@ class Agent:
                             -> DO NOT advance; retry on next threshold cross.
           - Success         -> advance floor to new len.
         """
+        new_task_at, self._new_task_at = self._new_task_at, None
+        between_tasks = False
         if not force:
             at_pct = CONFIG.compact_at_pct
             if after_cut_off:
                 # (Never above the usual mark; 0 still turns compaction off.)
                 at_pct = min(at_pct, _CUT_OFF_COMPACT_AT_PCT)
-            if not should_compact(
+            between_tasks = self._long_history_before(new_task_at)
+            if not between_tasks and not should_compact(
                 self.messages,
                 CONFIG.ctx_window_tokens,
                 at_pct,
@@ -1077,11 +1118,17 @@ class Agent:
         mode = "archivist" if force else "self"
         # (Tagged, to tell in the log whether these compactions helped.)
         why = {"after_cut_off": True} if after_cut_off else {}
+        keep_recent = CONFIG.compact_keep_recent
+        if between_tasks and new_task_at is not None:
+            why["between_tasks"] = True
+            # The new task and all that came after it, and the end of the last
+            # one: its report.
+            keep_recent += before - new_task_at - 1
         self._emit(
             "compaction_start",
             before_messages=before,
             before_tokens=before_tokens,
-            keep_recent=CONFIG.compact_keep_recent,
+            keep_recent=keep_recent,
             mode=mode,
             **why,
         )
@@ -1105,12 +1152,17 @@ class Agent:
                 new_messages = await compact_messages(
                     self.name,
                     self.messages,
+                    keep_recent=keep_recent,
                     agent_id=self.id,
                     in_context=None if force else self._compaction_chat,
                     facts=self._compaction_facts(),
                     outcome=outcome_info,
                     # Only after an overflow: big recent results go to scratch.
                     spill_dir=self.scratch_dir if force else None,
+                    # What it replaces is kept there, in files.
+                    history_dir=self.scratch_dir,
+                    number=int(self.compaction_stats["count"]) + 1,
+                    between_tasks=between_tasks,
                 )
                 end_payload["by"] = outcome_info.get("by", mode)
             except CompactionSkipped as e:
@@ -1297,6 +1349,10 @@ class Agent:
         self._run_compaction_base = dict(self.compaction_stats)
         files_before, self._run_files = self._run_files, set()
         self.messages.append({"role": "user", "content": task})
+        # (Not a message to answer, nor the answer or help it was waiting for:
+        # with those it goes on with what it was doing.)
+        between_tasks = not answering and before[0] != "blocked"
+        self._new_task_at = len(self.messages) - 1 if between_tasks else None
         self.current_task = task
         if not answering:
             # What stopped it before has been dealt with: kept, a resumed
@@ -2440,6 +2496,7 @@ class Agent:
             # Turn boundary: hold here while paused from the web UI, then
             # deliver any messages the user queued for this agent.
             await self._checkpoint()
+            self._tell_date()
 
             # Pre-call compaction: if we're approaching the context
             # window, summarise older messages via the Archivist BEFORE
@@ -3397,6 +3454,7 @@ class Agent:
         self._compaction_floor = 0
         self._compaction_failures = 0
         self._compaction_retry_at = 0
+        self._told_date = today()
         self._usage_anchor = None
         # Files the old charter read or wrote: kept, the new one could
         # overwrite a version it has never seen, and its fact sheet named

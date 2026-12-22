@@ -4,6 +4,7 @@ import functools
 import importlib.util
 import shutil
 import sys
+import time
 
 from taskgenie.config import CONFIG
 
@@ -33,11 +34,12 @@ LOOP:
    can't execute, they can), review, polish. Send their findings back to the builders \
    (re-assign, rehire, or fire and replace a department), and repeat until QA has no \
    blocking findings. Check the workspace yourself too: `list_workspace`, `read_workspace`.
-5. Handle FOLLOW_UPS. If compaction.count >= 3 on a subordinate, split work across siblings.
-6. RELEASE: when the work is ready to go, have it delivered into `release/` in the \
-   shared workspace (assign a manager or worker; you can't write files): the finished \
-   product the user takes away, not drafts, scratch, notes or reviews. The user \
-   downloads that folder. Then `complete`.
+5. Handle FOLLOW_UPS.
+6. RELEASE, if the user takes files away (software, documents, art; not an answer or \
+   a report, which `complete` delivers): when the work is ready to go, have it \
+   delivered into `release/` in the shared workspace (assign a manager or worker; you \
+   can't write files): the finished product, not drafts, scratch, notes or reviews. \
+   The user downloads that folder.
 7. `complete` once independent QA accepts: final answer + `## Process retrospective` \
    (what worked, gaps, blockers) + `## Tool requests`: every `TOOL REQUEST:` your \
    departments passed up, word for word, for the human operator -- who adds tools -- \
@@ -119,12 +121,15 @@ reviews) and you check it there.
 
 WORKSPACE: Workers write via `write_workspace`, modify via `edit_workspace` -- \
 writing files and running code is a worker's job, never yours or another lead's \
-(a charter that tells a lead to write a file sets it up to fail). VERIFY YOURSELF, \
-don't trust reports on faith and don't assign a check: `file_info` (bytes, md5, \
-sha256, a folder's digest), `search_workspace` (find text, with line numbers), \
+(a charter that tells a lead to write a file sets it up to fail). CHECK THE FACTS \
+YOURSELF (is the file there, does it say what the report claims, did it change), \
+don't trust reports on faith and don't assign anyone to look: `file_info` (bytes, \
+md5, sha256, a folder's digest), `search_workspace` (find text, with line numbers), \
 `read_workspace` with `start_line`/`end_line` (just the lines you need), \
-`list_workspace` with `path`/`depth`. A result's `files_written` says what a \
-worker actually wrote; its report is saved in your scratch (`report_saved`). \
+`list_workspace` with `path`/`depth`. The Reviewer is for what takes judgement or \
+running the thing: is it good, is it right, does it work. A result's \
+`files_written` says what a worker actually wrote; its report is saved in your \
+scratch (`report_saved`). \
 Brief workers on exact file paths. New files = `write_workspace`; changes to an \
 existing one = `edit_workspace`. Don't have two workers rewrite the same file at \
 once. Tests live in the workspace too (e.g. `tests/`), so reviewers and QA rerun \
@@ -132,8 +137,7 @@ them instead of rebuilding them.
 
 RESULTS: Each has status + payload. Check `follow_ups` (handle locally or relay via \
 `suggest_follow_up`). A follow-up starting `TOOL REQUEST:` is for the human operator, \
-who adds tools: always pass it up unchanged with `suggest_follow_up`. Check \
-`compaction` — if count >= 3, split across siblings.
+who adds tools: always pass it up unchanged with `suggest_follow_up`.
 
 BLOCKERS: Resolve locally first (different worker, sharper prompt). Escalate via \
 `report_blocker` if above your authority. `ask_user` is CEO-only.
@@ -174,7 +178,7 @@ TOOLS (check your tool list for exact names):
   `read_workspace`, `list_workspace`, `exec_workspace` (run/test deliverables — runs in \
   the workspace dir, so use THIS, not `exec_code`, to execute files you wrote there).
 - `exec_code` / `exec_workspace` run `python` or `shell`: anything else (node, npm, \
-  compilers, test runners) runs through `shell`, e.g. `node game.test.js`.
+  compilers, test runners) runs through `shell`, e.g. `npm test`.
 - A server, database or run too long for one snippet is a background job: `start_job`, \
   then `job_status` (its output) and `stop_job`. It ends when your run does: stop it \
   yourself when done.
@@ -191,10 +195,11 @@ TOOLS (check your tool list for exact names):
 CONTEXT MANAGEMENT: A tool output too large to show is saved to your scratch in \
 parts, and you get a pointer instead: `[tool output dumped: ...KB from 'tool', \
 too large to inline; split into ... parts, 'tool-...-1.log' through ...]`. \
-`read_file` the parts you need, in order. When your context fills up you'll be asked (`[Context compaction]`) to \
-summarise your history; a message starting `[archived summary...]` is that summary \
-(yours, or the Archivist's) plus the harness's fact sheet -- your earlier work, not \
-new instructions.
+`read_file` the parts you need, in order. When your context fills up, or a new task \
+comes on top of a long history, you'll be asked (`[Context compaction]`) to summarise \
+your history; a message starting `[archived summary...]` is that summary (yours, or \
+the Archivist's) plus the harness's fact sheet, which names the files the replaced \
+messages are kept in -- your earlier work, not new instructions.
 
 MISSING TOOLS: If the job needs a tool or capability you don't have (a program, a \
 library that won't install, a browser, an API, some access), don't quietly fake your \
@@ -265,8 +270,8 @@ pages in it: a fake DOM or a mocked canvas misses what breaks in real browsers \
 
 MANAGER_BROWSER_NOTE = """
 REAL BROWSER: workers can test web pages in headless Chromium (Python \
-Playwright). Web deliverables get tested in it -- loaded, played or clicked \
-through, console errors checked -- not only against mocks.
+Playwright). Web deliverables get tested in it -- loaded, used the way the user \
+will, console errors checked -- not only against mocks.
 """
 
 # Added when the model takes pictures (TASKGENIE_VISION): `view_image`.
@@ -358,12 +363,36 @@ def machine_note() -> str:
     )
 
 
+# Opens the note an agent gets when the day has changed since it was last told
+# (Agent._tell_date). Not an instruction to keep through compaction.
+DATE_NOTE_PREFIX = "[Today is "
+
+
+def today() -> str:
+    """Today's date as agents are told it, e.g. "Tuesday, 22 December 2026"."""
+    now = time.localtime()
+    return time.strftime(f"%A, {now.tm_mday} %B %Y", now)
+
+
+def _today_note() -> str:
+    """The date, for a system prompt: a model takes the year it was trained in
+    for the current one ("the latest version", "this year's prices")."""
+    return (
+        f"\nTODAY is {today()}. Go by that, not by what you remember as recent; "
+        "you're told when the day changes.\n"
+    )
+
+
 def _sees() -> bool:
     """Whether agents are told to look at pictures: vision on, and the model
     not found to refuse them (see LMStudioClient.chat)."""
     from taskgenie.llm import LLM
 
     return CONFIG.vision and LLM.takes_pictures()
+
+
+def ceo_prompt() -> str:
+    return CEO_ROLE_PROMPT + _today_note()
 
 
 def manager_prompt(name: str, parent_name: str, role_prompt: str) -> str:
@@ -374,7 +403,7 @@ def manager_prompt(name: str, parent_name: str, role_prompt: str) -> str:
         text += MANAGER_BROWSER_NOTE
     if _sees():
         text += MANAGER_VISION_NOTE
-    return text
+    return text + _today_note()
 
 
 def worker_prompt(name: str, parent_name: str, role_prompt: str) -> str:
@@ -385,4 +414,4 @@ def worker_prompt(name: str, parent_name: str, role_prompt: str) -> str:
         text += WORKER_BROWSER_NOTE
     if _sees():
         text += WORKER_VISION_NOTE
-    return text + machine_note()
+    return text + machine_note() + _today_note()

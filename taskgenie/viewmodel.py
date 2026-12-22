@@ -813,7 +813,8 @@ class ViewModel:
         before = data.get("before_messages", 0)
         tokens = data.get("before_tokens", 0)
         if data.get("mode") == "self":
-            doing = f"summarising its own context: {before} messages"
+            when = " before its new task" if data.get("between_tasks") else ""
+            doing = f"summarising its own context{when}: {before} messages"
         else:
             doing = f"archivist compacting {before} messages"
         self._activity(view, "compaction", f"{doing} (~{tokens:,} tokens)", event.ts)

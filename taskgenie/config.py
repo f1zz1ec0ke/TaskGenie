@@ -168,6 +168,13 @@ class Config:
     ctx_window_tokens: int = _env_int("TASKGENIE_CTX_WINDOW", 128000)
     compact_at_pct: float = _env_float("TASKGENIE_COMPACT_AT_PCT", 0.8)
     compact_keep_recent: int = _env_int("TASKGENIE_COMPACT_KEEP_RECENT", 3)
+    # An agent given a new task with this many tokens of history from its
+    # earlier ones (or a quarter of the window, if that's less) compacts it
+    # before it starts, instead of carrying it until the window fills up in
+    # the middle of the new task. 0: only at compact_at_pct.
+    compact_between_tasks_tokens: int = _env_int(
+        "TASKGENIE_COMPACT_BETWEEN_TASKS_TOKENS", 40000
+    )
     # Send the model's reasoning back with each assistant turn (under the
     # field the server sent it in). Templates that keep earlier turns'
     # thinking need it; turn off for an API that rejects the field.
@@ -299,6 +306,11 @@ class Config:
             errors.append(f"web_port must be between 1 and 65535, got {self.web_port}")
         if bool(self.web_cert) != bool(self.web_key):
             errors.append("web_cert and web_key must be set together")
+        if self.compact_between_tasks_tokens < 0:
+            errors.append(
+                "compact_between_tasks_tokens must be >= 0, got "
+                f"{self.compact_between_tasks_tokens}"
+            )
         if self.compact_keep_recent < 1:
             errors.append(
                 f"compact_keep_recent must be >= 1, got {self.compact_keep_recent}"

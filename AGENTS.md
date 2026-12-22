@@ -33,7 +33,7 @@ Two storage zones per session:
 | `taskgenie/result.py` | `RunResult` dataclass + `to_tool_payload()` (the JSON shape parents see via `await_results`). |
 | `taskgenie/prompts.py` | System prompts for CEO / manager / worker, plus the archivist's prompt. Load-bearing for behaviour. |
 | `taskgenie/context.py` | Token counting + tool-output dumping (large tool replies spill to scratch with an in-message pointer). |
-| `taskgenie/archivist.py` | History compaction: the agent summarises itself in its own conversation (default), the Archivist only after an overflow; splices summary + fact sheet + pinned instruction. Pure async function (no bus emits) raising `CompactionSkipped` / `CompactionTransientFailure` so the agent caller distinguishes outcomes. |
+| `taskgenie/archivist.py` | History compaction: the agent summarises itself in its own conversation (default), the Archivist only after an overflow; splices summary + fact sheet + pinned instruction; the replaced messages go to files in the agent's scratch (`_save_history`). At a share of the window, or before a new task on top of a long history (`Agent._long_history_before`). Pure async function (no bus emits) raising `CompactionSkipped` / `CompactionTransientFailure` so the agent caller distinguishes outcomes. |
 | `taskgenie/session.py` | Save / load / list. Per agent under `agents/`: a head file and an append-only message journal (`.jsonl`); a save appends what's new. `state.json` is the commit point (agent index with each journal's committed size). Atomic writes; `save_async` writes in a thread. `session.lock` keeps a session to one process. |
 | `taskgenie/replay.py` | Rebuilding a session's `ViewModel` from `events.jsonl` without reading it all: `EventIndex` (row offsets), `view.json` checkpoints, `build_view`, `update_checkpoint`. |
 | `taskgenie/check.py` | `--check <session-id>`: finds the harness's own replies (refusals, bad-argument errors, unknown tool ...) in a saved session's agents' histories, sorts them by kind, and re-runs the current check on the deterministic kinds (`complete` validators, schema fit, tool set). Read-only, no lock, no model. |
@@ -159,6 +159,12 @@ Two storage zones per session:
   the stored reasoning. Only compaction replaces history.
   `tests/test_self_compaction.py` checks the compaction request is the
   history plus one message.
+
+- **What the harness adds to a history is a message of its own.** Never
+  change the text of a task or follow-up on its way into the history: a
+  resume finds the turn by that exact text (`runner._has_turn`). And give the
+  message an opening that `archivist._is_instruction` knows (the date note,
+  the note after a pause), or a compaction keeps it as the agent's task.
 
 - **Waits wake for mail.** Anything an agent waits on for a long time
   (`await_results`, `wait_for_messages`) must also return when

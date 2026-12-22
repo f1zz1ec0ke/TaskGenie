@@ -55,7 +55,7 @@ from taskgenie.live import LIVE
 from taskgenie.llm import LLM
 from taskgenie.narrator import StoryNarrator
 from taskgenie.org import CURRENT_ORG, Org
-from taskgenie.prompts import CEO_ROLE_PROMPT, RESUMED_NOTE
+from taskgenie.prompts import RESUMED_NOTE, ceo_prompt
 from taskgenie.result import RunResult
 from taskgenie.session import Session, clean_name, encode_text
 from taskgenie.tools import jobs
@@ -1680,7 +1680,7 @@ class SessionManager:
 
         async def open_session(org: Org) -> tuple[Agent, str | None, ResumePlan | None]:
             ceo = Agent(
-                name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT, org=org
+                name="CEO", role_type="ceo", system_prompt=ceo_prompt(), org=org
             )
             return ceo, task, None
 

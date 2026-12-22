@@ -239,7 +239,9 @@ in `.env`):
   2 are reserved.
 - **`TASKGENIE_CTX_WINDOW`** -- the context window your server gives each
   conversation. Agents compact themselves at `TASKGENIE_COMPACT_AT_PCT`
-  (80%) of it.
+  (80%) of it, and before a new task when they carry a long history of
+  earlier ones (`TASKGENIE_COMPACT_BETWEEN_TASKS_TOKENS`). What a
+  compaction replaces stays in files the agent can read back.
 - **Conversation caching** -- every request an agent makes, compaction
   included, extends the one before it, so a server that keeps each
   conversation's cache between turns only reads what's new. Without one,
@@ -320,7 +322,8 @@ full list with comments. Key vars:
 | `TASKGENIE_MAX_AGENTS` | `0` | Most agents a session may have, fired ones aside: a stop for a runaway hiring loop (`0` = no limit) |
 | `TASKGENIE_MAX_SESSION_TOKENS` | `0` | Stop a session past this many tokens in total (`0` = no limit). Prompt tokens the server read from its cache don't count |
 | `TASKGENIE_CTX_WINDOW` | `128000` | Context window per agent (tokens): set it to your server's |
-| `TASKGENIE_COMPACT_AT_PCT` | `0.8` | Agents compact themselves at this fraction of the window |
+| `TASKGENIE_COMPACT_AT_PCT` | `0.8` | Agents compact themselves at this fraction of the window (`0` = never) |
+| `TASKGENIE_COMPACT_BETWEEN_TASKS_TOKENS` | `40000` | An agent given a new task on top of this many tokens of history from earlier ones (or a quarter of the window, if that's less) compacts it before it starts, not in the middle of the new task (`0` = off) |
 | `TASKGENIE_WORKSPACE_VERSIONS` | `true` | Keep the workspace's history: TaskGenie commits it (git, in its data dir, never the workspace's own `.git`) each time a worker finishes a task, each file under the agent that changed it (its tools' writes, or the code it was running then); agents read it with `workspace_history` / `workspace_diff` and put files back with `restore_workspace` |
 | `TASKGENIE_SEARCH_CACHE_MB` | `512` | Memory for the files `search_workspace` has read (compressed, all sessions together), so a search of a big project only reads what changed. `0` = read everything every time |
 | `TASKGENIE_AUTOSAVE_SECONDS` | `30` | Save this often while a session runs, when something changed -- during turns and while the CEO waits on you (`0` = only between turns) |

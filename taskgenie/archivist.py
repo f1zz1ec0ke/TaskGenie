@@ -1,5 +1,6 @@
 """Compaction: shrink an agent's message history when it's about to blow
-the context window.
+the context window, or when a new task follows a long history of finished ones
+(`Agent._long_history_before`).
 
 Who writes the summary:
 
@@ -36,8 +37,10 @@ Lifecycle:
      and format are the model's call (it's told the history's size and
      the window); the harness only rejects a summary that doesn't
      actually shrink the history (see `Agent._maybe_compact`).
-  3. Splice the summary, the harness's fact sheet (running task handles,
-     the team, files written -- facts the model can't lose) and the
+  3. Save the replaced messages, whole, to files in the agent's scratch
+     (`_save_history`): what the summary lacks can be looked up.
+  4. Splice the summary, the harness's fact sheet (running task handles,
+     the team, files written, those files -- facts the model can't lose) and the
      pinned instruction, if any, in between the original task and the
      recent band as a single `[archived summary]` user message.
 
@@ -50,9 +53,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from taskgenie.config import CONFIG
@@ -65,11 +71,14 @@ from taskgenie.context import (
 from taskgenie.images import part_text
 from taskgenie.llm import LLM, is_context_length_error
 from taskgenie.prompts import (
+    DATE_NOTE_PREFIX,
     HARNESS_NUDGES,
     MAIL_PREFIXES,
     RESUMED_NOTE,
     UNFINISHED_PREFIX,
 )
+
+logger = logging.getLogger(__name__)
 
 # Per-message cap used ONLY when the full transcript overflows the
 # archivist's context window (see compact_messages).
@@ -101,8 +110,8 @@ InContextChat = Callable[[list[dict[str, Any]]], Awaitable[dict[str, Any]]]
 ARCHIVIST_SYSTEM_PROMPT = (
     "You are an Archivist. An agent's context window is filling up, so you "
     "are replacing an older stretch of its message history with a summary. "
-    "The agent continues from your summary plus its most recent messages; "
-    "it will never see the originals again.\n\n"
+    "The agent continues from your summary plus its most recent messages. "
+    "The originals are only in files it would have to look things up in.\n\n"
     "LENGTH AND FORMAT ARE YOUR CALL. There is no fixed limit. Write as much "
     "as the agent genuinely needs to carry on without redoing work or "
     "dropping commitments, and no more: a short exploratory stretch may need "
@@ -112,7 +121,7 @@ ARCHIVIST_SYSTEM_PROMPT = (
     "PRESERVE:\n"
     "  - What has been DELIVERED (done and checked) and what is still OPEN. "
     'Never label anything the agent\'s "current task": the instruction kept '
-    "verbatim says that, and a stale label made an agent redo finished work.\n"
+    "verbatim says that.\n"
     "  - Exact values VERBATIM: hashes, sizes, version and section numbers, gate "
     "thresholds, file:line anchors, task handles, agent ids, a reviewer's "
     "acceptance criteria. A paraphrased hash is worse than none.\n"
@@ -194,7 +203,7 @@ def _is_instruction(msg: dict[str, Any]) -> bool:
     task assignments, USER FOLLOW-UP / ANSWER / UNBLOCK, /reset notices.
 
     Excludes the harness's own `user`-role filler: the no-tool-call nudge,
-    the note after a pause and earlier archived summaries.
+    the notes after a pause and on a new day, and earlier archived summaries.
     """
     if msg.get("role") != "user":
         return False
@@ -204,7 +213,9 @@ def _is_instruction(msg: dict[str, Any]) -> bool:
     if content.startswith(ARCHIVED_SUMMARY_PREFIX):
         return False
     # Mail ("how's it going?") is conversation, not the task to keep.
-    if content.startswith((*MAIL_PREFIXES, UNFINISHED_PREFIX, RESUMED_NOTE)):
+    if content.startswith(
+        (*MAIL_PREFIXES, UNFINISHED_PREFIX, RESUMED_NOTE, DATE_NOTE_PREFIX)
+    ):
         return False
     return content not in HARNESS_NUDGES
 
@@ -395,8 +406,100 @@ def _splice(plan: _Plan, summary: str, *, by: str, facts: str) -> list[dict[str,
     return [plan.system_msg, plan.original_task, summary_msg, *plan.recent]
 
 
+def _shown(raw: Any) -> str:
+    """A call's arguments, for the index of a saved history: the first value
+    that's text (a path, a command), short."""
+    try:
+        args = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return ""
+    values = args.values() if isinstance(args, dict) else ()
+    text = next((" ".join(v.split()) for v in values if isinstance(v, str)), "")
+    return text if len(text) <= 48 else text[:45] + "..."
+
+
+def _whole(middle: list[dict[str, Any]]) -> Iterator[tuple[str, list[str]]]:
+    """Each message as text, word for word (a picture is `[image]`), with the
+    calls it made ("read_workspace src/a.py")."""
+    names: dict[str, str] = {}
+    for i, msg in enumerate(middle, start=1):
+        content = msg.get("content") or ""
+        if isinstance(content, list):
+            content = " ".join(part_text(p) for p in content)
+        role, made = str(msg.get("role", "?")), []
+        if role == "tool":
+            role = f"result of {names.get(str(msg.get('tool_call_id')), 'a tool')}"
+        lines = [f"=== {i}. {role}", str(content)]
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            name, raw = str(fn.get("name", "?")), fn.get("arguments") or ""
+            names[str(tc.get("id"))] = name
+            lines.append(f"-> {name} {raw}")
+            made.append(f"{name} {_shown(raw)}".strip())
+        yield "\n".join(lines) + "\n\n", made
+
+
+# The index of a saved history: as many of its files, and of the calls in each,
+# are named in the fact sheet.
+_INDEX_FILES = 12
+_INDEX_CALLS = 8
+
+
+def _save_history(middle: list[dict[str, Any]], folder: str, number: int) -> str:
+    """The messages a compaction replaces, whole, in files in the agent's
+    scratch (`history-<number>-<part>.log`; each small enough to read back
+    whole). Returns the fact sheet's lines about them: what's in which."""
+    # (Imported here: tools/work.py imports the agent's side.)
+    from taskgenie.tools.work import _safe_path, _write_text_safe
+
+    size = max(1024, dumped_part_bytes() * 3 // 4)
+    parts: list[str] = [""]
+    calls: list[list[str]] = [[]]
+    for text, made in _whole(middle):
+        if parts[-1] and len(parts[-1]) + len(text) > size:
+            parts.append("")
+            calls.append([])
+        calls[-1] += made
+        # (A message longer than a file goes on in the next.)
+        while len(parts[-1]) + len(text) > size:
+            room = size - len(parts[-1])
+            parts[-1] += text[:room]
+            text = text[room:]
+            parts.append("")
+            calls.append([])
+        parts[-1] += text
+    width = len(str(len(parts)))
+    names = [
+        f"history-{number:02d}-{i:0{width}d}.log" for i in range(1, len(parts) + 1)
+    ]
+    for name, part in zip(names, parts, strict=True):
+        _write_text_safe(_safe_path(folder, name), Path(folder), part, "overwrite")
+    intro = (
+        f"- The {len(middle)} messages this replaces are in your scratch, word for "
+        "word. `read_file` the one you need when the summary lacks an exact detail:"
+    )
+    lines = [intro]
+    for name, made in list(zip(names, calls, strict=True))[:_INDEX_FILES]:
+        seen = list(dict.fromkeys(made))
+        more = len(seen) - _INDEX_CALLS
+        shown = "; ".join(seen[:_INDEX_CALLS]) + (f"; {more} more" if more > 0 else "")
+        lines.append(f"  - {name}: {shown or '(no tool calls)'}")
+    if len(names) > _INDEX_FILES:
+        lines.append(f"  - ... through {names[-1]}")
+    if number > 1:
+        lines.append(
+            "  - Your earlier compactions' are there too: history-01-... to "
+            f"history-{number - 1:02d}-..."
+        )
+    return "\n".join(lines)
+
+
 def self_compaction_instruction(
-    messages: list[dict[str, Any]], plan: _Plan, *, retry: bool = False
+    messages: list[dict[str, Any]],
+    plan: _Plan,
+    *,
+    retry: bool = False,
+    between_tasks: bool = False,
 ) -> str:
     """The message appended to the agent's own conversation to ask it for
     its summary. Never stored: only the summary is."""
@@ -406,21 +509,28 @@ def self_compaction_instruction(
     if plan.standing:
         kept.append("the messages the user and your manager sent you")
     kept.append(f"your last {len(plan.recent)} messages")
+    why = (
+        "You have a new task (above). Before you start on it, the harness replaces "
+        f"your history of the work before it (about {count_tokens(plan.middle):,} "
+        "tokens, which you'd otherwise read again at every step) with a summary that "
+        "YOU write now: what you should still know of that work."
+        if between_tasks
+        else f"Your context is nearly full (about {count_tokens(messages):,} of "
+        f"{CONFIG.ctx_window_tokens:,} tokens), so the harness is about to replace "
+        "most of your history with a summary that YOU write now."
+    )
     text = (
-        f"{SELF_COMPACTION_MARKER} Your context is nearly full (about "
-        f"{count_tokens(messages):,} of {CONFIG.ctx_window_tokens:,} tokens), so "
-        "the harness is about to replace most of your history with a summary that "
-        "YOU write now. Kept verbatim: "
+        f"{SELF_COMPACTION_MARKER} {why} Kept verbatim: "
         + ", ".join(kept)
         + f". Everything else -- {len(plan.middle)} messages -- is replaced by your "
-        "summary, and you will never see it again.\n\n"
+        "summary. It stays in files in your scratch, to look an exact detail up in; "
+        "but from now on you know only what the summary says.\n\n"
         "Write the summary now, as plain text. Do not call any tools. Length and "
         "format are your call: as much as you need to carry on without redoing work "
         "or dropping commitments, and no more.\n\n"
         "KEEP: what you have DELIVERED (done and checked) and what is still OPEN -- "
         'don\'t label anything your "current task": the instruction kept verbatim '
-        "says what you were asked, and a stale label made an agent redo finished "
-        "work; every instruction from the user or your manager, with its concrete "
+        "says what you were asked; every instruction from the user or your manager, with its concrete "
         "constraints, choices and acceptance criteria (a reviewer's too); key "
         "decisions and why; files you created, changed or read (paths, and file:line "
         "anchors you cite); what failed and what is still open -- be honest, a "
@@ -446,7 +556,10 @@ def self_compaction_instruction(
 
 
 async def _summary_in_context(
-    chat: InContextChat, messages: list[dict[str, Any]], plan: _Plan
+    chat: InContextChat,
+    messages: list[dict[str, Any]],
+    plan: _Plan,
+    between_tasks: bool = False,
 ) -> str:
     """Ask the agent to summarise itself, in its own conversation: the
     request is its history plus one instruction, so a server that caches
@@ -455,7 +568,9 @@ async def _summary_in_context(
     came back (the caller falls back to the Archivist for both), and
     `CompactionTransientFailure` when the call itself failed."""
     for retry in (False, True):
-        instruction = self_compaction_instruction(messages, plan, retry=retry)
+        instruction = self_compaction_instruction(
+            messages, plan, retry=retry, between_tasks=between_tasks
+        )
         try:
             response = await chat([*messages, {"role": "user", "content": instruction}])
         except Exception as e:
@@ -622,6 +737,9 @@ async def compact_messages(
     facts: str = "",
     outcome: dict[str, Any] | None = None,
     spill_dir: str | None = None,
+    history_dir: str | None = None,
+    number: int = 1,
+    between_tasks: bool = False,
 ) -> list[dict[str, Any]]:
     """Return a compacted copy of `messages`.
 
@@ -648,6 +766,10 @@ async def compact_messages(
     results, otherwise kept whole, go to files there: see `_spill_recent`.
     With nothing older to summarise, or no summary to be had, that's the
     whole compaction (`outcome["by"]` is then "spill").
+
+    `history_dir` is where the replaced messages are kept (the agent's
+    `number`th compaction: `_save_history`). `between_tasks`: a new task is
+    the reason, not a full window; the agent is told so.
     """
     if keep_recent is None:
         keep_recent = CONFIG.compact_keep_recent
@@ -663,7 +785,9 @@ async def compact_messages(
         summary: str | None = None
         if in_context is not None:
             try:
-                summary = await _summary_in_context(in_context, messages, plan)
+                summary = await _summary_in_context(
+                    in_context, messages, plan, between_tasks
+                )
                 by = "self"
             except (_Overflow, _NoSummary):
                 # Too big for a request of its own, or it won't summarise:
@@ -684,6 +808,15 @@ async def compact_messages(
             raise
         by, compacted = "spill", spilled
     else:
+        if history_dir is not None:
+            try:
+                kept = await asyncio.to_thread(
+                    _save_history, plan.middle, history_dir, number
+                )
+                facts = "\n".join(filter(None, [facts, kept]))
+            except (OSError, ValueError) as e:
+                # (A full disk: the summary still stands.)
+                logger.warning("saving %s's history failed: %s", target_name, e)
         compacted = _splice(plan, summary, by=by, facts=facts)
     if outcome is not None:
         outcome["by"] = by
