@@ -307,7 +307,9 @@ async def test_a_swapped_model_is_found_again() -> None:
         assert await asyncio.gather(*(ask(client) for _ in range(3))) == ["gemma"] * 3
         assert await ask(client) == "gemma"
         # An override is what the settings said: its 404 is the answer.
-        assert "does not exist" in str(await _error(client, model_override="qwen"))
+        assert "does not exist" in str(
+            await _error(client, model_override=lambda: "qwen")
+        )
         # The server lists what it then refuses: said, not asked forever.
         server.models, loaded["name"] = ["gemma"], "other"
         server.requests.clear()

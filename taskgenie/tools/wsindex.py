@@ -37,6 +37,7 @@ from queue import Empty, SimpleQueue
 from typing import Any, NamedTuple
 
 from taskgenie.config import CONFIG
+from taskgenie.settings import SETTINGS
 from taskgenie.tools import work
 
 # The shared folder is slow to answer, not slow to read: many at once.
@@ -361,6 +362,14 @@ class _Contents:
             for where in [w for w in self._kept if w[0] == root and w[1] not in there]:
                 self.bytes -= _ENTRY_BYTES + len(self._kept.pop(where)[1] or b"")
 
+    def fit(self) -> None:
+        """TASKGENIE_SEARCH_CACHE_MB was lowered (Settings): drop what's over
+        it, the oldest first."""
+        with self._lock:
+            while self._kept and self.bytes > CONFIG.search_cache_mb * 1024 * 1024:
+                _, blob = self._kept.pop(next(iter(self._kept)))
+                self.bytes -= _ENTRY_BYTES + len(blob or b"")
+
     def clear(self) -> None:
         with self._lock:
             self._kept.clear()
@@ -368,6 +377,7 @@ class _Contents:
 
 
 CONTENTS = _Contents()
+SETTINGS.on_change(lambda _changed: CONTENTS.fit())
 
 
 def _stat_of(st: os.stat_result) -> FileStat:

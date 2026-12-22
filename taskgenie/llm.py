@@ -42,6 +42,7 @@ from taskgenie.images import (
     without_pictures,
 )
 from taskgenie.scheduler import Lane, SlotScheduler
+from taskgenie.settings import SETTINGS
 
 logger = logging.getLogger(__name__)
 
@@ -625,6 +626,27 @@ class _EndpointDown(Exception):  # (a signal, not an error)
     """The endpoint went down while a call waited for its slot."""
 
 
+class _SettingsChanged(Exception):  # (a signal, not an error)
+    """The settings a request was made with changed before it was answered:
+    it's made again, with the ones there are now."""
+
+
+# The settings a request, or the client that sends it, is made with.
+_REQUEST_SETTINGS = {
+    "base_url",
+    "api_key",
+    "model",
+    "ceo_model",
+    "manager_model",
+    "worker_model",
+    "temperature",
+    "max_output_tokens",
+    "conversation_field",
+    "ctx_window_tokens",
+    "request_timeout_seconds",
+}
+
+
 class _Endpoint:
     """Whether the model server is answering, shared by every session's
     calls (each on its own thread). Healthy: everyone goes. After a
@@ -725,6 +747,13 @@ class _Endpoint:
             if self._prober is caller:
                 self._prober = None
 
+    def reset(self) -> None:
+        """Another server from now on: nobody waits for the old one."""
+        with self._lock:
+            self.down_since = self._prober = None
+            self._failures, self._next_probe, self._last_error = 0, 0.0, ""
+            self._show_outage(None)
+
     def give_up(self) -> BaseException:
         """A new error for each caller that gives up."""
         with self._lock:
@@ -751,6 +780,13 @@ class LMStudioClient:
         self._making: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, asyncio.Task[AsyncOpenAI]
         ] = weakref.WeakKeyDictionary()
+        # Clients made with settings that have changed since: calls may still
+        # be using them, so they're closed with their loop's session.
+        self._retired: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, list[AsyncOpenAI]
+        ] = weakref.WeakKeyDictionary()
+        # Goes up when what requests are made with changes (Settings).
+        self._revision = 0
         self._model: str | None = CONFIG.model or None
         self._detected = False  # `_model` is what the server listed
         self.scheduler = SlotScheduler(
@@ -759,6 +795,10 @@ class LMStudioClient:
             system_cap=CONFIG.max_concurrent_system_llm,
         )
         self.endpoint = _Endpoint(self.scheduler)
+        self._forget_server()
+
+    def _forget_server(self) -> None:
+        """What this server, and its models, were found to take: nothing yet."""
         # Whether to ask for token usage on streamed replies
         # (`stream_options.include_usage`). Flipped off the first time a
         # server rejects the option.
@@ -779,33 +819,67 @@ class LMStudioClient:
         self._bad_pictures: set[tuple[int, int]] = set()
         self._good_pictures: set[tuple[int, int]] = set()
 
+    def settings_changed(self, changed: set[str]) -> None:
+        """CONFIG has new values (Settings), maybe while sessions run: the
+        queue's limits, and the server, key and models calls go out with --
+        the ones waiting now too (`chat`). Replies being written are
+        finished as they were asked for."""
+        if changed & _REQUEST_SETTINGS:
+            self._requests_changed(changed)
+        # (After that: it may let calls go that were made before.)
+        self.scheduler.resize(
+            CONFIG.max_concurrent_llm,
+            CONFIG.reserved_priority_slots,
+            CONFIG.max_concurrent_system_llm,
+        )
+
+    def _requests_changed(self, changed: set[str]) -> None:
+        with self._clients_lock:
+            self._revision += 1
+            if changed & {"base_url", "api_key", "request_timeout_seconds"}:
+                for loop, client in list(self._clients.items()):
+                    self._retired.setdefault(loop, []).append(client)
+                self._clients.clear()
+                self._making.clear()
+            if changed & {"base_url", "api_key", "model"}:
+                self._model, self._detected = CONFIG.model or None, False
+            if "base_url" in changed:
+                self._forget_server()
+        if changed & {"base_url", "api_key"}:
+            self.endpoint.reset()
+
     async def _loop_client(self) -> AsyncOpenAI:
         """This loop's client. Built in a thread the first time (once, however
         many agents ask at once): building one loads the system's
         certificates, half a second on Windows, which would stall every
         agent of the session."""
         loop = asyncio.get_running_loop()
-        with self._clients_lock:
-            client = self._clients.get(loop)
-            if client is not None:
-                return client
-            making = self._making.get(loop)
-            if making is None:
-                making = self._making[loop] = loop.create_task(
-                    asyncio.to_thread(self._make_client)
-                )
-        # Shielded: a caller that's cancelled mustn't cancel it for the rest.
-        made = await asyncio.shield(making)
-        with self._clients_lock:
-            self._making.pop(loop, None)
-            return self._clients.setdefault(loop, made)
+        while True:
+            with self._clients_lock:
+                client = self._clients.get(loop)
+                if client is not None:
+                    return client
+                making = self._making.get(loop)
+                if making is None:
+                    making = self._making[loop] = loop.create_task(
+                        asyncio.to_thread(self._make_client)
+                    )
+            # Shielded: a caller that's cancelled mustn't cancel it for the rest.
+            made = await asyncio.shield(making)
+            with self._clients_lock:
+                if self._clients.get(loop) is None and self._making.get(loop) is making:
+                    self._clients[loop] = made
+                    del self._making[loop]
+            # (Not there: the settings changed while it was made.)
 
     def _make_client(self) -> AsyncOpenAI:
         # No retries inside the SDK: `chat` retries itself, outside the
         # model slot (the SDK's own would re-send while holding it).
+        with SETTINGS.lock:  # a key only goes to its own server
+            base_url, api_key = CONFIG.base_url, CONFIG.api_key
         return AsyncOpenAI(
-            base_url=CONFIG.base_url,
-            api_key=CONFIG.api_key,
+            base_url=base_url,
+            api_key=api_key,
             max_retries=0,
             timeout=Timeout(
                 CONFIG.request_timeout_seconds,
@@ -814,15 +888,26 @@ class LMStudioClient:
         )
 
     async def close_loop_client(self) -> None:
-        """Close this loop's HTTP client (a session's loop is ending)."""
+        """Close this loop's HTTP clients (a session's loop is ending)."""
         loop = asyncio.get_running_loop()
         with self._clients_lock:
-            client = self._clients.pop(loop, None)
-        if client is not None:
+            clients = self._retired.pop(loop, [])
+            if loop in self._clients:
+                clients.append(self._clients.pop(loop))
+        for client in clients:
             try:
                 await client.close()
             except Exception:  # releasing connections is best-effort
                 logger.debug("closing the LLM client failed", exc_info=True)
+
+    async def list_models(self) -> list[str]:
+        """What the server lists now, for the Settings page: asked once."""
+        client = await self._loop_client()
+        try:
+            return [m.id for m in (await client.models.list(timeout=10.0)).data]
+        except APIError as e:
+            _tell_all(e)
+            raise
 
     async def model_name(self) -> str:
         """The configured model, or the server's (the first it lists that
@@ -834,9 +919,12 @@ class LMStudioClient:
         caller = object()
         # (Read once: another thread may clear it, see `chat`.)
         while not (model := self._model):
+            revision = self._revision
             try:
                 models = await (await self._loop_client()).models.list()
             except Exception as e:
+                if self._revision != revision:
+                    continue  # (that was the old server, or the old key)
                 if isinstance(e, APIError):
                     _tell_all(e)
                 if not _transient(e):
@@ -848,15 +936,20 @@ class LMStudioClient:
                 if time.monotonic() + wait > deadline:
                     raise
                 logger.warning("listing the server's models failed: %s; retrying", e)
-                await asyncio.sleep(wait)
+                again = time.monotonic() + wait
+                while self._revision == revision and time.monotonic() < again:
+                    await asyncio.sleep(min(1.0, wait))
                 wait = min(wait * 2, 30.0)
                 continue
             self.endpoint.succeeded(caller)
             ids = [m.id for m in models.data]
             if not ids:
                 raise RuntimeError(f"No models loaded at {CONFIG.base_url}")
-            self._model = next((i for i in ids if "embed" not in i.lower()), ids[0])
-            self._detected = True
+            with self._clients_lock:
+                if self._revision != revision:
+                    continue  # (another server was set meanwhile: ask that one)
+                self._model = next((i for i in ids if "embed" not in i.lower()), ids[0])
+                self._detected = True
             logger.info(f"Auto-detected model: {self._model}")
         return model
 
@@ -868,7 +961,7 @@ class LMStudioClient:
         lane: Lane,
         agent_id: str | None = None,
         label: str = "",
-        model_override: str | None = None,
+        model_override: Callable[[], str | None] | None = None,
         on_delta: DeltaCallback | None = None,
         conversation: str | None = None,
         on_wait: WaitCallback | None = None,
@@ -878,6 +971,10 @@ class LMStudioClient:
         server that it has no more (another was loaded since): the one it
         lists now, once.
 
+        Changed settings (another server, another model) hold for the calls
+        that wait, too: they're made again with those, at the place in line
+        they have. So `model_override` is a function, asked each time.
+
         `on_wait` hears when the call starts to wait (True: in line for a
         slot, for a server that's down, before another try) and when its
         request goes out (False). Cancelled while it waits, the server never
@@ -885,7 +982,7 @@ class LMStudioClient:
         seq = self.scheduler.new_seq()
         on_wait = on_wait or _unheard
 
-        async def send(model: str) -> dict[str, Any]:
+        async def send(model: str, revision: int) -> dict[str, Any]:
             return await self._chat_with_pictures(
                 model,
                 messages,
@@ -897,23 +994,34 @@ class LMStudioClient:
                 conversation=conversation,
                 seq=seq,  # a retry keeps its place in line
                 on_wait=on_wait,
+                revision=revision,
             )
 
-        on_wait(True)
-        model = model_override or await self.model_name()
-        try:
-            return await send(model)
-        except APIStatusError as e:
-            if model_override or not self._detected or not _model_gone(e):
-                raise
-            if self._model == model:  # (else another call has asked already)
-                self._model = None
+        gone = ""  # the model it was sent for, and the server no longer has
+        refused: APIStatusError | None = None
+        while True:
             on_wait(True)
-            now = await self.model_name()
-            if now == model:
-                raise
-            logger.warning("the server has no %s any more: using %s", model, now)
-            return await send(now)
+            revision = self._revision
+            override = model_override() if model_override is not None else None
+            try:
+                model = override or await self.model_name()
+                if refused is not None:
+                    if model == gone:
+                        raise refused
+                    logger.warning(
+                        "the server has no %s any more: using %s", gone, model
+                    )
+                return await send(model, revision)
+            except _SettingsChanged:
+                continue
+            except APIStatusError as e:
+                if self._revision != revision:
+                    continue  # (refused with what was set before)
+                if refused or override or not self._detected or not _model_gone(e):
+                    raise
+                gone, refused = model, e
+                if self._model == model:  # (else another call has asked already)
+                    self._model = None
 
     async def _chat_with_pictures(
         self,
@@ -928,6 +1036,7 @@ class LMStudioClient:
         conversation: str | None,
         seq: int,
         on_wait: WaitCallback,
+        revision: int,
     ) -> dict[str, Any]:
         """`_chat`, for a server that may not take pictures. A picture
         (view_image's) stays in an agent's history: if the server refused it,
@@ -954,6 +1063,7 @@ class LMStudioClient:
                 conversation=conversation,
                 seq=seq,
                 on_wait=on_wait,
+                revision=revision,
             )
 
         try:
@@ -981,6 +1091,8 @@ class LMStudioClient:
                 result = await send(
                     without_pictures(messages, lambda _url: PICTURE_NOT_READ)
                 )
+            except _SettingsChanged:
+                raise
             except Exception:  # noqa: BLE001 -- any failure without the pictures: they weren't (only) it
                 raise e from None
             if len(urls) > 1 and {picture_key(u) for u in urls} <= self._good_pictures:
@@ -1089,6 +1201,7 @@ class LMStudioClient:
         seq: int | None = None,
         max_tokens: int | None = None,
         on_wait: WaitCallback | None = None,
+        revision: int | None = None,
     ) -> dict[str, Any]:
         """Send a chat-completion request with retry-on-transient errors.
 
@@ -1118,6 +1231,10 @@ class LMStudioClient:
         session's id in front. A request with a different prompt (the
         Archivist's, say) must name its own, or an engine that caches by id
         would replace the agent's cache with it.
+
+        `revision`: the settings the caller chose the model by. When they've
+        changed by the time it's this call's turn, or it fails,
+        `_SettingsChanged`.
         """
         model = model_override or await self.model_name()
         kwargs: dict[str, Any] = {
@@ -1233,6 +1350,8 @@ class LMStudioClient:
                     # slot: then the slot goes back, and the call waits.
                     if self.endpoint.wait_for(probe):
                         raise _EndpointDown
+                    if revision not in (None, self._revision):
+                        raise _SettingsChanged
                     queued += (
                         ticket.granted_at or ticket.enqueued_at
                     ) - ticket.enqueued_at
@@ -1251,6 +1370,9 @@ class LMStudioClient:
                 break
             except _EndpointDown:
                 continue
+            except _SettingsChanged:
+                self.endpoint.release(probe)
+                raise
             except BadRequestError as e:
                 self.endpoint.release(probe)
                 room = _room_for_reply(e)
@@ -1274,6 +1396,10 @@ class LMStudioClient:
                 if not _transient(e, kwargs):
                     self.endpoint.release(probe)
                     raise
+                if revision not in (None, self._revision):
+                    # (Maybe the old server's trouble: not the new one's.)
+                    self.endpoint.release(probe)
+                    raise _SettingsChanged from e
                 if pictures and _refuses_pictures(e):
                     # A server error about the picture: not the server
                     # being down (chat() goes again without it).
@@ -1408,3 +1534,4 @@ class LMStudioClient:
 
 
 LLM = LMStudioClient()
+SETTINGS.on_change(LLM.settings_changed)

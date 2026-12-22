@@ -1623,7 +1623,6 @@ class Agent:
 
     async def _call_llm(
         self,
-        model_override: str | None,
         messages: list[dict[str, Any]] | None = None,
         *,
         label: str | None = None,
@@ -1639,7 +1638,7 @@ class Agent:
                 return await LLM.chat(
                     self.messages if messages is None else messages,
                     tools=self.tools,
-                    model_override=model_override,
+                    model_override=self._model_override,
                     on_delta=self._on_live_delta,
                     lane=lane_for_role(self.role_type),
                     agent_id=self.id,
@@ -1717,9 +1716,7 @@ class Agent:
         """The agent's own call for its compaction summary: its normal
         request plus the instruction (see archivist.compact_messages).
         Counted like any other call it makes."""
-        response = await self._call_llm(
-            self._model_override(), messages, label=f"{self.name} (compacting)"
-        )
+        response = await self._call_llm(messages, label=f"{self.name} (compacting)")
         usage = response.get("usage") or {}
         self._emit(
             "llm_call",
@@ -2861,7 +2858,6 @@ class Agent:
     async def _run_loop(self, waits: list[dict[str, Any]] | None = None) -> RunResult:
         empty_turn_count = 0
         silences = 0  # see _MAX_SILENT
-        model_override = self._model_override()
         # Turns that only waited on the team (await_results /
         # wait_for_messages that blocked, and brought something: mail, a
         # finished task) don't count toward TASKGENIE_MAX_TURNS: a lead's
@@ -2909,7 +2905,7 @@ class Agent:
             cut_off_last = False
 
             try:
-                response = await self._call_llm(model_override)
+                response = await self._call_llm()
             except Exception as e:  # noqa: BLE001 -- any LLM failure becomes an error result (or a compaction retry)
                 # Reactive recovery: if the API said we exceeded the
                 # context window, force a compaction and retry ONCE. The
@@ -2928,7 +2924,7 @@ class Agent:
                     compacted = await self._maybe_compact(force=True)
                     if compacted:
                         try:
-                            response = await self._call_llm(model_override)
+                            response = await self._call_llm()
                         except Exception as e2:  # noqa: BLE001 -- any LLM failure after compaction becomes an error result
                             self._set_status("error", error=str(e2))
                             self._emit(

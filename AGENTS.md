@@ -29,6 +29,7 @@ Two storage zones per session:
 | `taskgenie/llm.py` | `LMStudioClient`. Retry-with-backoff, streaming; every call goes through `LLM.scheduler`. |
 | `taskgenie/scheduler.py` | `SlotScheduler`: TaskGenie's own model queue. Never more requests in flight than the server's slots; lanes (CEO, managers + system, workers, background), reserved priority slots, a system cap. Thread-safe: one queue for every session's loop. |
 | `taskgenie/org.py` | `Org`: one session's agents (by id) and its scratch / workspace roots; `current_org()`. |
+| `taskgenie/settings.py` | The settings the browser changes: `ALL_SETTINGS` (label, help, bounds, when each applies) and `ELSEWHERE` (Config's other fields, and why not). `SETTINGS` loads `<data dir>/settings.json` over the environment as `config.py` is imported, saves changes, sets them on `CONFIG` and tells who took a value earlier (`on_change`: the LLM client and queue, the search cache, the log level). |
 | `taskgenie/events.py` | In-process `EventBus`. Subscribers get `asyncio.Queue`s on their own loop; publishing from another thread hands events over with `call_soon_threadsafe`. |
 | `taskgenie/result.py` | `RunResult` dataclass + `to_tool_payload()` (the JSON shape parents see via `await_results`). |
 | `taskgenie/deliverables.py` | A lead's list of what it has to deliver (`Agent.deliverables`). An item's state comes from the tasks assigned for it and the lead's `review`; done = accepted. No I/O, no events: `Agent._items_changed` publishes what a change returns. |
@@ -51,7 +52,7 @@ Two storage zones per session:
 | `taskgenie/web/server.py` | aiohttp app: auth middleware, REST endpoints, static frontend, WebSocket endpoint, port fallback, LAN addresses. |
 | `taskgenie/web/hub.py` | `WebHub`: applies bus events to the ViewModel, pushes batched patches / live tokens to browsers, executes browser commands. |
 | `taskgenie/web/security.py` | Token, network allowlist, origin check, session-id validation, security headers. |
-| `taskgenie/web/static/` | No-build frontend: `index.html`, `style.css`, `js/{app,store,graph,layout,deliverables,util}.js`, `vendor/` (Preact+htm, qrcode-generator, with licenses). `layout.js` decides where every agent goes on the org chart (plain data in and out), `graph.js` draws it on a canvas and takes the pointer; `deliverables.js` puts the leads' lists together as one tree (plain data too). |
+| `taskgenie/web/static/` | No-build frontend: `index.html`, `style.css`, `js/{app,store,graph,layout,deliverables,settings,util}.js`, `vendor/` (Preact+htm, qrcode-generator, with licenses). `layout.js` decides where every agent goes on the org chart (plain data in and out), `graph.js` draws it on a canvas and takes the pointer; `deliverables.js` puts the leads' lists together as one tree (plain data too). |
 | `scripts/demo_llm.py` | Scripted OpenAI-compatible server (streams, reasoning, a small company) for demos and end-to-end tests without a model. `--company N` / `--chaos P` / `--slots K` make it a scale and fault rehearsal; `GET /demo/stats`. |
 | `scripts/web_smoke.py` | Headless-browser smoke test of the web UI (Playwright) against the demo model; a CI job. |
 | `taskgenie/tools/work.py` | Worker tool schemas + dispatchers (read/write/edit/exec on scratch + workspace). File safety: `_safe_path`, `_safe_open` / `_open_dir` (every folder from a trusted root, through no link), `replace_safe`. Snippets: `_run_argv` (the process-wide cap, the scrubbed environment), `_run_confined` (the runner's client: output cap, timeout). |
@@ -209,8 +210,15 @@ failing version to support, such as sessions saved before a field existed
 1. New `_env_*` line in `taskgenie/config.py:Config`.
 2. Document in the README config table (`README.md`).
 3. Document in `.env.example`.
-4. The value is read once at import time; mutating `CONFIG` mid-test
-   requires `object.__setattr__` because the dataclass is frozen.
+4. Put it in `settings.ALL_SETTINGS` (it's on the Settings page then), or in
+   `ELSEWHERE` with why not: `tests/test_settings.py` asks for one of them.
+   `CONFIG` changes while TaskGenie runs: read it where it's used. What has to
+   take a value earlier hears of a change with `SETTINGS.on_change`, or the
+   setting `applies` at a `"restart"` (anything in a tool's description or
+   read at import).
+5. Mutating `CONFIG` mid-test requires `object.__setattr__` (`helpers.set_config`)
+   because the dataclass is frozen; `helpers.fresh_settings` is for tests that
+   save settings.
 
 ## Testing conventions
 

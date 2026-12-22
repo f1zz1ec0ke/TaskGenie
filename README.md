@@ -311,8 +311,22 @@ project. The terminal's end-of-turn panel names the folder.
 
 ## Configuration
 
-All config is via `.env`. See [`.env.example`](.env.example) for the
-full list with comments.
+In the browser: **Settings**, in the menu. Most settings are there; what you
+save holds at once, for running sessions too (requests that wait for the
+model go out with the new server and model), or the page says when it does.
+What tools' descriptions tell agents (the snippet and job limits, pictures)
+takes a restart.
+
+Or via `.env`: see [`.env.example`](.env.example) for the full list with
+comments. A setting saved in the browser wins over it, and over the
+environment, until you take it back there ("Use that"); TaskGenie says at its
+start which ones do. They're in `settings.json` in the data dir. An API key
+saved there is never shown again, and only sent to the address it was entered
+for; `.env`'s key only to `.env`'s address.
+
+Only via `.env`, on purpose: who can open the page and where (`TASKGENIE_WEB_*`),
+what of the environment agents' code sees (`TASKGENIE_EXEC_ENV_PASSTHROUGH`),
+and where TaskGenie keeps and finds its files.
 
 In Docker, `compose.yaml` sets some of these for the container itself, and
 what `.env` says for them is ignored: `TASKGENIE_BASE_URL` (set
@@ -387,7 +401,7 @@ Key vars:
 | `TASKGENIE_MCP_CALL_TIMEOUT` | `60` | Seconds an MCP tool call may take |
 | `TASKGENIE_MCP_CONNECT_TIMEOUT` | `120` | Seconds an MCP server may take to start and answer (its first start may download it); TaskGenie then starts without it and says so. All start at once |
 | `TASKGENIE_TOKEN_COST_PER_MILLION` | `0` | Price per million tokens, for the cost line in `--stats` (0: not shown) |
-| `TASKGENIE_DATA_DIR` | `.taskgenie` | Sessions, logs and the web token (compose: the `taskgenie-data` volume) |
+| `TASKGENIE_DATA_DIR` | `.taskgenie` | Sessions, logs, the settings saved in the browser and the web token (compose: the `taskgenie-data` volume) |
 | `TASKGENIE_LOG_LEVEL` | `WARNING` | Python logging level |
 | `TASKGENIE_HEADLESS` | `false` | Run without prompts (also `--headless`): questions and blockers end the run |
 

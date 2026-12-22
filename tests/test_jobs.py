@@ -14,7 +14,6 @@ import json
 import socket
 import sys
 import tempfile
-import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -27,7 +26,16 @@ from taskgenie.org import current_org
 from taskgenie.runner import RunOptions, SessionManager
 from taskgenie.tools import jobs, work
 from tests.fakes import ScriptLLM, reply
-from tests.helpers import install, isolated, make_team, quiet_console, tc, wait_for
+from tests.helpers import (
+    install,
+    isolated,
+    make_team,
+    quiet_console,
+    restore_config,
+    set_config,
+    tc,
+    wait_for,
+)
 
 
 def _port() -> int:
@@ -282,7 +290,7 @@ async def test_a_pause_empties_the_line_for_code_too() -> None:
     the other: with a slow one in front, the session wasn't paused for as
     long as they all took."""
     restore = install(ScriptLLM({}))
-    slots, work._EXEC_SLOTS = work._EXEC_SLOTS, threading.BoundedSemaphore(1)
+    config = set_config(exec_concurrency=1)
     try:
         _ceo, _mgr, dev = make_team()
         scratch = Path(dev.scratch_dir)
@@ -311,7 +319,7 @@ async def test_a_pause_empties_the_line_for_code_too() -> None:
         assert "exit_code=0" in await run("touch ran-later")
     finally:
         current_org().holding = False
-        work._EXEC_SLOTS = slots
+        restore_config(config)
         restore()
     print("[a_pause_empties_the_line_for_code_too] OK")
 

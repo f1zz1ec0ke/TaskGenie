@@ -64,8 +64,29 @@ _DEFAULT_PASSTHROUGH = {
 }
 # After killing a timed-out snippet, wait at most this long for it.
 _KILL_WAIT_SECONDS = 5.0
-# Snippets running at once, in the whole process.
-_EXEC_SLOTS = threading.BoundedSemaphore(max(1, CONFIG.exec_concurrency))
+
+
+class _Slots:
+    """Snippets running at once, in the whole process: as many as
+    TASKGENIE_EXEC_CONCURRENCY is now (Settings change it while they run)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._used = 0
+
+    def acquire(self) -> bool:
+        with self._lock:
+            if self._used >= max(1, CONFIG.exec_concurrency):
+                return False
+            self._used += 1
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            self._used -= 1
+
+
+_EXEC_SLOTS = _Slots()
 # A snippet's output: the first and last this-many bytes of each stream are
 # kept; past _EXEC_OUTPUT_KILL_BYTES in total the snippet is stopped.
 _EXEC_KEEP_BYTES = 128 * 1024
@@ -2945,14 +2966,14 @@ async def _run_argv(
     """Run `argv` (agents' code, or a command an agent chose) in the
     runner, in `cwd` there, with the scrubbed environment: output capped, a
     timeout, at most TASKGENIE_EXEC_CONCURRENCY at once across every session
-    (each on its own thread: a threading semaphore, polled). `code`: what the
+    (each on its own thread: `_Slots`, polled). `code`: what the
     agent wrote, for the workspace's history."""
     if not CONFIG.exec_socket:
         return f"[{label} error] {NO_RUNNER}"
     env = _scrubbed_env(agent)
     home = session_home(agent) if getattr(agent, "scratch_dir", None) else None
     holding = getattr(agent, "_holding_here", lambda: False)
-    while not _EXEC_SLOTS.acquire(blocking=False):
+    while not _EXEC_SLOTS.acquire():
         if holding():
             # (Run after the pause began, one after the other, those in line
             # kept a busy session from being paused for as long as it took.)

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from taskgenie import agent as agent_module
+from taskgenie import runner as runner_module
 from taskgenie import session as session_module
 from taskgenie.agent import Agent
 from taskgenie.config import CONFIG
@@ -40,6 +41,7 @@ from tests.helpers import (
     isolated,
     make_team,
     quiet_console,
+    set_config,
     tc,
     wait_for,
 )
@@ -122,6 +124,38 @@ async def test_a_session_is_saved_while_its_turn_runs(tmp_path: Path) -> None:
             llm.release.set()
             await manager.shutdown()
     print("[a_session_is_saved_while_its_turn_runs] OK")
+
+
+async def test_autosave_is_changed_while_a_session_runs(tmp_path: Path) -> None:
+    """Off when it started, it stayed off: a session of hours was only saved
+    with its turn, whatever Settings said by then."""
+    step, runner_module._AUTOSAVE_STEP_SECONDS = (
+        runner_module._AUTOSAVE_STEP_SECONDS,
+        0.05,
+    )
+    with isolated(tmp_path, autosave_seconds=0.0):
+        llm = _StuckTeamLLM()
+        agent_module.LLM = llm
+        manager = SessionManager(
+            broker=PromptBroker(), console=quiet_console(), options=RunOptions()
+        )
+        try:
+            active = manager.start_new("build something big")
+            await wait_for(lambda: llm.turns.get("W", 0) >= 1)
+            await asyncio.sleep(0.3)
+
+            def builder() -> list[str]:
+                saved = Session.load(active.session_id).data.agents.values()
+                return [a["name"] for a in saved if a["name"] == "Builder"]
+
+            assert builder() == [], "it's off"
+            set_config(autosave_seconds=0.1)
+            await wait_for(lambda: builder() == ["Builder"])
+        finally:
+            runner_module._AUTOSAVE_STEP_SECONDS = step
+            llm.release.set()
+            await manager.shutdown()
+    print("[autosave_is_changed_while_a_session_runs] OK")
 
 
 class _BusyTeamLLM:
@@ -582,6 +616,7 @@ def test_format_two_sessions_load_and_convert(tmp_path: Path) -> None:
 
 async def _async_tests(root: Path) -> None:
     await test_a_session_is_saved_while_its_turn_runs(root / "autosave")
+    await test_autosave_is_changed_while_a_session_runs(root / "autosave-changed")
     await test_the_team_is_saved_while_a_question_waits(root / "busy")
     await test_a_queued_save_stages_when_its_turn_comes(root / "save")
     await test_a_cancelled_save_never_overlaps_the_next(root / "cancel")
@@ -591,6 +626,7 @@ def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="tg-saving-"))
     for name in (
         "autosave",
+        "autosave-changed",
         "busy",
         "reads",
         "save",

@@ -165,6 +165,29 @@ The frontend (`web/static`) has no build step: Preact + htm (vendored, with lice
 - **Outages**: transient errors (`APITimeoutError`, `APIConnectionError`, `InternalServerError`, `RateLimitError`, a 408 or 409, a connection dropping mid-stream) are retried for up to `TASKGENIE_LLM_RETRY_SECONDS` (600) -- a server restarting or reloading a model mustn't end agents' runs and take their teams down with them. `LLM.endpoint` (`_Endpoint`) tracks whether the server answers, for every session's calls: after a failure it's down, and one call at a time probes it (backoff 2, 4, ... 30 s, growing with failed probes only); the others wait without holding a slot, keeping their place in line, and a call that got its slot after it went down gives the slot back. The outage is shown in the web UI (`sched.outage`). Other errors fail at once.
 - **Multi-model**: Per-role model overrides via `TASKGENIE_CEO_MODEL`, `TASKGENIE_MANAGER_MODEL`, `TASKGENIE_WORKER_MODEL`. The agent passes `model_override` to `LLM.chat`; falls back to auto-detection (first model at the endpoint, embedding models aside; asked again when the server no longer has it) if nothing is configured.
 
+### When settings change
+
+The Settings page saves to `<data dir>/settings.json` (`settings.py`), which goes
+on top of the environment at the start and, while TaskGenie runs, onto the one
+`CONFIG` object everything reads. Two parts need more than that:
+
+- **The queue** takes new limits (`SlotScheduler.resize`). With fewer slots,
+  what runs is finished, and nothing starts until there's room.
+- **Calls that wait** -- for a slot, or for a server that's down -- were made for
+  the old server and model. `LMStudioClient` counts such changes (`_revision`): a
+  call whose turn comes, or that fails, after one is made again with the settings
+  there are now, at its place in line (`chat`). Another address also ends the
+  old one's outage, so nobody waits that out. A reply being written is finished
+  as it was asked for.
+
+A key belongs to one server: a saved one to the address it was entered with, the
+environment's to the environment's (`config.api_key_for`). Set another address, and
+no key goes there until one is entered.
+
+What tools' descriptions say (time and job limits, `view_image`) waits for a
+restart: changed under working agents, it would cost each a cold read of its whole
+conversation.
+
 ## Workspace
 
 The shared workspace (`./TaskGenie/<project>/`) is the directory of deliverable files the user keeps after a run. All agents can read it; workers can write to it.

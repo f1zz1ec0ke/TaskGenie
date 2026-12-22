@@ -18,8 +18,10 @@ import time
 from collections import Counter
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import aiohttp
+from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from taskgenie import agent as agent_module
@@ -30,8 +32,15 @@ from taskgenie.llm import LMStudioClient
 from taskgenie.prompts import worker_prompt
 from taskgenie.runner import ActiveSession, RunOptions, SessionManager
 from taskgenie.session import Session
+from taskgenie.settings import SETTINGS
 from tests.fakes import demo_module
-from tests.helpers import dangling, isolated, quiet_console, wait_for
+from tests.helpers import (
+    dangling,
+    fresh_settings,
+    isolated,
+    quiet_console,
+    wait_for,
+)
 
 
 async def _rehearse(
@@ -245,6 +254,88 @@ async def test_a_company_comes_through_pauses_restarts_and_mail(
     )
 
 
+async def test_a_company_goes_on_through_changed_settings(tmp_path: Path) -> None:
+    """Every few moments the user sets another server, with a model and a key
+    only that one takes, and another number of slots. Nobody's run fails of
+    it, and no server gets more at once than was ever allowed."""
+    seed = random.randrange(10_000)
+    rng = random.Random(seed)
+    demo = demo_module()
+    shape = demo.Company(40)
+    strangers: list[str] = []
+
+    async def place(name: str) -> TestServer:
+        @web.middleware
+        async def check(request: web.Request, handler: Any) -> web.StreamResponse:
+            if request.method == "POST":
+                if request.headers["Authorization"] != f"Bearer key-{name}":
+                    strangers.append(name)
+                model = (await request.json())["model"]
+                if model != name:
+                    error = {"message": f"The model `{model}` does not exist."}
+                    return web.json_response({"error": error}, status=404)
+            return await handler(request)
+
+        app = demo.make_app(4, False, True, company=40, chaos=0, seed=seed, slots=4)
+        app.middlewares.append(check)
+        server = TestServer(app)
+        await server.start_server()
+        return server
+
+    servers = {name: await place(name) for name in ("a", "b")}
+
+    def choice(name: str) -> dict[str, Any]:
+        slots = rng.randint(1, 4)
+        return {
+            "TASKGENIE_BASE_URL": f"http://127.0.0.1:{servers[name].port}/v1",
+            "TASKGENIE_API_KEY": f"key-{name}",
+            "TASKGENIE_MODEL": name,
+            "TASKGENIE_WORKER_MODEL": rng.choice(("", name)),
+            "TASKGENIE_MAX_CONCURRENT_LLM": slots,
+            "TASKGENIE_PRIORITY_SLOTS": rng.randint(-1, slots - 1),
+        }
+
+    changes = 0
+    with isolated(tmp_path), fresh_settings(stream=True):
+        client = LMStudioClient()
+        SETTINGS.on_change(client.settings_changed)
+        SETTINGS.save(choice("a"))
+        saved_archivist = archivist_module.LLM
+        agent_module.LLM = archivist_module.LLM = client
+        manager = SessionManager(
+            broker=None, console=quiet_console(), options=RunOptions(headless=True)
+        )
+        try:
+            active = manager.start_new("Rehearse the whole company")
+            until = time.monotonic() + 50
+            while active.running and time.monotonic() < until:
+                await asyncio.to_thread(SETTINGS.save, choice(rng.choice("ab")))
+                changes += 1
+                await asyncio.sleep(rng.uniform(0, 0.15))
+            assert not active.running, f"it got stuck (seed {seed})"
+            code = await active.wait()
+        finally:
+            await manager.shutdown()
+            archivist_module.LLM = saved_archivist
+            SETTINGS._listeners.remove(client.settings_changed)
+        agents = Session.load(active.session_id).data.agents
+    asked = {}
+    for name, server in servers.items():
+        async with (
+            aiohttp.ClientSession() as http,
+            http.get(server.make_url("/demo/stats")) as r,
+        ):
+            asked[name] = await r.json()
+        await server.close()
+    states = Counter(a["status"] for a in agents.values())
+    assert code == 0 and states["error"] == 0, (seed, code, states)
+    assert len(agents) == shape.total, (seed, len(agents))
+    assert not strangers, f"a key went to the other server (seed {seed})"
+    assert all(s["requests"] > 5 and s["peak"] <= 4 for s in asked.values()), asked
+    assert changes > 5, changes
+    print(f"[a_company_goes_on_through_changed_settings] OK ({changes} changes)")
+
+
 async def test_an_agent_compacts_itself_over_http(tmp_path: Path) -> None:
     """A worker with a long history fills its window and summarises itself
     in its own conversation -- through the real client, queue and
@@ -394,7 +485,9 @@ def main() -> int:
     asyncio.run(
         test_a_company_comes_through_pauses_restarts_and_mail(root / "restarts")
     )
+    (root / "settings").mkdir()
     (root / "compact").mkdir()
+    asyncio.run(test_a_company_goes_on_through_changed_settings(root / "settings"))
     asyncio.run(test_an_agent_compacts_itself_over_http(root / "compact"))
     print("\nRehearsal passed.")
     return 0

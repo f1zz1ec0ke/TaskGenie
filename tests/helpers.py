@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -18,7 +19,7 @@ import tempfile
 import threading
 import time
 import zlib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -26,13 +27,14 @@ from rich.console import Console
 
 from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
-from taskgenie.config import CONFIG
+from taskgenie.config import CONFIG, Config
 from taskgenie.events import BUS, Event
 from taskgenie.interaction import Prompt, PromptBroker
 from taskgenie.live import LIVE
 from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.session import PROJECTS_ROOT_ENV
+from taskgenie.settings import SETTINGS
 from taskgenie.viewmodel import ViewModel
 
 
@@ -223,6 +225,29 @@ def restore_config(saved: dict[str, Any]) -> None:
     """Undo a `set_config`."""
     for k, v in saved.items():
         object.__setattr__(CONFIG, k, v)
+
+
+@contextlib.contextmanager
+def fresh_settings(**config: Any) -> Iterator[Path]:
+    """SETTINGS over a data dir with nothing saved, the environment being
+    CONFIG as it is now with `config`. All as it was, after."""
+    before = {f.name: getattr(CONFIG, f.name) for f in dataclasses.fields(Config)}
+    kept = SETTINGS.environment, SETTINGS._raw, SETTINGS.problem
+    data = Path(tempfile.mkdtemp())
+    set_config(data_dir=str(data), **config)
+    SETTINGS.environment, SETTINGS._raw, SETTINGS.problem = (
+        dataclasses.replace(CONFIG),
+        {},
+        "",
+    )
+    try:
+        yield data / "settings.json"
+    finally:
+        changed = {k for k, v in before.items() if getattr(CONFIG, k) != v}
+        set_config(**before)
+        SETTINGS.environment, SETTINGS._raw, SETTINGS.problem = kept
+        for listener in list(SETTINGS._listeners):
+            listener(changed)
 
 
 async def wait_for(predicate, timeout: float = 8.0) -> None:

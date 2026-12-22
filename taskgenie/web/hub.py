@@ -29,6 +29,7 @@ from typing import Any
 from aiohttp import web
 
 from taskgenie.agent import Agent
+from taskgenie.config import CONFIG
 from taskgenie.events import BUS, Event
 from taskgenie.interaction import FOLLOWUP_COMMANDS, PromptBroker
 from taskgenie.live import LIVE
@@ -37,6 +38,7 @@ from taskgenie.replay import build_view, update_checkpoint
 from taskgenie.runner import ActiveSession, SessionManager
 from taskgenie.scheduler import SlotScheduler
 from taskgenie.session import Session
+from taskgenie.settings import SETTINGS
 from taskgenie.viewmodel import ViewModel
 from taskgenie.web.security import valid_session_id
 
@@ -512,6 +514,15 @@ class WebHub:
             )
         return {
             **self.server_info,
+            "model": CONFIG.model or "(auto-detect)",
+            "base_url": CONFIG.base_url,
+            "max_depth": CONFIG.max_depth,
+            "max_turns": CONFIG.max_turns_per_agent,
+            "max_concurrent_llm": CONFIG.max_concurrent_llm,
+            "priority_slots": CONFIG.reserved_priority_slots,
+            "stream": CONFIG.stream,
+            "narrator": CONFIG.narrator,
+            "cost_per_million": CONFIG.token_cost_per_million,
             "mode": self.mode,
             "busy": bool(running),
             "running": running,
@@ -761,7 +772,27 @@ class WebHub:
             except RuntimeError as e:
                 raise CommandError(str(e)) from e
             return None
+        if kind == "save_settings":
+            return await self._save_settings(msg.get("changes"))
         raise CommandError(f"Unknown request {kind!r}.")
+
+    async def _save_settings(self, changes: Any) -> dict[str, Any]:
+        """Settings changed on their page (name -> value; null: back to the
+        environment's)."""
+        if not isinstance(changes, dict) or not changes:
+            raise CommandError("Nothing was changed.")
+        most = CONFIG.max_sessions
+        try:
+            # (Writes a file: in a thread.)
+            await asyncio.to_thread(SETTINGS.save, changes)
+        except ValueError as e:
+            raise CommandError(str(e)) from e
+        except OSError as e:
+            raise CommandError(f"Not saved: {e}") from e
+        if self.mode == "serve" and CONFIG.max_sessions != most:
+            self.manager.max_sessions = CONFIG.max_sessions
+        self._sessions_changed = True  # (every page gets the server's state)
+        return {"settings": SETTINGS.state()}
 
     @staticmethod
     def _check_shown_session(conn: Connection, msg: dict[str, Any]) -> None:

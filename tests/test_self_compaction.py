@@ -120,7 +120,7 @@ async def test_the_request_is_the_history_plus_one_message() -> None:
         assert call["messages"][:-1] == history
         assert call["tools"] == w.tools  # same JSON, same rendered prompt
         assert call["lane"] == "worker" and call["agent_id"] == w.id
-        assert call["model_override"] == w._model_override()
+        assert call["model_override"]() == w._model_override()
         assert call["label"] == "W (compacting)"
         last = call["messages"][-1]
         assert last["role"] == "user" and last["content"].startswith(

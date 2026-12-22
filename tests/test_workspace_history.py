@@ -338,10 +338,8 @@ async def test_a_file_is_its_writers() -> None:
             (ws / "log.md").write_text("# Log\n", encoding="utf-8")
             await _commit(versions, dev)
             await asyncio.sleep(0.7)
-            slots = (
-                [work._EXEC_SLOTS] if work._EXEC_SLOTS.acquire(blocking=False) else []
-            )
-            while work._EXEC_SLOTS.acquire(blocking=False):
+            slots = []
+            while work._EXEC_SLOTS.acquire():
                 slots.append(work._EXEC_SLOTS)
             try:
                 waiting = asyncio.create_task(

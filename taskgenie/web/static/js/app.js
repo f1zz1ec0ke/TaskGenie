@@ -5,6 +5,7 @@ import {
 } from "../vendor/preact-htm-3.1.1.module.js";
 import { ITEM_STATE, deliverablesTree, findRow, teamOf } from "./deliverables.js";
 import { OrgGraph } from "./graph.js";
+import { SettingsView } from "./settings.js";
 import {
   api, closeReplay, isRunning, loadSessions, openReplay, queuePositions, renameSession, runningSessions, selectAgent,
   sessionQuery, sessionRunning, setPrefs, setView, setWatched, socket, store, subscribe, toast, update, view,
@@ -467,6 +468,7 @@ function Menu({ close }) {
   }, []);
   return html`<div class="menu" role="menu">
     <button role="menuitem" onClick=${() => { setView("sessions"); close(); }}>Sessions</button>
+    <button role="menuitem" onClick=${() => { setView("settings"); close(); }}>Settings</button>
     <button role="menuitem" onClick=${() => { update((x) => (x.dialog = { type: "help" })); close(); }}>Help & shortcuts</button>
     <div class="sep"></div>
     <div class="menu-label">Theme</div>
@@ -2025,7 +2027,8 @@ function SessionsView() {
       ? html`<section class="newtask">
         <h2>New task</h2>
         ${running.length > 0 && html`<p class="muted small">${running.length === 1 ? "One session is" : `${running.length} sessions are`} running; they share the model's slots.
-          ${full ? ` That's the limit (${s.server?.max_sessions}): stop one to start or resume another. It's saved, and can be resumed too.` : ""}
+          ${full ? ` That's the limit (${s.server?.max_sessions}): stop one to start or resume another. It's saved, and can be resumed too. ` : ""}
+          ${full && html`<button class="link small" onClick=${() => setView("settings")}>Change the limit</button>`}
           ${full && finished > 0 ? ` ${finished === 1 ? "One is" : `${finished} are`} done, and only waiting for you.` : ""}</p>`}
         ${full
           ? null
@@ -2217,6 +2220,7 @@ function App() {
   useEffect(() => setWatched(watchTarget), [watchTarget]);
   const mainView = {
     chat: ChatView, org: OrgView, log: LogView, files: FilesView, story: StoryView, stats: StatsView, report: ReportView, sessions: SessionsView,
+    settings: SettingsView,
   }[s.view] || ChatView;
   return html`<div class=${`app ${small ? "small" : ""} ${s.inspectorOpen ? "insp-open" : ""}`}>
     <${Header} />

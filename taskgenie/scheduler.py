@@ -151,6 +151,14 @@ class SlotScheduler:
         # the LLM client; shown with the queue.
         self.outage: dict[str, Any] | None = None
 
+    def resize(self, slots: int, reserved: int, system_cap: int) -> None:
+        """Other limits from now on (Settings). With fewer slots, what runs
+        goes on, and nothing starts until there's room."""
+        with self._lock:
+            self.slots, self.reserved, self.system_cap = slots, reserved, system_cap
+            self._dispatch()
+        self._changed()
+
     # -- state -------------------------------------------------------------
 
     @property

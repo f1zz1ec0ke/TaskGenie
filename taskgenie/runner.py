@@ -683,6 +683,8 @@ class RunOptions:
 
 # How long the CEO's next turn waits for the answer it's giving a manager.
 _CEO_ANSWER_SECONDS = 30.0
+# The autosave looks at least this often whether it's been changed.
+_AUTOSAVE_STEP_SECONDS = 5.0
 
 
 class SessionRunner:
@@ -818,11 +820,7 @@ class SessionRunner:
         130 interrupted."""
         with contextlib.suppress(FileNotFoundError):
             self._log_start = self.session.events_path.stat().st_size
-        autosave = (
-            asyncio.create_task(self._autosave(), name="autosave")
-            if CONFIG.autosave_seconds > 0
-            else None
-        )
+        autosave = asyncio.create_task(self._autosave(), name="autosave")
         try:
             return await self._run(message, plan)
         except (KeyboardInterrupt, asyncio.CancelledError):
@@ -841,9 +839,8 @@ class SessionRunner:
         finally:
             self._close()
             try:
-                if autosave is not None:
-                    autosave.cancel()
-                    await asyncio.gather(autosave, return_exceptions=True)
+                autosave.cancel()
+                await asyncio.gather(autosave, return_exceptions=True)
                 await cancel_tree_tasks(self.ceo.org)
                 await asyncio.gather(*self._saves, return_exceptions=True)
             finally:
@@ -1092,10 +1089,16 @@ class SessionRunner:
         waits on a question or blocker (its team keeps working then).
         Agents mid-turn load back as 'interrupted' with their open tool
         calls sealed (Agent.bulk_load), the same as after Ctrl+C."""
+        since = time.monotonic()
         while True:
-            await asyncio.sleep(CONFIG.autosave_seconds)
-            if self.session.has_unsaved_agents(self.ceo.org.agents):
-                await self._save()
+            # (In steps: it may be changed, or switched off (0), meanwhile.)
+            step = CONFIG.autosave_seconds or _AUTOSAVE_STEP_SECONDS
+            await asyncio.sleep(min(step, _AUTOSAVE_STEP_SECONDS))
+            every = CONFIG.autosave_seconds
+            if every > 0 and time.monotonic() - since >= every:
+                if self.session.has_unsaved_agents(self.ceo.org.agents):
+                    await self._save()
+                since = time.monotonic()
 
     async def _ask(self, kind: str, data: dict[str, Any]) -> str | None:
         assert self.broker is not None, "interactive prompt without a broker"

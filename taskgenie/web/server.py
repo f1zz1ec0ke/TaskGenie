@@ -44,9 +44,11 @@ from taskgenie import stats as stats_module
 from taskgenie.artifacts import render_markdown
 from taskgenie.config import CONFIG
 from taskgenie.images import picture_urls
+from taskgenie.llm import LLM
 from taskgenie.replay import build_view, index_for
 from taskgenie.runner import ActiveSession
 from taskgenie.session import Session
+from taskgenie.settings import SETTINGS
 from taskgenie.tools.work import (
     _UNLISTED_DIRS,
     RELEASE_DIR,
@@ -137,6 +139,8 @@ class WebApp:
         r.add_get("/ws", self._ws)
         r.add_get("/api/server", self._server)
         r.add_get("/api/pair", self._pair)
+        r.add_get("/api/settings", self._settings)
+        r.add_get("/api/models", self._models)
         r.add_get("/api/sessions", self._sessions)
         r.add_get("/api/sessions/{sid}/view", self._session_view)
         r.add_get("/api/agents/{aid}", self._agent)
@@ -253,6 +257,16 @@ class WebApp:
                 "secure": self.tls,
             }
         )
+
+    async def _settings(self, request: web.Request) -> web.Response:
+        return web.json_response(SETTINGS.state(), dumps=_dumps)
+
+    async def _models(self, request: web.Request) -> web.Response:
+        """The models the server has, to choose from (or why it doesn't say)."""
+        try:
+            return web.json_response({"models": await LLM.list_models()})
+        except Exception as e:  # noqa: BLE001 -- whatever is wrong with that server: the page says it
+            return web.json_response({"models": [], "error": str(e)[:300]})
 
     async def _sessions(self, request: web.Request) -> web.Response:
         # (Reads every session's state.json: in a thread.)

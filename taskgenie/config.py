@@ -47,20 +47,36 @@ def _env_bool(key: str, default: bool) -> bool:
     raise ValueError(f"{key}={raw!r}: expected true or false")
 
 
-def _resolve_api_key() -> str:
-    """Return the best available API key.
+def same_server(a: str, b: str) -> bool:
+    """Whether two addresses are one server's: scheme, host and port."""
 
-    Priority: TASKGENIE_API_KEY (if set to a real value) -> OPENAI_API_KEY,
-    only for the endpoint it goes with: OpenAI's own API over HTTPS, or the
-    one OPENAI_BASE_URL names (it's a secret: never sent to whatever local
-    or LAN server TaskGenie points at, maybe over plain HTTP) -> fallback
-    default "lm-studio".
+    def server(url: str) -> tuple[str, str | None, int | None]:
+        parts = urlparse(url)
+        port = parts.port or {"http": 80, "https": 443}.get(parts.scheme)
+        return parts.scheme, parts.hostname, port
+
+    try:
+        return server(a) == server(b)
+    except ValueError:  # (a port that isn't one)
+        return False
+
+
+def api_key_for(base: str) -> str:
+    """The environment's API key for the endpoint `base`.
+
+    Priority: TASKGENIE_API_KEY (if set to a real value), for the
+    environment's own endpoint (another one, set in the browser, isn't sent
+    it) -> OPENAI_API_KEY, only for the endpoint it goes with: OpenAI's own
+    API over HTTPS, or the one OPENAI_BASE_URL names (it's a secret: never
+    sent to whatever local or LAN server TaskGenie points at, maybe over
+    plain HTTP) -> fallback default "lm-studio".
     """
     tg = os.environ.get("TASKGENIE_API_KEY", "").strip()
+    if not same_server(base, _resolve_base_url()):
+        tg = ""
     if tg and tg != "lm-studio":
         return tg
     openai = os.environ.get("OPENAI_API_KEY", "").strip()
-    base = _resolve_base_url()
     endpoint = urlparse(base)
     paired = base == os.environ.get("OPENAI_BASE_URL", "").strip()
     official = endpoint.scheme == "https" and endpoint.hostname == "api.openai.com"
@@ -68,6 +84,10 @@ def _resolve_api_key() -> str:
         return openai
     # Nothing useful found; keep the original TASKGENIE value or default.
     return tg if tg else "lm-studio"
+
+
+def _resolve_api_key() -> str:
+    return api_key_for(_resolve_base_url())
 
 
 _DEFAULT_BASE_URL = "http://localhost:1234/v1"
@@ -366,14 +386,23 @@ CONFIG = Config()
 
 def setup_logging(level: str = "WARNING") -> None:
     """Configure logging for TaskGenie. Called once at startup."""
-    numeric = getattr(logging, level.upper(), logging.WARNING)
     logging.basicConfig(
-        level=numeric,
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
         datefmt="%H:%M:%S",
     )
+    set_log_level(level)
     # Quiet down noisy libraries
     logging.getLogger("openai").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpx2").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+def set_log_level(level: str) -> None:
+    logging.getLogger().setLevel(getattr(logging, level.upper(), logging.WARNING))
+
+
+# What was saved in the browser goes on top of the environment, now: other
+# modules take values from CONFIG as they're imported. (It imports this one,
+# so it comes last.)
+import taskgenie.settings  # noqa: F401

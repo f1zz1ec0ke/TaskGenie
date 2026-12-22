@@ -21,7 +21,7 @@ from rich.text import Text
 
 from taskgenie import stats as stats_module
 from taskgenie import terminal
-from taskgenie.config import CONFIG, setup_logging
+from taskgenie.config import CONFIG, set_log_level, setup_logging
 from taskgenie.interaction import (
     PromptBroker,
     TerminalInput,
@@ -32,6 +32,7 @@ from taskgenie.interaction import (
 from taskgenie.mcp_client import MCPClient
 from taskgenie.runner import RunOptions, SessionManager
 from taskgenie.session import Session
+from taskgenie.settings import SETTINGS
 from taskgenie.utils import fmt_duration
 from taskgenie.versions import git_dir_for
 from taskgenie.voices import catalog as voice_catalog
@@ -59,6 +60,7 @@ async def _main(
     assert main_task is not None
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, _terminate, main_task)
     await _announce_exec_mode(console)
+    _announce_settings(console)
     mcp = await MCPClient.from_config(CONFIG.mcp_config_path)
     broker = None if headless else PromptBroker()
     manager = SessionManager(
@@ -187,19 +189,10 @@ async def _start_web(
         mode="serve" if serve else "run",
         server_info={
             "version": _version(),
-            "model": CONFIG.model or "(auto-detect)",
-            "base_url": CONFIG.base_url,
-            "max_depth": CONFIG.max_depth,
-            "max_turns": CONFIG.max_turns_per_agent,
-            "max_concurrent_llm": CONFIG.max_concurrent_llm,
-            "priority_slots": CONFIG.reserved_priority_slots,
-            "stream": CONFIG.stream,
-            "narrator": CONFIG.narrator,
             # Story Mode's voices, for the Story tab's picker.
             "narrator_voices": voice_catalog(),
             "mcp_tools": mcp.registered_tools,
             "mcp_errors": mcp.connect_errors,
-            "cost_per_million": CONFIG.token_cost_per_million,
         },
     )
     await hub.start()
@@ -328,6 +321,21 @@ async def _announce_exec_mode(console: Console) -> None:
                 f"The runner isn't answering yet ({problem}): agents' code runs once it "
                 "does (docker compose ps: is the runner service up?).",
                 style="yellow",
+            )
+        )
+
+
+def _announce_settings(console: Console) -> None:
+    """What was saved in the browser wins over the environment: say so, or a
+    variable set for this run does nothing and nobody knows why."""
+    if SETTINGS.problem:
+        console.print(Text(SETTINGS.problem, style="yellow"))
+    elif saved := SETTINGS.saved():
+        console.print(
+            Text(
+                "Set in the browser (Settings), over the environment: "
+                f"{', '.join(saved)}.",
+                style="dim",
             )
         )
 
@@ -565,7 +573,8 @@ def _show_tree(session_id: str) -> int:
 
 
 def cli() -> None:
-    setup_logging(getattr(CONFIG, "log_level", "WARNING"))
+    setup_logging(CONFIG.log_level)
+    SETTINGS.on_change(lambda _changed: set_log_level(CONFIG.log_level))
 
     epilog = """examples:
   taskgenie "Build a physics game"          # new task (opens the web UI)

@@ -530,7 +530,7 @@ export function setView(v) {
   update((s) => {
     s.view = v;
   });
-  storageSet("tg.view2", v === "sessions" ? "chat" : v);
+  storageSet("tg.view2", v === "sessions" || v === "settings" ? "chat" : v);
   if (v === "sessions") loadSessions();
 }
 
