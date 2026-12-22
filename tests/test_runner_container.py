@@ -28,7 +28,7 @@ from taskgenie.org import current_org
 from taskgenie.session import Session
 from taskgenie.tools import work
 from tests import RUNNER_SOCKET
-from tests.test_web_ui import isolated
+from tests.helpers import isolated
 
 
 def _client(

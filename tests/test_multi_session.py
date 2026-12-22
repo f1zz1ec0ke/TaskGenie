@@ -28,9 +28,8 @@ from taskgenie.llm import LMStudioClient
 from taskgenie.runner import ActiveSession, RunOptions, SessionManager
 from taskgenie.session import Session
 from taskgenie.versions import WorkspaceVersions, git_dir_for
-from tests.helpers import quiet_console
-from tests.test_rehearsal import _demo_module
-from tests.test_web_ui import isolated
+from tests.fakes import demo_module
+from tests.helpers import isolated, quiet_console
 
 SESSIONS = 5
 COMPANY = 24  # agents per session
@@ -46,7 +45,7 @@ async def _until(check, timeout: float, what: str) -> None:
 
 
 async def test_five_sessions_share_the_model_and_nothing_else(tmp_path: Path) -> None:
-    demo = _demo_module()
+    demo = demo_module()
     shape = demo.Company(COMPANY)
     leaves = shape.depts * max(1, shape.teams) * shape.workers
     server = TestServer(

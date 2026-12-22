@@ -1,5 +1,5 @@
 """Several sessions in one process (`taskgenie --serve`): each has its own
-org, prompt and view; browsers watch one at a time; a resumed session's
+thread, org, prompt and view; browsers watch one at a time; a resumed session's
 view is rebuilt from its log without blocking the server.
 
 Standalone: `python -m tests.test_sessions`. No model is used.
@@ -8,9 +8,9 @@ Standalone: `python -m tests.test_sessions`. No model is used.
 from __future__ import annotations
 
 import asyncio
-import json
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -19,69 +19,21 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from taskgenie import agent as agent_module
 from taskgenie.event_logger import read_events
+from taskgenie.events import BUS, SESSION_ID, Event
 from taskgenie.interaction import PromptBroker
 from taskgenie.org import current_org
 from taskgenie.runner import RunOptions, SessionManager
-from taskgenie.web.hub import WebHub
+from taskgenie.scheduler import SlotScheduler
+from taskgenie.web.hub import Connection, WebHub
 from taskgenie.web.security import parse_networks
 from taskgenie.web.server import WebApp
-from tests.helpers import ThreadEvent, quiet_console
-from tests.test_web_ui import TOKEN, _origin, _sign_in, _tc, isolated
-
-
-class _TeamLLM:
-    """Each session's CEO hires a worker, assigns it, waits and completes;
-    the worker holds until `release` is set, so sessions overlap."""
-
-    def __init__(self) -> None:
-        self.release = ThreadEvent()  # set here, awaited on the session's thread
-        self.turns: dict[str, int] = {}
-
-    async def model_name(self) -> str:
-        return "team"
-
-    async def chat(self, messages, tools=None, **_kwargs):
-        system = messages[0]["content"]
-        task = next((m["content"] for m in messages if m.get("role") == "user"), "")[
-            :40
-        ]
-        who = ("CEO" if "CEO of TaskGenie" in system else "W") + task
-        n = self.turns.get(who, 0)
-        self.turns[who] = n + 1
-        results = [
-            json.loads(m["content"])
-            for m in messages
-            if m.get("role") == "tool" and m["content"].startswith("{")
-        ]
-        if not who.startswith("CEO"):
-            await self.release.wait()
-            calls = [_tc("d", "complete", report="done")]
-        elif n == 0:
-            calls = [
-                _tc("h", "hire", name="Builder", role_type="worker", role_prompt="b")
-            ]
-        elif n == 1:
-            aid = next(r["agent_id"] for r in results if "agent_id" in r)
-            calls = [_tc("a", "assign", agent_id=aid, task="build")]
-        elif n == 2:
-            handle = next(r["task_handle"] for r in results if "task_handle" in r)
-            calls = [_tc("w", "await_results", task_handles=[handle])]
-        else:
-            calls = [_tc("c", "complete", report="finished")]
-        return {"content": "", "tool_calls": calls}
-
-
-async def _wait_for(predicate, timeout: float = 8.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("timed out waiting")
-        await asyncio.sleep(0.02)
+from tests.fakes import TOKEN, TeamLLM, origin, reply, sign_in
+from tests.helpers import ThreadEvent, isolated, quiet_console, tc, wait_for
 
 
 async def test_sessions_run_side_by_side(tmp_path: Path) -> None:
     with isolated(tmp_path):
-        llm = _TeamLLM()
+        llm = TeamLLM()
         agent_module.LLM = llm
         broker = PromptBroker()
         manager = SessionManager(
@@ -95,7 +47,7 @@ async def test_sessions_run_side_by_side(tmp_path: Path) -> None:
                 raise AssertionError("the third session is over the limit")
             except RuntimeError as e:
                 assert "limit is 2" in str(e)
-            await _wait_for(
+            await wait_for(
                 lambda: all(
                     x.org is not None and len(x.org.agents) == 2 for x in (a, b)
                 )
@@ -103,7 +55,7 @@ async def test_sessions_run_side_by_side(tmp_path: Path) -> None:
             assert a.org is not b.org and not set(a.org.agents) & set(b.org.agents)
             assert current_org().agents == {}, "nothing leaks into the default org"
             llm.release.set()
-            await _wait_for(
+            await wait_for(
                 lambda: (
                     broker.pending_for(a.session_id) is not None
                     and broker.pending_for(b.session_id) is not None
@@ -142,7 +94,7 @@ async def _ws_messages(ws, seconds: float) -> list[dict[str, Any]]:
 
 async def test_browsers_watch_one_session_each(tmp_path: Path) -> None:
     with isolated(tmp_path):
-        llm = _TeamLLM()
+        llm = TeamLLM()
         agent_module.LLM = llm
         broker = PromptBroker()
         manager = SessionManager(
@@ -154,8 +106,8 @@ async def test_browsers_watch_one_session_each(tmp_path: Path) -> None:
         client = TestClient(TestServer(app.app))
         await client.start_server()
         try:
-            await _sign_in(client)
-            headers = {"Origin": _origin(client)}
+            await sign_in(client)
+            headers = {"Origin": origin(client)}
             starter = await client.ws_connect("/ws", headers=headers)
             follower = await client.ws_connect("/ws", headers=headers)
             await starter.receive_json(timeout=5)
@@ -164,17 +116,17 @@ async def test_browsers_watch_one_session_each(tmp_path: Path) -> None:
             await starter.send_json(
                 {"t": "start_session", "task": "first job", "id": 1}
             )
-            await _wait_for(lambda: manager.latest is not None)
+            await wait_for(lambda: manager.latest is not None)
             first = manager.latest
-            await _wait_for(lambda: hub.view(first.session_id) is not None)
+            await wait_for(lambda: hub.view(first.session_id) is not None)
             await starter.send_json(
                 {"t": "start_session", "task": "second job", "id": 2}
             )
-            await _wait_for(lambda: manager.latest is not first)
+            await wait_for(lambda: manager.latest is not first)
             second = manager.latest
-            await _wait_for(lambda: len(manager.running()) == 2)
-            await _wait_for(lambda: hub.view(second.session_id) is not None)
-            await _wait_for(
+            await wait_for(lambda: len(manager.running()) == 2)
+            await wait_for(lambda: hub.view(second.session_id) is not None)
+            await wait_for(
                 lambda: all(
                     x.org is not None and len(x.org.agents) == 2
                     for x in (first, second)
@@ -214,7 +166,7 @@ async def test_browsers_watch_one_session_each(tmp_path: Path) -> None:
             assert not ack["ok"] and "isn't part" in ack["error"]
 
             llm.release.set()
-            await _wait_for(
+            await wait_for(
                 lambda: (
                     broker.pending_for(first.session_id) is not None
                     and broker.pending_for(second.session_id) is not None
@@ -229,7 +181,7 @@ async def test_browsers_watch_one_session_each(tmp_path: Path) -> None:
             assert await asyncio.wait_for(first.wait(), 5) == 0
             assert second.running
             await starter.send_json({"t": "stop_session", "id": 6})
-            await _wait_for(lambda: not second.running)
+            await wait_for(lambda: not second.running)
             await starter.close()
             await follower.close()
         finally:
@@ -243,7 +195,7 @@ async def test_resumed_view_carries_on_from_the_log(tmp_path: Path) -> None:
     """A resumed session's view is rebuilt from its log in a thread; events
     from the new run that arrive meanwhile are applied after it, once."""
     with isolated(tmp_path):
-        llm = _TeamLLM()
+        llm = TeamLLM()
         llm.release.set()
         agent_module.LLM = llm
         broker = PromptBroker()
@@ -254,15 +206,15 @@ async def test_resumed_view_carries_on_from_the_log(tmp_path: Path) -> None:
         await hub.start()
         try:
             first = manager.start_new("resume me")
-            await _wait_for(lambda: broker.pending_for(first.session_id) is not None)
+            await wait_for(lambda: broker.pending_for(first.session_id) is not None)
             calls_before = hub.view(first.session_id).llm_calls
             broker.reply(broker.pending_for(first.session_id).id, None)
             await asyncio.wait_for(first.wait(), 5)
-            await _wait_for(lambda: first.session.view_path.exists())
+            await wait_for(lambda: first.session.view_path.exists())
 
             again = manager.resume(first.session_id)
-            await _wait_for(lambda: broker.pending_for(again.session_id) is not None)
-            await _wait_for(lambda: again.session_id not in hub._loading)
+            await wait_for(lambda: broker.pending_for(again.session_id) is not None)
+            await wait_for(lambda: again.session_id not in hub._loading)
             vm = hub.view(again.session_id)
             # A finished session resumes straight to its follow-up prompt:
             # the counters carry on from the log -- not reset, not doubled.
@@ -280,16 +232,131 @@ async def test_resumed_view_carries_on_from_the_log(tmp_path: Path) -> None:
     print("[resumed_view_carries_on_from_the_log] OK")
 
 
+# -- each on its own thread ---------------------------------------------------------
+
+
+class _ThreadSpyLLM:
+    def __init__(self) -> None:
+        self.threads: set[int] = set()
+        self.release = ThreadEvent()
+
+    async def model_name(self) -> str:
+        return "spy"
+
+    async def chat(self, messages, tools=None, **_kwargs):
+        self.threads.add(threading.get_ident())
+        await self.release.wait()
+        return reply(tc("c", "complete", report="done"))
+
+
+async def test_sessions_run_on_their_own_threads(tmp_path: Path) -> None:
+    with isolated(tmp_path):
+        llm = _ThreadSpyLLM()
+        agent_module.LLM = llm
+        manager = SessionManager(
+            broker=None,
+            console=quiet_console(),
+            options=RunOptions(headless=True),
+            max_sessions=2,
+        )
+        try:
+            a = manager.start_new("first")
+            b = manager.start_new("second")
+            await wait_for(lambda: len(llm.threads) == 2)
+            assert threading.get_ident() not in llm.threads
+            assert a.loop is not b.loop and a.loop is not asyncio.get_running_loop()
+            # Reaching into a session runs on its loop, in its context.
+            where = await a.call(lambda: (threading.get_ident(), SESSION_ID.get()))
+            assert where[0] in llm.threads and where[1] == a.session_id
+            llm.release.set()
+            assert await asyncio.wait_for(a.wait(), 5) == 0
+            assert await asyncio.wait_for(b.wait(), 5) == 0
+        finally:
+            llm.release.set()
+            await manager.shutdown()
+    print("[sessions_run_on_their_own_threads] OK")
+
+
+async def test_hub_commands_run_on_the_sessions_thread(tmp_path: Path) -> None:
+    with isolated(tmp_path):
+        llm = _ThreadSpyLLM()
+        agent_module.LLM = llm
+        broker = PromptBroker()
+        manager = SessionManager(
+            broker=broker, console=quiet_console(), options=RunOptions()
+        )
+        hub = WebHub(manager, broker, mode="serve", server_info={})
+        try:
+            active = manager.start_new("command me")
+            await wait_for(lambda: llm.threads and active.ceo is not None)
+            ceo = active.ceo
+            seen: list[int] = []
+            original = ceo.post_user_message
+
+            def spy(text: str, **kw: Any) -> str:
+                seen.append(threading.get_ident())
+                return original(text, **kw)
+
+            ceo.post_user_message = spy  # type: ignore[method-assign]
+            conn = Connection(None)  # type: ignore[arg-type]
+            conn.session_id = active.session_id
+            out = await hub._chat_send(conn, {"text": "status?"})
+            assert out["routed"] == "message" and seen and seen[0] in llm.threads
+        finally:
+            llm.release.set()
+            await manager.shutdown()
+    print("[hub_commands_run_on_the_sessions_thread] OK")
+
+
+async def test_the_bus_and_the_queue_work_across_threads() -> None:
+    queue = BUS.subscribe()
+    got_slot: list[int] = []
+    scheduler = SlotScheduler(1)
+
+    def other_thread() -> None:
+        async def main() -> None:
+            for i in range(50):
+                BUS.publish(Event("narrate", "x", "X", data={"i": i}, session_id="t"))
+            async with scheduler.slot("worker"):
+                got_slot.append(threading.get_ident())
+                await asyncio.sleep(0.05)
+
+        asyncio.run(main())
+
+    try:
+        async with scheduler.slot("worker"):
+            thread = threading.Thread(target=other_thread)
+            thread.start()
+            await asyncio.sleep(0.1)
+            assert not got_slot, "the other loop must wait for the slot"
+        await asyncio.to_thread(thread.join, 5)
+        assert got_slot, "it got the slot once this loop let it go"
+        seen = []
+        deadline = time.monotonic() + 2
+        while len(seen) < 50 and time.monotonic() < deadline:
+            try:
+                seen.append(queue.get_nowait().data["i"])
+            except asyncio.QueueEmpty:
+                await asyncio.sleep(0.01)
+        assert seen == list(range(50)), seen[:10]
+    finally:
+        BUS.unsubscribe(queue)
+    print("[the_bus_and_the_queue_work_across_threads] OK")
+
+
 async def _async_tests(root: Path) -> None:
-    for name in ("side", "browsers", "resume"):
-        (root / name).mkdir()
     await test_sessions_run_side_by_side(root / "side")
     await test_browsers_watch_one_session_each(root / "browsers")
     await test_resumed_view_carries_on_from_the_log(root / "resume")
+    await test_sessions_run_on_their_own_threads(root / "threads")
+    await test_hub_commands_run_on_the_sessions_thread(root / "hub")
+    await test_the_bus_and_the_queue_work_across_threads()
 
 
 def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="tg-sessions-"))
+    for name in ("side", "browsers", "resume", "threads", "hub"):
+        (root / name).mkdir()
     asyncio.run(_async_tests(root))
     print("\nAll session tests passed.")
     return 0

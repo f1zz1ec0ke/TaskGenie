@@ -19,10 +19,8 @@ from taskgenie.interaction import Prompt, PromptBroker
 from taskgenie.org import current_org
 from taskgenie.runner import RunOptions, SessionRunner
 from taskgenie.session import Session
-from tests.helpers import BusRecorder, quiet_console
-from tests.test_messaging import _wait_until
-from tests.test_review_rt4 import ScriptLLM, _install, reply, tc
-from tests.test_web_ui import isolated
+from tests.fakes import ScriptLLM, reply
+from tests.helpers import BusRecorder, install, isolated, quiet_console, tc, wait_for
 
 
 class _Company:
@@ -59,7 +57,7 @@ class _Company:
             return reply(tc("a", "assign", agent_id=eng, task="Build it."))
         if n == 2:
             if self.early:
-                await _wait_until(lambda: bool(self.agent("CEO").inbox))
+                await wait_for(lambda: bool(self.agent("CEO").inbox))
             if self.first == "ask_user":
                 return reply(tc("q", "ask_user", question="Red or blue?"))
             return reply(tc("b", "report_blocker", reason="No key.", needs="A key."))
@@ -77,7 +75,7 @@ class _Company:
 
     async def eng(self, n: int, messages: list) -> dict[str, Any]:
         if n == 0:
-            await _wait_until(lambda: self.early or bool(self.prompts))
+            await wait_for(lambda: self.early or bool(self.prompts))
             return reply(tc("m", "message", to="manager", text="Which engine?"))
         if n == 1:
             self.eng_heard.append(str(messages[-1]["content"]))
@@ -104,17 +102,17 @@ async def _run(company: _Company) -> tuple[SessionRunner, asyncio.Task[int]]:
 async def _reached(tmp_path: Path, first: str, kind: str, early: bool = False) -> None:
     company = _Company(first, early)
     with isolated(tmp_path):
-        restore, bus = _install(company.llm), BusRecorder()
+        restore, bus = install(company.llm), BusRecorder()
         try:
             _runner, run = await _run(company)
             await asyncio.wait_for(company.answering.wait(), 5)
             assert ("woken to answer" in company.eng_heard[0]) is not early
             company.answer_now.set()
-            await _wait_until(lambda: len(company.eng_heard) == 2)
+            await wait_for(lambda: len(company.eng_heard) == 2)
             assert company.eng_heard[1].endswith(": V8."), company.eng_heard
             # The user's question is as it was: one prompt, still open.
             ceo = company.agent("CEO")
-            await _wait_until(lambda: not ceo._busy())
+            await wait_for(lambda: not ceo._busy())
             assert [p.kind for p in company.prompts] == [kind]
             view = bus.projection().agents[ceo.id]
             if first == "ask_user":
@@ -123,7 +121,7 @@ async def _reached(tmp_path: Path, first: str, kind: str, early: bool = False) -
                 assert (view.status, view.blocker_reason) == ("blocked", "No key.")
             assert ceo.status == "blocked"
             assert company.broker.reply(company.prompts[0].id, "Red")
-            await _wait_until(lambda: len(company.prompts) == 2)
+            await wait_for(lambda: len(company.prompts) == 2)
             assert company.prompts[1].kind == "followup"
             assert any("Red" in s for s in company.ceo_saw), company.ceo_saw
             company.broker.reply(company.prompts[1].id, None)
@@ -150,7 +148,7 @@ async def _answered_meanwhile(tmp_path: Path, seconds: float) -> None:
     runner_module._CEO_ANSWER_SECONDS = seconds
     company = _Company()
     with isolated(tmp_path):
-        restore = _install(company.llm)
+        restore = install(company.llm)
         try:
             _runner, run = await _run(company)
             await asyncio.wait_for(company.answering.wait(), 5)
@@ -159,11 +157,11 @@ async def _answered_meanwhile(tmp_path: Path, seconds: float) -> None:
             assert not any("Red" in s for s in company.ceo_saw), "two runs"
             if seconds > 1:
                 company.answer_now.set()
-            await _wait_until(lambda: len(company.eng_heard) == 2)
+            await wait_for(lambda: len(company.eng_heard) == 2)
             heard = company.eng_heard[1]
             assert ("V8." in heard) == (seconds > 1), heard
             assert ("stopped before answering" in heard) == (seconds < 1), heard
-            await _wait_until(lambda: len(company.prompts) == 2)
+            await wait_for(lambda: len(company.prompts) == 2)
             assert any("Red" in s for s in company.ceo_saw), company.ceo_saw
             company.broker.reply(company.prompts[1].id, None)
             assert await asyncio.wait_for(run, 5) == 0
@@ -184,7 +182,7 @@ async def test_what_the_user_typed_stays_for_the_next_turn() -> None:
     """The CEO answering a manager doesn't read the user's message as its
     mail: it's the follow-up its session starts a turn with."""
     llm = ScriptLLM({"CEO": lambda _n, _m: reply(tc("c", "complete", report="V8."))})
-    restore = _install(llm)
+    restore = install(llm)
     try:
         ceo = Agent(name="CEO", role_type="ceo", system_prompt="CEO of TaskGenie")
         eng = Agent(
@@ -198,7 +196,7 @@ async def test_what_the_user_typed_stays_for_the_next_turn() -> None:
         eng.status = "working"
         ceo.post_user_message("Now add sound.")
         await eng._tool_message("manager", "Which engine?")
-        await _wait_until(lambda: bool(eng.inbox) and not ceo._busy())
+        await wait_for(lambda: bool(eng.inbox) and not ceo._busy())
         assert eng.inbox[0]["text"] == "V8.", eng.inbox
         assert [m["text"] for m in ceo.inbox] == ["Now add sound."]
         assert "Now add sound." not in str(ceo.messages)

@@ -25,18 +25,18 @@ from taskgenie.config import CONFIG
 from taskgenie.org import current_org
 from taskgenie.tools import work
 from taskgenie.versions import WorkspaceVersions
-from tests.test_review_full1 import _team
-from tests.test_review_rt4 import ScriptLLM, _install
+from tests.fakes import ScriptLLM
+from tests.helpers import install, make_team
 
 
 @contextlib.contextmanager
 def _history() -> Iterator[tuple[Agent, Path, WorkspaceVersions]]:
     """A worker, its workspace, and the workspace's (empty) history."""
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     saved = CONFIG.data_dir
     object.__setattr__(CONFIG, "data_dir", tempfile.mkdtemp(prefix="tg-versions-"))
     try:
-        _ceo, _mgr, dev = _team()
+        _ceo, _mgr, dev = make_team()
         ws = Path(current_org().workspace_root or "")
         versions = WorkspaceVersions.open(ws)
         assert versions is not None

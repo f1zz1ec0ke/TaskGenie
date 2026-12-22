@@ -10,7 +10,6 @@ Standalone: `python -m tests.test_rehearsal`. Bigger runs by hand:
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import json
 import sys
 import tempfile
@@ -27,18 +26,8 @@ from taskgenie.llm import LMStudioClient
 from taskgenie.prompts import worker_prompt
 from taskgenie.runner import RunOptions, SessionManager
 from taskgenie.session import Session
-from tests.helpers import quiet_console
-from tests.test_web_ui import isolated
-
-_DEMO = Path(__file__).resolve().parent.parent / "scripts" / "demo_llm.py"
-
-
-def _demo_module():
-    spec = importlib.util.spec_from_file_location("demo_llm", _DEMO)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+from tests.fakes import demo_module
+from tests.helpers import isolated, quiet_console
 
 
 async def _rehearse(
@@ -51,7 +40,7 @@ async def _rehearse(
     speed: float = 0,
     priority_slots: int = 1,
 ) -> tuple[int, dict, Session, float]:
-    demo = _demo_module()
+    demo = demo_module()
     server = TestServer(
         demo.make_app(
             speed, False, True, company=company, chaos=chaos, seed=seed, slots=slots
@@ -92,7 +81,7 @@ async def _rehearse(
 
 
 async def test_company_with_chaos_finishes_within_the_slots(tmp_path: Path) -> None:
-    demo = _demo_module()
+    demo = demo_module()
     shape = demo.Company(40)
     code, stats, session, elapsed = await _rehearse(
         tmp_path, company=40, chaos=0.15, seed=7, slots=4
@@ -125,7 +114,7 @@ async def test_an_agent_compacts_itself_over_http(tmp_path: Path) -> None:
     in its own conversation -- through the real client, queue and
     streaming, against the demo server -- then carries on and finishes.
     The model's reasoning goes back with its turns."""
-    demo = _demo_module()
+    demo = demo_module()
     server = TestServer(demo.make_app(0, False, True, company=20))
     await server.start_server()
     url = f"http://{server.host}:{server.port}/v1"
@@ -195,7 +184,7 @@ def test_the_demo_ceo_retries_a_refused_assignment() -> None:
     """The smoke test failed now and then: the user's "how's it going?"
     reached EngineManager just before the CEO assigned it, so the assign was
     refused (it was answering) -- and the scripted CEO never tried again."""
-    demo = _demo_module()
+    demo = demo_module()
 
     def tool(call_id: str, result: dict) -> dict:
         return {"role": "tool", "tool_call_id": call_id, "content": json.dumps(result)}

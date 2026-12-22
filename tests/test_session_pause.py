@@ -18,23 +18,30 @@ from typing import Any
 from taskgenie import agent as agent_module
 from taskgenie.config import CONFIG
 from taskgenie.session import Session
+from tests.fakes import ScriptLLM, TeamLLM, reply
+from tests.helpers import (
+    ThreadEvent,
+    auto_answer,
+    install,
+    isolated,
+    make_team,
+    quiet_console,
+    tc,
+    wait_for,
+)
 
 
 async def test_an_agent_holds_while_its_session_is_paused() -> None:
     """A run that starts while its session is paused holds before its first
     model call; one paused on its own stays paused when the session goes on."""
-    from tests.test_review_full1 import _team
-    from tests.test_review_rt4 import ScriptLLM, _install, reply, tc
-    from tests.test_sessions import _wait_for
-
     llm = ScriptLLM({"Dev": lambda _n, _m: reply(tc("c", "complete", report="done"))})
-    restore = _install(llm)
-    _boss, _mgr, worker = _team()
+    restore = install(llm)
+    _boss, _mgr, worker = make_team()
     org = worker.org
     try:
         org.holding = True
         run = asyncio.ensure_future(worker.run("build it"))
-        await _wait_for(lambda: worker._held)
+        await wait_for(lambda: worker._held)
         assert llm.turns.get("Dev", 0) == 0, "called the model while paused"
         assert worker.settled()
         worker.pause()  # (from its own controls, too)
@@ -59,15 +66,12 @@ async def _paused_mid_reply(tmp_path: Path, then: str) -> None:
     "resume" (the run goes on to its end) or "stop" (nothing was lost)."""
     from taskgenie.interaction import PromptBroker
     from taskgenie.runner import RunOptions, SessionManager
-    from tests.helpers import quiet_console
-    from tests.test_sessions import _TeamLLM, _wait_for
-    from tests.test_web_ui import isolated
 
     saved_narrator = CONFIG.narrator
     object.__setattr__(CONFIG, "narrator", False)
     saved_llm = agent_module.LLM
     with isolated(tmp_path):
-        llm = _TeamLLM()  # (its worker's reply waits for `release`)
+        llm = TeamLLM()  # (its worker's reply waits for `release`)
         agent_module.LLM = llm  # type: ignore[assignment]
         broker = PromptBroker()
         manager = SessionManager(
@@ -80,15 +84,15 @@ async def _paused_mid_reply(tmp_path: Path, then: str) -> None:
         try:
             active = manager.start_new("pause me")
             sid = active.session_id
-            await _wait_for(lambda: turns("W") == 1 and turns("CEO") == 3)
+            await wait_for(lambda: turns("W") == 1 and turns("CEO") == 3)
             await manager.pause(sid)
             assert active.hold == "pausing"
-            await _wait_for(lambda: active.finishing == 1)  # the worker, mid-reply
+            await wait_for(lambda: active.finishing == 1)  # the worker, mid-reply
             await asyncio.sleep(0.6)
             assert active.hold == "pausing", "paused while a reply was being written"
 
             llm.release.set()
-            await _wait_for(lambda: active.hold == "paused")
+            await wait_for(lambda: active.hold == "paused")
             assert turns("CEO") == 3, "the CEO called the model while paused"
             org = active.org
             assert org is not None
@@ -108,7 +112,7 @@ async def _paused_mid_reply(tmp_path: Path, then: str) -> None:
             if then == "resume":
                 await manager.unpause(sid)
                 assert active.hold is None
-                await _wait_for(lambda: broker.pending_for(sid) is not None)
+                await wait_for(lambda: broker.pending_for(sid) is not None)
                 assert turns("CEO") == 4  # its next turn: complete
                 broker.reply(broker.pending_for(sid).id, None)  # type: ignore[union-attr]
                 await asyncio.wait_for(active.wait(), 5)
@@ -149,9 +153,6 @@ async def test_what_changes_during_the_save_is_saved_too(tmp_path: Path) -> None
     from taskgenie import runner as runner_module
     from taskgenie.interaction import PromptBroker
     from taskgenie.runner import RunOptions, SessionManager
-    from tests.helpers import quiet_console
-    from tests.test_sessions import _TeamLLM, _wait_for
-    from tests.test_web_ui import isolated
 
     saved_narrator = CONFIG.narrator
     object.__setattr__(CONFIG, "narrator", False)
@@ -173,7 +174,7 @@ async def test_what_changes_during_the_save_is_saved_too(tmp_path: Path) -> None
             during.append("saved")
 
     with isolated(tmp_path):
-        llm = _TeamLLM()
+        llm = TeamLLM()
         llm.release.set()
         agent_module.LLM = llm  # type: ignore[assignment]
         manager = SessionManager(
@@ -184,12 +185,12 @@ async def test_what_changes_during_the_save_is_saved_too(tmp_path: Path) -> None
         )
         try:
             active = manager.start_new("pause me")
-            await _wait_for(lambda: active.org is not None and active.org.agents)
+            await wait_for(lambda: active.org is not None and active.org.agents)
             runner_module.save_snapshot = save
             tell = manager._notify
             manager._notify = paused  # type: ignore[method-assign]
             await manager.pause(active.session_id)
-            await _wait_for(lambda: bool(unsaved))
+            await wait_for(lambda: bool(unsaved))
             assert during, "no save while it was pausing"
             assert unsaved == [False], "paused before it was saved"
         finally:
@@ -207,9 +208,6 @@ async def test_the_model_is_free_while_a_job_runs(tmp_path: Path) -> None:
     and only then is it "paused"."""
     from taskgenie.interaction import PromptBroker
     from taskgenie.runner import RunOptions, SessionManager
-    from tests.helpers import quiet_console
-    from tests.test_sessions import _tc, _wait_for
-    from tests.test_web_ui import isolated
 
     code = (
         "import os, time\n"
@@ -223,7 +221,7 @@ async def test_the_model_is_free_while_a_job_runs(tmp_path: Path) -> None:
             reply = await super().chat(messages, tools, **kwargs)
             if reply["tool_calls"][0]["name"] == "write_file":
                 reply["tool_calls"] = [
-                    _tc("x", "exec_code", language="python", code=code)
+                    tc("x", "exec_code", language="python", code=code)
                 ]
             return reply
 
@@ -251,25 +249,25 @@ async def test_the_model_is_free_while_a_job_runs(tmp_path: Path) -> None:
         go = None
         try:
             active = manager.start_new("time a lap")
-            await _wait_for(lambda: len(llm.requests.get("Dev", [])) == 1)
+            await wait_for(lambda: len(llm.requests.get("Dev", [])) == 1)
             await manager.pause(active.session_id)
             # Dev's reply is still being written: the model is in use.
-            await _wait_for(lambda: (active.hold, active.finishing) == ("pausing", 1))
+            await wait_for(lambda: (active.hold, active.finishing) == ("pausing", 1))
             llm.release.set()
-            await _wait_for(lambda: active.hold == "jobs")
+            await wait_for(lambda: active.hold == "jobs")
             assert (active.finishing, active.jobs) == (0, 1)
             org = active.org
             assert org is not None
             dev = next(a for a in org.agents.values() if a.name == "Dev")
             begun = Path(dev.scratch_dir) / "begun"
-            await _wait_for(begun.exists, 30)  # (a busy machine starts code slowly)
+            await wait_for(begun.exists, 30)  # (a busy machine starts code slowly)
             calls = {who: len(r) for who, r in llm.requests.items()}
             await asyncio.sleep(0.7)  # (the watch looks twice a second)
             assert active.hold == "jobs", "paused before the code had ended"
 
             go = Path(dev.scratch_dir) / "go"
             go.touch()
-            await _wait_for(lambda: active.hold == "paused")
+            await wait_for(lambda: active.hold == "paused")
             assert {w: len(r) for w, r in llm.requests.items()} == calls, "a model call"
             saved = Session.load(active.session_id).data.agents[dev.id]["messages"]
             assert saved[-1]["role"] == "tool" and "42 laps" in saved[-1]["content"]
@@ -278,7 +276,7 @@ async def test_the_model_is_free_while_a_job_runs(tmp_path: Path) -> None:
                 *(("jobs", 0, 1), ("paused", 0, 0))
             ], told
             await manager.unpause(active.session_id)
-            await _wait_for(lambda: len(llm.requests["Dev"]) == 2)
+            await wait_for(lambda: len(llm.requests["Dev"]) == 2)
             assert "42 laps" in str(llm.requests["Dev"][1][-1]["content"])
         finally:
             llm.release.set()
@@ -294,8 +292,6 @@ class _TreeLLM:
     `release` -- then completes. Every request is kept, by who made it."""
 
     def __init__(self) -> None:
-        from tests.helpers import ThreadEvent
-
         self.release = ThreadEvent()
         self.requests: dict[str, list[list[dict[str, Any]]]] = {}
 
@@ -304,8 +300,6 @@ class _TreeLLM:
 
     async def chat(self, messages, tools=None, **_kwargs):
         import json
-
-        from tests.test_sessions import _tc
 
         system = messages[0]["content"]
         who = (
@@ -325,22 +319,22 @@ class _TreeLLM:
         if who == "Dev":
             if n == 0:
                 await self.release.wait()
-                calls = [_tc("f", "write_file", path="notes.md", content="half")]
+                calls = [tc("f", "write_file", path="notes.md", content="half")]
             else:
-                calls = [_tc("d", "complete", report="built")]
+                calls = [tc("d", "complete", report="built")]
         elif n == 0:
             kid, role = ("Lead", "manager") if who == "CEO" else ("Dev", "worker")
             calls = [
-                _tc("h", "hire", name=kid, role_type=role, role_prompt=f"ROLE:{kid}")
+                tc("h", "hire", name=kid, role_type=role, role_prompt=f"ROLE:{kid}")
             ]
         elif n == 1:
             aid = next(r["agent_id"] for r in results if "agent_id" in r)
-            calls = [_tc("a", "assign", agent_id=aid, task="build it")]
+            calls = [tc("a", "assign", agent_id=aid, task="build it")]
         elif n == 2:
             handle = next(r["task_handle"] for r in results if "task_handle" in r)
-            calls = [_tc("w", "await_results", task_handles=[handle])]
+            calls = [tc("w", "await_results", task_handles=[handle])]
         else:
-            calls = [_tc("c", "complete", report=f"{who}: done")]
+            calls = [tc("c", "complete", report=f"{who}: done")]
         return {"content": "", "tool_calls": calls}
 
 
@@ -353,9 +347,6 @@ async def test_a_paused_session_resumes_in_place_after_a_restart(
     were waiting) wait again on the same task handles, without a call to the
     model, and the session ends as it would have -- no question asked."""
     from taskgenie.runner import RESUMED_NOTE, RunOptions, SessionManager
-    from tests.helpers import quiet_console
-    from tests.test_sessions import _wait_for
-    from tests.test_web_ui import isolated
 
     def calls(who: str) -> int:
         return len(llm.requests.get(who, []))
@@ -371,10 +362,10 @@ async def test_a_paused_session_resumes_in_place_after_a_restart(
         try:
             active = first.start_new("build the tree")
             sid = active.session_id
-            await _wait_for(lambda: calls("Dev") == 1 and calls("Lead") == 3)
+            await wait_for(lambda: calls("Dev") == 1 and calls("Lead") == 3)
             await first.pause(sid)
             llm.release.set()
-            await _wait_for(lambda: active.hold == "paused")
+            await wait_for(lambda: active.hold == "paused")
             runs = active.session.data.paused_runs or {}
             modes = {
                 active.org.agents[aid].name: r["mode"]  # type: ignore[union-attr]
@@ -429,13 +420,11 @@ class _AskLLM:
         return "ask"
 
     async def chat(self, messages, tools=None, **_kwargs):
-        from tests.test_sessions import _tc
-
         self.calls += 1
         if self.calls == 1:
-            turn = _tc("q", "ask_user", question="Red or blue?")
+            turn = tc("q", "ask_user", question="Red or blue?")
         else:
-            turn = _tc("c", "complete", report=str(messages[-1]["content"]))
+            turn = tc("c", "complete", report=str(messages[-1]["content"]))
         return {"content": "", "tool_calls": [turn]}
 
 
@@ -445,9 +434,6 @@ async def test_an_answer_given_while_paused_survives_a_stop(tmp_path: Path) -> N
     already), so the resume asked the user for guidance instead."""
     from taskgenie.interaction import PromptBroker
     from taskgenie.runner import RunOptions, SessionManager
-    from tests.helpers import auto_answer, quiet_console
-    from tests.test_sessions import _wait_for
-    from tests.test_web_ui import isolated
 
     with isolated(tmp_path):
         llm = _AskLLM()
@@ -459,12 +445,12 @@ async def test_an_answer_given_while_paused_survives_a_stop(tmp_path: Path) -> N
         try:
             active = first.start_new("paint it")
             sid = active.session_id
-            await _wait_for(lambda: broker.pending_for(sid) is not None)
+            await wait_for(lambda: broker.pending_for(sid) is not None)
             await first.pause(sid)
-            await _wait_for(lambda: active.hold == "paused")
+            await wait_for(lambda: active.hold == "paused")
             assert active.session.data.paused_runs == {}, "nobody was running"
             broker.reply(broker.pending_for(sid).id, "blue")  # type: ignore[union-attr]
-            await _wait_for(
+            await wait_for(
                 lambda: bool(Session.load(sid, agents=False).data.paused_runs)
             )
             assert active.hold == "paused" and llm.calls == 1
@@ -491,9 +477,6 @@ async def test_a_pause_is_paused_only_once_its_on_disk(tmp_path: Path) -> None:
     from taskgenie import session as session_module
     from taskgenie.interaction import PromptBroker
     from taskgenie.runner import RunOptions, SessionManager
-    from tests.helpers import quiet_console
-    from tests.test_sessions import _TeamLLM, _wait_for
-    from tests.test_web_ui import isolated
 
     write = session_module._atomic_write_text
     retry = runner_module.HOLD_SAVE_RETRY_SECONDS
@@ -504,7 +487,7 @@ async def test_a_pause_is_paused_only_once_its_on_disk(tmp_path: Path) -> None:
         raise OSError(28, "No space left on device")
 
     with isolated(tmp_path):
-        llm = _TeamLLM()
+        llm = TeamLLM()
         agent_module.LLM = llm  # type: ignore[assignment]
         manager = SessionManager(
             broker=PromptBroker(), console=quiet_console(), options=RunOptions()
@@ -512,14 +495,14 @@ async def test_a_pause_is_paused_only_once_its_on_disk(tmp_path: Path) -> None:
         runner_module.HOLD_SAVE_RETRY_SECONDS = 0.1
         try:
             active = manager.start_new("pause me")
-            await _wait_for(lambda: sum(llm.turns.values()) == 4)
+            await wait_for(lambda: sum(llm.turns.values()) == 4)
             session_module._atomic_write_text = full_disk
             await manager.pause(active.session_id)
             llm.release.set()
-            await _wait_for(lambda: len(failed) >= 3)  # (it tries again)
+            await wait_for(lambda: len(failed) >= 3)  # (it tries again)
             assert active.hold == "pausing" and active.finishing == 0, active.hold
             session_module._atomic_write_text = write
-            await _wait_for(lambda: active.hold == "paused")
+            await wait_for(lambda: active.hold == "paused")
             saved = Session.load(active.session_id)
             assert saved.data.paused_runs, "paused, but where isn't on disk"
         finally:
@@ -535,8 +518,6 @@ class _BlockedLeadLLM(_TreeLLM):
     asks the user about it."""
 
     async def chat(self, messages, tools=None, **_kwargs):
-        from tests.test_sessions import _tc
-
         system = messages[0]["content"]
         who = "Lead" if "ROLE:Lead" in system else "CEO"
         if "ROLE:Dev" not in system:
@@ -544,9 +525,9 @@ class _BlockedLeadLLM(_TreeLLM):
             if (who, n) in (("Lead", 2), ("CEO", 3)):
                 self.requests[who].append([dict(m) for m in messages])
                 call = (
-                    _tc("b", "report_blocker", reason="no key", needs="an API key")
+                    tc("b", "report_blocker", reason="no key", needs="an API key")
                     if who == "Lead"
-                    else _tc("q", "ask_user", question="API key?")
+                    else tc("q", "ask_user", question="API key?")
                 )
                 return {"content": "", "tool_calls": [call]}
         return await super().chat(messages, tools)
@@ -558,9 +539,6 @@ async def test_a_blocked_managers_workers_resume_in_place(tmp_path: Path) -> Non
     hadn't "come back")."""
     from taskgenie.interaction import PromptBroker
     from taskgenie.runner import RESUMED_NOTE, RunOptions, SessionManager
-    from tests.helpers import quiet_console
-    from tests.test_sessions import _wait_for
-    from tests.test_web_ui import isolated
 
     with isolated(tmp_path):
         llm = _BlockedLeadLLM()
@@ -572,11 +550,11 @@ async def test_a_blocked_managers_workers_resume_in_place(tmp_path: Path) -> Non
         try:
             active = first.start_new("build the tree")
             sid = active.session_id
-            await _wait_for(lambda: broker.pending_for(sid) is not None)
-            await _wait_for(lambda: len(llm.requests.get("Dev", [])) == 1)
+            await wait_for(lambda: broker.pending_for(sid) is not None)
+            await wait_for(lambda: len(llm.requests.get("Dev", [])) == 1)
             await first.pause(sid)
             llm.release.set()
-            await _wait_for(lambda: active.hold == "paused")
+            await wait_for(lambda: active.hold == "paused")
         finally:
             await first.shutdown()
 
@@ -586,15 +564,15 @@ async def test_a_blocked_managers_workers_resume_in_place(tmp_path: Path) -> Non
         )
         try:
             again = second.resume(sid)
-            await _wait_for(lambda: broker.pending_for(sid) is not None)
-            await _wait_for(lambda: len(llm.requests["Dev"]) == 2, timeout=4)
+            await wait_for(lambda: broker.pending_for(sid) is not None)
+            await wait_for(lambda: len(llm.requests["Dev"]) == 2, timeout=4)
             org = again.org
             assert org is not None
 
             def status() -> dict[str, str]:
                 return {a.name: a.status for a in list(org.agents.values())}
 
-            await _wait_for(lambda: status()["Dev"] == "done")
+            await wait_for(lambda: status()["Dev"] == "done")
             assert status()["Lead"] == "blocked", status()
             lead = next(a for a in org.agents.values() if a.name == "Lead")
             unread = await again.call(lead._undelivered_results)

@@ -13,9 +13,8 @@ import sys
 
 from taskgenie.events import BUS, SESSION_ID
 from taskgenie.org import Org, current_org
-from tests.test_review_full1 import _dangling, _team
-from tests.test_review_rt4 import ScriptLLM, _install, reply, tc
-from tests.test_sessions import _wait_for
+from tests.fakes import ScriptLLM, reply
+from tests.helpers import dangling, install, make_team, tc, wait_for
 
 
 async def test_a_second_run_is_refused_and_the_first_goes_on() -> None:
@@ -28,12 +27,12 @@ async def test_a_second_run_is_refused_and_the_first_goes_on() -> None:
         return reply(tc("c", "complete", report="done"))
 
     llm = ScriptLLM({"Dev": dev})
-    restore = _install(llm)
+    restore = install(llm)
     try:
-        _boss, _mgr, worker = _team()
+        _boss, _mgr, worker = make_team()
         first = asyncio.ensure_future(worker.run("build it"))
         worker._own_run(first)
-        await _wait_for(lambda: llm.turns.get("Dev") == 1)
+        await wait_for(lambda: llm.turns.get("Dev") == 1)
         before = list(worker.messages)
         for second in (worker.run("again"), worker.resume_paused("again", [], None)):
             try:
@@ -58,14 +57,14 @@ async def test_a_call_left_unanswered_doesnt_end_the_agent() -> None:
     request. A turn that ends early answers its calls; should one forget, the
     next turn does, before the request -- and says so in the log."""
     llm = ScriptLLM({"Dev": lambda _n, _m: reply(tc("c", "complete", report="done"))})
-    restore = _install(llm)
+    restore = install(llm)
     said: list[str] = []
     handler = logging.Handler()
     handler.emit = lambda r: said.append(r.getMessage())  # type: ignore[method-assign]
     log = logging.getLogger("taskgenie.agent")
     log.addHandler(handler)
     try:
-        _boss, _mgr, worker = _team()
+        _boss, _mgr, worker = make_team()
         call = {"name": "list_workspace", "arguments": "{}"}
         worker.messages.append(
             {
@@ -76,7 +75,7 @@ async def test_a_call_left_unanswered_doesnt_end_the_agent() -> None:
         )
         worker.inbox.append({"text": "How is it going?"})
         assert (await worker.run("build it")).kind == "done"
-        assert not _dangling(worker.messages), worker.messages
+        assert not dangling(worker.messages), worker.messages
         roles = [m["role"] for m in worker.messages]
         at = roles.index("assistant")
         assert roles[at + 1] == "tool", roles  # right after its call
@@ -93,9 +92,9 @@ async def test_a_call_left_unanswered_doesnt_end_the_agent() -> None:
 async def test_a_note_never_looks_like_the_task() -> None:
     """A compaction keeps the latest instruction word for word: a note of the
     harness's own that it doesn't know would replace the agent's task there."""
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     try:
-        _boss, _mgr, worker = _team()
+        _boss, _mgr, worker = make_team()
         try:
             worker._add_note("By the way, the weather is nice.")
         except ValueError as e:
@@ -114,10 +113,10 @@ async def test_a_note_never_looks_like_the_task() -> None:
 async def test_an_agents_events_are_its_sessions() -> None:
     """Whoever caused it, and from wherever: an event of no session is
     dropped by the page, the log and the narrator."""
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     queue = BUS.subscribe()
     try:
-        _boss, _mgr, worker = _team()
+        _boss, _mgr, worker = make_team()
         while not queue.empty():
             queue.get_nowait()
         assert SESSION_ID.get() is None
@@ -139,10 +138,10 @@ async def test_an_agents_events_are_its_sessions() -> None:
 
 
 async def test_a_notice_isnt_the_users_words() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     queue = BUS.subscribe()
     try:
-        _boss, mgr, _worker = _team()
+        _boss, mgr, _worker = make_team()
         mgr.status = "working"  # (idle, it would wake for the user's)
         while not queue.empty():
             queue.get_nowait()

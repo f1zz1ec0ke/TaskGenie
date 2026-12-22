@@ -21,9 +21,7 @@ from taskgenie.runner import RunOptions, SessionManager
 from taskgenie.session import NAME_CHARS, Session, clean_name
 from taskgenie.tools.registry import REGISTRY
 from taskgenie.web.hub import CommandError, Connection, WebHub
-from tests.helpers import ThreadEvent, quiet_console
-from tests.test_sessions import _tc, _wait_for
-from tests.test_web_ui import isolated
+from tests.helpers import ThreadEvent, isolated, quiet_console, tc, wait_for
 
 TASK = "# Task\n\nBuild a platformer with ball pits.\nIt must run in a browser, and ..."
 
@@ -47,9 +45,9 @@ class _NamingLLM:
             if told:
                 await self.go.wait()
             name = self.names[len(told)]
-            calls = [_tc(f"n{len(told)}", "name_session", name=name)]
+            calls = [tc(f"n{len(told)}", "name_session", name=name)]
         else:
-            calls = [_tc("c", "complete", report="done")]
+            calls = [tc("c", "complete", report="done")]
         return {"content": "", "tool_calls": calls}
 
 
@@ -99,15 +97,15 @@ async def test_the_ceo_names_it_the_users_name_stays(tmp_path: Path) -> None:
                 view = hub.views[sid].session_json()["info"]["name"]
                 return [view, *(r["name"] for r in hub.server_state()["running"])]
 
-            await _wait_for(lambda: active.session.name == "Ball-pit platformer")
-            await _wait_for(lambda: shown() == ["Ball-pit platformer"] * 2)
+            await wait_for(lambda: active.session.name == "Ball-pit platformer")
+            await wait_for(lambda: shown() == ["Ball-pit platformer"] * 2)
 
             rename = {"t": "rename_session", "session_id": sid}
             out = await hub.handle(conn, {**rename, "name": "  My game\n"})
             assert out == {"name": "My game"}
-            await _wait_for(lambda: shown() == ["My game"] * 2)
+            await wait_for(lambda: shown() == ["My game"] * 2)
             # On disk soon, though no agent has done anything since.
-            await _wait_for(lambda: Session.list_all()[0]["name"] == "My game")
+            await wait_for(lambda: Session.list_all()[0]["name"] == "My game")
             for bad, why in ((" ", "a name first"), ('""', "can't be empty")):
                 try:
                     await hub.handle(conn, {**rename, "name": bad})
@@ -116,7 +114,7 @@ async def test_the_ceo_names_it_the_users_name_stays(tmp_path: Path) -> None:
                     assert why in str(e), e
 
             llm.go.set()  # the CEO tries again
-            await _wait_for(lambda: broker.pending_for(sid) is not None)
+            await wait_for(lambda: broker.pending_for(sid) is not None)
             assert 'named this session "My game"' in llm.told[1], llm.told
             await manager.stop(sid)
             saved = Session.load(sid, agents=False)

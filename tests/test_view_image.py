@@ -12,7 +12,6 @@ import os
 import struct
 import sys
 import tempfile
-import zlib
 from pathlib import Path
 from typing import Any
 
@@ -29,23 +28,8 @@ from taskgenie.images import ImageReply, image_info, image_tokens, url_tokens
 from taskgenie.org import current_org
 from taskgenie.tools import work
 from taskgenie.tools.registry import REGISTRY
-from tests.test_loop import ScriptedLLM, tc
-
-
-def _png(width: int, height: int) -> bytes:
-    """A real (tiny, grey) PNG of this size."""
-
-    def chunk(kind: bytes, body: bytes) -> bytes:
-        crc = zlib.crc32(kind + body) & 0xFFFFFFFF
-        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", crc)
-
-    rows = b"".join(b"\x00" + b"\x80" * width for _ in range(height))
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
-        + chunk(b"IDAT", zlib.compress(rows))
-        + chunk(b"IEND", b"")
-    )
+from tests.fakes import ScriptedLLM, api_refusal
+from tests.helpers import make_png, png_header, tc
 
 
 def _jpeg(width: int, height: int) -> bytes:
@@ -57,7 +41,7 @@ def _jpeg(width: int, height: int) -> bytes:
 
 
 def test_what_a_picture_is() -> None:
-    assert image_info(_png(1280, 720)) == images.ImageInfo("image/png", 1280, 720)
+    assert image_info(make_png(1280, 720)) == images.ImageInfo("image/png", 1280, 720)
     assert image_info(_jpeg(640, 480)) == images.ImageInfo("image/jpeg", 640, 480)
     assert image_info(b"GIF89a" + struct.pack("<HH", 32, 16) + b"\x00" * 8).width == 32
     vp8x = (
@@ -92,7 +76,7 @@ def test_what_a_picture_costs() -> None:
     assert image_tokens(10, 10) == images.MIN_IMAGE_TOKENS
     assert image_tokens(20000, 20000) == images.MAX_IMAGE_TOKENS
     assert image_tokens(None, None) == images.MAX_IMAGE_TOKENS
-    url = images.data_url("image/png", _png(1280, 720))
+    url = images.data_url("image/png", make_png(1280, 720))
     assert url_tokens(url) == 920, "read from the header alone"
     # A JPEG's size comes after its metadata: read from the first 64 KB;
     # buried past them, it counts as the most.
@@ -126,15 +110,15 @@ def _agent_with_folders() -> work.Any:
 def test_view_image_reads_safely() -> None:
     a = _agent_with_folders()
     Path(a.workspace_dir, "shots").mkdir()
-    Path(a.workspace_dir, "shots", "title.png").write_bytes(_png(1280, 720))
-    Path(a.scratch_dir, "s.png").write_bytes(_png(64, 64))
+    Path(a.workspace_dir, "shots", "title.png").write_bytes(make_png(1280, 720))
+    Path(a.scratch_dir, "s.png").write_bytes(make_png(64, 64))
     Path(a.workspace_dir, "logo.svg").write_text("<svg/>", encoding="utf-8")
 
     reply = work._view_image_io(a, {"path": "shots/title.png"})
     assert isinstance(reply, ImageReply)
     assert reply.text.startswith("workspace/shots/title.png: PNG, 1280x720, ")
     assert reply.url.startswith("data:image/png;base64,")
-    assert base64.b64decode(reply.url.split(",", 1)[1]) == _png(1280, 720)
+    assert base64.b64decode(reply.url.split(",", 1)[1]) == make_png(1280, 720)
     scratch = work._view_image_io(a, {"path": "s.png", "area": "scratch"})
     assert isinstance(scratch, ImageReply) and "64x64" in scratch.text
 
@@ -165,20 +149,6 @@ def test_view_image_reads_safely() -> None:
     print("[view_image_reads_safely] OK")
 
 
-def _png_header(width: int, height: int) -> bytes:
-    """Just a PNG's signature and IHDR: enough to say its size (a picture
-    that big needn't be built to test that it's refused)."""
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
-    crc = zlib.crc32(b"IHDR" + ihdr) & 0xFFFFFFFF
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + struct.pack(">I", 13)
-        + b"IHDR"
-        + ihdr
-        + struct.pack(">I", crc)
-    )
-
-
 def test_a_huge_picture_is_refused() -> None:
     """A few hundred KB of PNG can hold a 30000x30000 picture the server
     (and the browser) would decode in full: refused, with how to fix it."""
@@ -188,7 +158,7 @@ def test_a_huge_picture_is_refused() -> None:
         ("long.png", (20000, 100), False),  # past the side limit
         ("big.png", (6000, 6000), True),  # 36 megapixels: fine
     ):
-        Path(a.workspace_dir, name).write_bytes(_png_header(w, h))
+        Path(a.workspace_dir, name).write_bytes(png_header(w, h))
         reply = work._view_image_io(a, {"path": name})
         if ok:
             assert isinstance(reply, ImageReply), reply
@@ -215,16 +185,6 @@ def test_a_pipe_is_refused_not_waited_on() -> None:
         )
     assert isinstance(reply, str) and "not a regular file" in reply, reply
     print("[a_pipe_is_refused_not_waited_on] OK")
-
-
-def _refusal(status: int, message: str) -> Exception:
-    import httpx
-    from openai import BadRequestError, InternalServerError
-
-    request = httpx.Request("POST", "http://x/v1/chat/completions")
-    response = httpx.Response(status, request=request)
-    error = BadRequestError if status == 400 else InternalServerError
-    return error(message, response=response, body=None)
 
 
 async def test_a_server_that_refuses_pictures() -> None:
@@ -287,8 +247,8 @@ async def test_a_server_that_refuses_pictures() -> None:
             ]
         return out
 
-    good = images.data_url("image/png", _png(8, 8))
-    bad = images.data_url("image/png", _png(9, 9))
+    good = images.data_url("image/png", make_png(8, 8))
+    bad = images.data_url("image/png", make_png(9, 9))
 
     # 1. A model that takes no pictures (400, or llama.cpp's 500): the check
     # is refused too, and no picture goes to it again.
@@ -309,7 +269,7 @@ async def test_a_server_that_refuses_pictures() -> None:
         ) -> Any:
             sent.append(kwargs["messages"])
             if urls_in(kwargs["messages"]):
-                raise _refusal(status, message)
+                raise api_refusal(status, message)
             return ok_reply()
 
         client = client_with(text_only)
@@ -345,7 +305,7 @@ async def test_a_server_that_refuses_pictures() -> None:
     async def one_unreadable(**kwargs: Any) -> Any:
         sent.append(kwargs["messages"])
         if bad in urls_in(kwargs["messages"]):
-            raise _refusal(400, "Failed to load image")
+            raise api_refusal(400, "Failed to load image")
         return ok_reply()
 
     client = client_with(one_unreadable)
@@ -365,7 +325,7 @@ async def test_a_server_that_refuses_pictures() -> None:
     async def hiccup(**kwargs: Any) -> Any:
         attempts.append(1)
         if len(attempts) == 1:
-            raise _refusal(500, "vision encoder ran out of memory")
+            raise api_refusal(500, "vision encoder ran out of memory")
         return ok_reply()
 
     saved_retry = CONFIG.llm_retry_seconds
@@ -380,7 +340,7 @@ async def test_a_server_that_refuses_pictures() -> None:
 
     # 4. A refusal that isn't about pictures stays what it was.
     async def refuse_all(**kwargs: Any) -> Any:
-        raise _refusal(400, "Invalid tool schema")
+        raise api_refusal(400, "Invalid tool schema")
 
     client = client_with(refuse_all)
     try:
@@ -393,7 +353,7 @@ async def test_a_server_that_refuses_pictures() -> None:
 
     # And view_image tells an agent whose model takes no pictures.
     a = _agent_with_folders()
-    Path(a.workspace_dir, "shot.png").write_bytes(_png(8, 8))
+    Path(a.workspace_dir, "shot.png").write_bytes(make_png(8, 8))
     model = llm_module.LLM._model
     llm_module.LLM.no_pictures.add(model)  # type: ignore[arg-type]
     try:
@@ -585,7 +545,7 @@ async def test_the_agent_sees_the_picture() -> None:
     org.workspace_root = tempfile.mkdtemp()
     org.scratch_root = tempfile.mkdtemp()
     try:
-        Path(org.workspace_root, "title.png").write_bytes(_png(320, 200))
+        Path(org.workspace_root, "title.png").write_bytes(make_png(320, 200))
         worker = Agent(
             name="Viewer", role_type="worker", system_prompt="You are Viewer, a worker."
         )

@@ -26,7 +26,7 @@ from taskgenie.session import Session
 from taskgenie.tools.registry import REGISTRY
 
 # Reuse the EscalationLLM from test_loop so we get the same blocker chain.
-from tests.test_loop import EscalationLLM
+from tests.fakes import EscalationLLM
 
 
 def _reset(mock_llm, data_dir):

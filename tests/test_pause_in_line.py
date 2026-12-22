@@ -29,11 +29,8 @@ from taskgenie.interaction import PromptBroker
 from taskgenie.prompts import worker_prompt
 from taskgenie.runner import RunOptions, SessionManager
 from taskgenie.session import Session
-from tests.helpers import quiet_console
-from tests.test_review_rt4 import _install
-from tests.test_server_errors import _chunk, _say, _sse, serving
-from tests.test_sessions import _wait_for
-from tests.test_web_ui import isolated
+from tests.fakes import say, serving, sse, sse_chunk
+from tests.helpers import install, isolated, quiet_console, wait_for
 
 ONE_SLOT = {"max_concurrent_llm": 1}
 
@@ -55,8 +52,8 @@ async def _calls(request: web.Request, *calls: dict[str, Any]) -> web.StreamResp
         }
         for i, c in enumerate(calls)
     ]
-    return await _sse(
-        request, _chunk({"tool_calls": deltas}, "tool_calls"), b"data: [DONE]\n\n"
+    return await sse(
+        request, sse_chunk({"tool_calls": deltas}, "tool_calls"), b"data: [DONE]\n\n"
     )
 
 
@@ -134,7 +131,7 @@ async def test_a_pause_empties_the_line(tmp_path: Path) -> None:
     company = Company(4)
     async with _session(tmp_path, company) as (manager, active, client):
         line = client.scheduler.busy_snapshot
-        await _wait_for(lambda: len(company.workers()) == 1 and line() == (1, 3))
+        await wait_for(lambda: len(company.workers()) == 1 and line() == (1, 3))
         first = company.workers()[0]
         told: list[int] = []
         tell = manager._notify
@@ -146,20 +143,20 @@ async def test_a_pause_empties_the_line(tmp_path: Path) -> None:
 
         manager._notify = notify  # type: ignore[method-assign]
         await manager.pause(active.session_id)
-        await _wait_for(lambda: line() == (1, 0), 2)
-        await _wait_for(lambda: (active.hold, active.finishing) == ("pausing", 1))
+        await wait_for(lambda: line() == (1, 0), 2)
+        await wait_for(lambda: (active.hold, active.finishing) == ("pausing", 1))
         assert max(told) == 1, f"counted those that had left the line: {told}"
         await asyncio.sleep(0.6)
         assert active.hold == "pausing", "paused with a reply being written"
 
         company.release.set()
-        await _wait_for(lambda: active.hold == "paused", 5)
+        await wait_for(lambda: active.hold == "paused", 5)
         assert company.workers() == [first], "asked the model while paused"
         assert line() == (0, 0)
 
         await manager.unpause(active.session_id)
         broker = manager.broker
-        await _wait_for(lambda: broker.pending_for(active.session_id) is not None)
+        await wait_for(lambda: broker.pending_for(active.session_id) is not None)
         assert sorted(company.workers()) == ["W0", "W1", "W2", "W3"], company.workers()
         org = active.org
         assert org is not None
@@ -178,13 +175,13 @@ async def test_a_pause_doesnt_wait_for_a_server_thats_down(tmp_path: Path) -> No
         active,
         client,
     ):
-        await _wait_for(lambda: len(company.workers()) == 1)
+        await wait_for(lambda: len(company.workers()) == 1)
         # The reply being written is lost with the server, too.
         company.down = True
         company.release.set()
-        await _wait_for(lambda: client.scheduler.outage is not None)
+        await wait_for(lambda: client.scheduler.outage is not None)
         await manager.pause(active.session_id)
-        await _wait_for(lambda: active.hold == "paused", 3)
+        await wait_for(lambda: active.hold == "paused", 3)
         saved = Session.load(active.session_id).data
         runs = saved.paused_runs or {}
         assert runs, "where each agent was isn't saved"
@@ -194,7 +191,7 @@ async def test_a_pause_doesnt_wait_for_a_server_thats_down(tmp_path: Path) -> No
         assert len(company.asked) == asked, "asked the server while paused"
         await manager.unpause(active.session_id)
         broker = manager.broker
-        await _wait_for(lambda: broker.pending_for(active.session_id) is not None, 15)
+        await wait_for(lambda: broker.pending_for(active.session_id) is not None, 15)
         assert set(company.workers()) == {"W0", "W1", "W2"}
         assert client.scheduler.outage is None
     print("[a_pause_doesnt_wait_for_a_server_thats_down] OK")
@@ -217,11 +214,11 @@ async def test_a_restart_finds_them_where_they_held(tmp_path: Path) -> None:
             try:
                 active = first.start_new("build it all")
                 sid = active.session_id
-                await _wait_for(lambda: client.scheduler.busy_snapshot() == (1, 2))
+                await wait_for(lambda: client.scheduler.busy_snapshot() == (1, 2))
                 await first.pause(sid)
-                await _wait_for(lambda: client.scheduler.busy_snapshot() == (1, 0), 2)
+                await wait_for(lambda: client.scheduler.busy_snapshot() == (1, 0), 2)
                 company.release.set()
-                await _wait_for(lambda: active.hold == "paused", 5)
+                await wait_for(lambda: active.hold == "paused", 5)
             finally:
                 company.release.set()
                 await first.shutdown()
@@ -248,7 +245,7 @@ async def test_a_restart_finds_them_where_they_held(tmp_path: Path) -> None:
 async def _worker(chat: Callable[..., Any], **settings: Any):
     """A worker, its client (one slot) and a way to take that slot."""
     async with serving(chat, **{**ONE_SLOT, **settings}) as (_server, client):
-        restore = _install(client)
+        restore = install(client)
         archivist_module.LLM, saved = client, archivist_module.LLM  # type: ignore[assignment]
         prompt = worker_prompt("Dev", "Boss", "Build.")
         dev = Agent(name="Dev", role_type="worker", system_prompt=prompt)
@@ -271,10 +268,10 @@ async def test_one_agent_paused_in_line_hears_what_came_meanwhile() -> None:
     async with _worker(chat) as (dev, client):
         async with client.scheduler.slot("worker"):
             run = asyncio.ensure_future(dev.run("build it"))
-            await _wait_for(lambda: client.scheduler.busy_snapshot() == (1, 1))
+            await wait_for(lambda: client.scheduler.busy_snapshot() == (1, 1))
             assert not dev.settled() and dev.at_model
             dev.pause()
-            await _wait_for(dev.settled, 2)
+            await wait_for(dev.settled, 2)
             assert client.scheduler.busy_snapshot() == (1, 0), "still in line"
             dev.post_user_message("Use blue.")
         await asyncio.sleep(0.1)
@@ -316,7 +313,7 @@ async def test_the_reply_being_written_is_never_cut() -> None:
         await asyncio.sleep(0.2)
         assert not dev.settled() and dev._call is not None, "cut off mid-reply"
         go.set()
-        await _wait_for(dev.settled, 2)  # (it failed: held before the next try)
+        await wait_for(dev.settled, 2)  # (it failed: held before the next try)
         await asyncio.sleep(0.6)
         assert len(asked) == 1, "tried again while paused"
         dev.resume()
@@ -330,7 +327,7 @@ async def test_fired_or_stopped_in_line_it_ends() -> None:
     there: it ends -- it isn't taken for the pause's doing and tried again."""
 
     async def chat(request: web.Request, _body: dict[str, Any]) -> web.StreamResponse:
-        return await _say(request, "no")
+        return await say(request, "no")
 
     for paused in (False, True):
         async with (
@@ -338,7 +335,7 @@ async def test_fired_or_stopped_in_line_it_ends() -> None:
             client.scheduler.slot("worker"),
         ):
             run = asyncio.ensure_future(dev.run("build it"))
-            await _wait_for(lambda: client.scheduler.busy_snapshot() == (1, 1))
+            await wait_for(lambda: client.scheduler.busy_snapshot() == (1, 1))
             if paused:
                 dev.pause()  # (and cancelled in the same breath)
             run.cancel()
@@ -357,7 +354,7 @@ async def test_a_compaction_holds_in_line_too() -> None:
 
     async def chat(request: web.Request, body: dict[str, Any]) -> web.StreamResponse:
         asked.append(str(body["messages"][-1]["content"]))
-        return await _say(request, "Built the first half.")
+        return await say(request, "Built the first half.")
 
     for forced in (False, True):
         asked.clear()
@@ -371,10 +368,10 @@ async def test_a_compaction_holds_in_line_too() -> None:
             try:
                 async with client.scheduler.slot("worker"):
                     work = asyncio.ensure_future(dev._maybe_compact(force=forced))
-                    await _wait_for(lambda: client.scheduler.busy_snapshot() == (1, 1))
+                    await wait_for(lambda: client.scheduler.busy_snapshot() == (1, 1))
                     assert dev.at_model
                     dev.pause()
-                    await _wait_for(lambda: dev._held, 2)
+                    await wait_for(lambda: dev._held, 2)
                     assert client.scheduler.busy_snapshot() == (1, 0), "still in line"
                     dev.post_user_message("Use blue.")
                 await asyncio.sleep(1.2)

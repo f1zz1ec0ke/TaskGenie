@@ -28,7 +28,7 @@ from taskgenie.runner import snapshot
 from taskgenie.session import Session, agent_file_name
 from taskgenie.versions import WorkspaceVersions, git_dir_for
 from taskgenie.viewmodel import ViewModel
-from tests.test_web_ui import isolated
+from tests.helpers import isolated
 
 
 def _count_writes() -> tuple[list[str], Any]:

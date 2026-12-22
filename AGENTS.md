@@ -31,6 +31,7 @@ Two storage zones per session:
 | `taskgenie/org.py` | `Org`: one session's agents (by id) and its scratch / workspace roots; `current_org()`. |
 | `taskgenie/events.py` | In-process `EventBus`. Subscribers get `asyncio.Queue`s on their own loop; publishing from another thread hands events over with `call_soon_threadsafe`. |
 | `taskgenie/result.py` | `RunResult` dataclass + `to_tool_payload()` (the JSON shape parents see via `await_results`). |
+| `taskgenie/deliverables.py` | A lead's list of what it has to deliver (`Agent.deliverables`). An item's state comes from the tasks assigned for it and the lead's `review`; done = accepted. No I/O, no events: `Agent._items_changed` publishes what a change returns. |
 | `taskgenie/prompts.py` | System prompts for CEO / manager / worker, plus the archivist's prompt. Load-bearing for behaviour. |
 | `taskgenie/context.py` | Token counting + tool-output dumping (large tool replies spill to scratch with an in-message pointer). |
 | `taskgenie/archivist.py` | History compaction: the agent summarises itself in its own conversation (default), the Archivist only after an overflow; splices summary + fact sheet + pinned instruction; the replaced messages go to files in the agent's scratch (`_save_history`). At a share of the window, or before a new task on top of a long history (`Agent._long_history_before`). Pure async function (no bus emits) raising `CompactionSkipped` / `CompactionTransientFailure` so the agent caller distinguishes outcomes. |
@@ -220,10 +221,11 @@ failing version to support, such as sessions saved before a field existed
   Tests print `[name] OK` per case and a summary at the end.
   `tests/` is a package so `tests.helpers` resolves even when another
   `tests` package is installed in site-packages.
-- New behaviour gets a test in either:
-  - The matching `tests/test_review_*.py` if it's part of a review
-    cluster, or
-  - A new `tests/test_<topic>.py` for distinct features.
+- Tests are filed by topic: new behaviour gets its test in the
+  `tests/test_<topic>.py` it belongs to, or a new one. What several files
+  use is in `tests/helpers.py` (teams, waiting, settings) and
+  `tests/fakes.py` (scripted models and servers, web clients): never
+  imported from another test file.
 - Mock LLM `.chat()` methods MUST accept `**_kwargs` (the real call
   passes `lane`, `agent_id`, `label`, `on_delta`, `conversation`, ...),
   and so must stand-ins for `compact_messages` (it gets `agent_id`).
@@ -243,8 +245,7 @@ failing version to support, such as sessions saved before a field existed
   only the model's slots; `python scripts/web_smoke.py` drives a browser.
 - Use `tempfile.mkdtemp()` not `with TemporaryDirectory() as d:` for
   scratch roots that need to outlive the immediate scope -- the
-  context-manager form deletes the dir before the test runs (round 2
-  tripped on this).
+  context-manager form deletes the dir before the test runs.
 - Mutating `CONFIG.data_dir` in a test: wrap in try/finally to
   restore. Otherwise within-process test pollution.
 - Tests don't read `.env` (`tests/__init__.py` sets `TASKGENIE_ENV_FILE`

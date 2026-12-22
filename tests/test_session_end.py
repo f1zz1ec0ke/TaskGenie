@@ -36,9 +36,15 @@ from taskgenie.runner import (
 )
 from taskgenie.session import Session
 from taskgenie.web.hub import CommandError, Connection, WebHub
-from tests.helpers import BusRecorder, ThreadEvent, auto_answer, quiet_console
-from tests.test_sessions import _wait_for
-from tests.test_web_ui import _tc, isolated
+from tests.helpers import (
+    BusRecorder,
+    ThreadEvent,
+    auto_answer,
+    isolated,
+    quiet_console,
+    tc,
+    wait_for,
+)
 
 
 class _Script:
@@ -60,7 +66,7 @@ class _Script:
         return {"content": "", "tool_calls": turn}
 
 
-_DONE = [_tc("c", "complete", report="done")]
+_DONE = [tc("c", "complete", report="done")]
 
 
 async def test_a_message_after_the_end_is_refused_not_lost(tmp_path: Path) -> None:
@@ -88,13 +94,13 @@ async def test_a_message_after_the_end_is_refused_not_lost(tmp_path: Path) -> No
         try:
             first = manager.start_new("first job")
             sid = first.session_id
-            await _wait_for(lambda: broker.pending_for(sid) is not None)
+            await wait_for(lambda: broker.pending_for(sid) is not None)
             assert [r["session_id"] for r in hub.server_state()["running"]] == [sid]
             ceo = first.ceo
             assert ceo is not None
             broker.reply(broker.pending_for(sid).id, "/done")  # type: ignore[union-attr]
-            await _wait_for(lambda: hub.views[sid].phase == "ended")
-            await _wait_for(lambda: first.closing)
+            await wait_for(lambda: hub.views[sid].phase == "ended")
+            await wait_for(lambda: first.closing)
             assert not first.finished.done(), "still writing its closing entry"
 
             assert hub.server_state()["running"] == [], "listed as running"
@@ -121,13 +127,13 @@ async def test_a_message_after_the_end_is_refused_not_lost(tmp_path: Path) -> No
 
             # Its slot (there's one) is free for another...
             second = manager.start_new("second job")
-            await _wait_for(lambda: broker.pending_for(second.session_id) is not None)
+            await wait_for(lambda: broker.pending_for(second.session_id) is not None)
             assert not first.finished.done()
             # ... and resuming it doesn't wait for the story.
             manager.max_sessions = 2
             again = await asyncio.wait_for(manager.resume_async(sid), 5)
             assert first.finished.done() and again.running
-            await _wait_for(lambda: broker.pending_for(sid) is not None)
+            await wait_for(lambda: broker.pending_for(sid) is not None)
         finally:
             told.set()
             await manager.shutdown()
@@ -206,9 +212,9 @@ async def test_a_headless_answer_is_the_result(tmp_path: Path) -> None:
     """A headless CEO that answers with `reply_to_user` and `stand_by`: exit
     code 0 and not a word on stdout."""
     script = (
-        [_tc("a", "reply_to_user", text="The answer is 4.")],
-        [_tc("b", "reply_to_user", text="(In base 10.)")],
-        [_tc("s", "stand_by", note="answered")],
+        [tc("a", "reply_to_user", text="The answer is 4.")],
+        [tc("b", "reply_to_user", text="(In base 10.)")],
+        [tc("s", "stand_by", note="answered")],
     )
     copy = tmp_path / "answer.html"
     with isolated(tmp_path):
@@ -239,8 +245,8 @@ async def test_a_headless_question_is_asked_on_resume(tmp_path: Path) -> None:
     """A headless run that ends on a question (exit code 2) was saved as
     abandoned: resumed with a user there, it offered a follow-up, and the
     question was gone."""
-    asks = [_tc("q", "ask_user", question="Red or blue?")]
-    blocked = [_tc("b", "report_blocker", reason="no key", needs="an API key")]
+    asks = [tc("q", "ask_user", question="Red or blue?")]
+    blocked = [tc("b", "report_blocker", reason="no key", needs="an API key")]
     with isolated(tmp_path):
         for turn, status, kind in (
             (asks, "asking", "question"),
@@ -276,7 +282,7 @@ async def test_half_an_emoji_doesnt_end_the_session(tmp_path: Path) -> None:
     raised UnicodeEncodeError, and the finished session "crashed"."""
     report = "All done \ud83d and tested."
     with isolated(tmp_path):
-        agent_module.LLM = _Script([_tc("c", "complete", report=report)])  # type: ignore[assignment]
+        agent_module.LLM = _Script([tc("c", "complete", report=report)])  # type: ignore[assignment]
         recorder = BusRecorder()
         try:
             code, out, _err, session = await _headless(lambda m: m.start_new("do it"))
@@ -317,7 +323,7 @@ async def test_an_event_that_cant_be_printed_costs_only_its_line() -> None:
     try:
         for text in ("bad", "good"):
             BUS.publish(Event("error", "a", "Dev", data={"message": text}))
-        await _wait_for(lambda: "good" in out.getvalue(), timeout=3)
+        await wait_for(lambda: "good" in out.getvalue(), timeout=3)
     finally:
         await printer.stop()
     print("[an_event_that_cant_be_printed_costs_only_its_line] OK")

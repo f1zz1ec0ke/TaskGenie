@@ -29,13 +29,11 @@ from aiohttp.test_utils import TestClient, TestServer
 from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
 from taskgenie.artifacts import render_markdown
-from taskgenie.config import CONFIG
 from taskgenie.event_logger import JSONLEventLogger, read_events
 from taskgenie.events import BUS, SESSION_ID, Event, belongs_to
 from taskgenie.interaction import Prompt, PromptBroker, interpret_terminal_line
 from taskgenie.live import LIVE, LiveHub
-from taskgenie.llm import LMStudioClient
-from taskgenie.org import Org, current_org
+from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.runner import RunOptions, SessionManager
 from taskgenie.session import PROJECTS_ROOT_ENV, Session, _projects_root
@@ -45,156 +43,40 @@ from taskgenie.viewmodel import ViewModel
 from taskgenie.web.hub import WebHub, coalesce_deltas
 from taskgenie.web.security import (
     address_allowed,
-    cookie_name,
     load_or_create_token,
     origin_matches,
     parse_networks,
     valid_session_id,
 )
 from taskgenie.web.server import WebApp
-from tests.helpers import quiet_console
-
-TOKEN = "test-token-123"
-
-
-@contextlib.contextmanager
-def isolated(tmp: Path, **config: Any):
-    """Temp data/projects dirs, scratch/workspace roots, no narrator, and
-    a clean registry -- restored afterwards."""
-    saved_config = {k: getattr(CONFIG, k) for k in ("data_dir", "narrator", *config)}
-    saved_env = os.environ.get(PROJECTS_ROOT_ENV)
-    saved_llm = agent_module.LLM
-    saved_roots = (current_org().scratch_root, current_org().workspace_root)
-    object.__setattr__(CONFIG, "data_dir", str(tmp / "data"))
-    object.__setattr__(CONFIG, "narrator", False)
-    for k, v in config.items():
-        object.__setattr__(CONFIG, k, v)
-    os.environ[PROJECTS_ROOT_ENV] = str(tmp / "projects")
-    current_org().agents.clear()
-    current_org().scratch_root = str(tmp / "scratch")
-    current_org().workspace_root = str(tmp / "ws")
-    try:
-        yield
-    finally:
-        for k, v in saved_config.items():
-            object.__setattr__(CONFIG, k, v)
-        if saved_env is None:
-            os.environ.pop(PROJECTS_ROOT_ENV, None)
-        else:
-            os.environ[PROJECTS_ROOT_ENV] = saved_env
-        agent_module.LLM = saved_llm
-        current_org().scratch_root, current_org().workspace_root = saved_roots
-        current_org().agents.clear()
-        LIVE.clear()
-
-
-def _tc(call_id: str, tool: str, /, **args: Any) -> dict[str, Any]:
-    return {"id": call_id, "name": tool, "arguments": json.dumps(args)}
-
+from tests.fakes import (
+    STREAM,
+    TOKEN,
+    FakeManager,
+    FakeStream,
+    chunk,
+    client_with,
+    origin,
+    sign_in,
+    web_client,
+)
+from tests.helpers import auto_answer, isolated, quiet_console, tc
 
 # ---------------------------------------------------------------------------
 # Streaming
 # ---------------------------------------------------------------------------
 
 
-def _chunk(delta: dict[str, Any] | None = None, finish: str | None = None, usage=None):
-    choices = []
-    if delta is not None or finish is not None:
-        d = delta or {}
-        tool_calls = [
-            SimpleNamespace(
-                index=t.get("index"),
-                id=t.get("id"),
-                function=SimpleNamespace(
-                    name=t.get("name"), arguments=t.get("arguments")
-                ),
-            )
-            for t in d.get("tool_calls", [])
-        ] or None
-        choices.append(
-            SimpleNamespace(
-                index=0,
-                delta=SimpleNamespace(
-                    content=d.get("content"),
-                    reasoning_content=d.get("reasoning"),
-                    tool_calls=tool_calls,
-                ),
-                finish_reason=finish,
-            )
-        )
-    return SimpleNamespace(choices=choices, usage=usage)
-
-
-class _FakeStream:
-    def __init__(self, chunks: list[Any], fail_after: int | None = None) -> None:
-        self.chunks = chunks
-        self.fail_after = fail_after
-        self.closed = False
-
-    def __aiter__(self):
-        return self._gen()
-
-    async def _gen(self):
-        for i, c in enumerate(self.chunks):
-            if self.fail_after is not None and i == self.fail_after:
-                # The HTTP library the installed SDK uses (httpx2 for newer
-                # ones: with only httpx's error in the list, this passed
-                # while a real drop ended the agent's run).
-                import importlib
-
-                try:
-                    http = importlib.import_module("httpx2")
-                except ImportError:
-                    http = importlib.import_module("httpx")
-                raise http.ReadError("connection dropped mid-stream")
-            yield c
-
-    async def close(self) -> None:
-        self.closed = True
-
-
-def _client_with(create) -> LMStudioClient:
-    client = LMStudioClient()
-    client._make_client = lambda: SimpleNamespace(  # type: ignore[method-assign]
-        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
-    )
-    client._model = "m"
-    return client
-
-
-STREAM = [
-    _chunk({"reasoning": "Two "}),
-    _chunk({"reasoning": "facets."}),
-    _chunk({"content": "Hiring "}),
-    _chunk({"content": "now."}),
-    _chunk(
-        {"tool_calls": [{"index": 0, "id": "call_a", "name": "hire", "arguments": ""}]}
-    ),
-    _chunk({"tool_calls": [{"index": 0, "arguments": '{"name": "E'}]}),
-    _chunk(
-        {
-            "tool_calls": [
-                {"index": 1, "id": "call_b", "name": "hire", "arguments": '{"name"'}
-            ]
-        }
-    ),
-    _chunk({"tool_calls": [{"index": 0, "arguments": 'ng"}'}]}),
-    _chunk({"tool_calls": [{"index": 1, "arguments": ': "Docs"}'}]}),
-    _chunk(finish="tool_calls"),
-    _chunk(usage=SimpleNamespace(prompt_tokens=120, completion_tokens=30)),
-]
-
-
 async def test_stream_reassembles_reply_and_reports_deltas() -> None:
     seen_requests: list[dict[str, Any]] = []
-    stream = _FakeStream(STREAM)
+    stream = FakeStream(STREAM)
 
     async def create(**kwargs):
         seen_requests.append(kwargs)
         return stream
 
     deltas: list[dict[str, Any]] = []
-    result = await _client_with(create).chat(
+    result = await client_with(create).chat(
         [{"role": "user", "content": "go"}], on_delta=deltas.append, lane="worker"
     )
     assert result["content"] == "Hiring now."
@@ -222,15 +104,15 @@ async def test_stream_reassembles_reply_and_reports_deltas() -> None:
 
 async def test_stream_tolerates_missing_index_and_id() -> None:
     chunks = [
-        _chunk({"tool_calls": [{"name": "complete", "arguments": '{"rep'}]}),
-        _chunk({"tool_calls": [{"arguments": 'ort": "ok"}'}]}),
-        _chunk(finish="tool_calls"),
+        chunk({"tool_calls": [{"name": "complete", "arguments": '{"rep'}]}),
+        chunk({"tool_calls": [{"arguments": 'ort": "ok"}'}]}),
+        chunk(finish="tool_calls"),
     ]
 
     async def create(**kwargs):
-        return _FakeStream(chunks)
+        return FakeStream(chunks)
 
-    result = await _client_with(create).chat(
+    result = await client_with(create).chat(
         [{"role": "user", "content": "x"}], on_delta=lambda d: None, lane="worker"
     )
     assert len(result["tool_calls"]) == 1
@@ -258,9 +140,9 @@ async def test_stream_falls_back_when_server_rejects_stream_options() -> None:
                 response=response,
                 body=None,
             )
-        return _FakeStream(STREAM[:4] + [_chunk(finish="stop")])
+        return FakeStream(STREAM[:4] + [chunk(finish="stop")])
 
-    client = _client_with(create)
+    client = client_with(create)
     result = await client.chat(
         [{"role": "user", "content": "x"}], on_delta=lambda d: None, lane="worker"
     )
@@ -278,7 +160,7 @@ async def test_stream_retry_after_mid_stream_drop_resets_live_view() -> None:
 
     async def create(**kwargs):
         attempts["n"] += 1
-        return _FakeStream(STREAM, fail_after=3 if attempts["n"] == 1 else None)
+        return FakeStream(STREAM, fail_after=3 if attempts["n"] == 1 else None)
 
     import taskgenie.llm as llm_module
 
@@ -291,7 +173,7 @@ async def test_stream_retry_after_mid_stream_drop_resets_live_view() -> None:
     try:
         hub = LiveHub()
         hub.begin("a1", "A")
-        result = await _client_with(create).chat(
+        result = await client_with(create).chat(
             [{"role": "user", "content": "x"}],
             on_delta=lambda d: hub.delta("a1", d),
             lane="worker",
@@ -323,7 +205,7 @@ async def test_non_streaming_captures_reasoning_and_missing_ids() -> None:
             usage=SimpleNamespace(prompt_tokens=5, completion_tokens=2),
         )
 
-    result = await _client_with(create).chat(
+    result = await client_with(create).chat(
         [{"role": "user", "content": "x"}], lane="worker"
     )
     assert result["reasoning"] == "thinking"
@@ -376,7 +258,7 @@ class _StreamingLLM:
         reply = (
             self.replies.pop(0)
             if self.replies
-            else {"content": "", "tool_calls": [_tc("z", "complete", report="ok")]}
+            else {"content": "", "tool_calls": [tc("z", "complete", report="ok")]}
         )
         if on_delta:
             on_delta({"type": "reset"})
@@ -397,7 +279,7 @@ async def test_agent_streams_into_live_hub(tmp_path: Path) -> None:
             [
                 {
                     "content": "working on it",
-                    "tool_calls": [_tc("c", "complete", report="r")],
+                    "tool_calls": [tc("c", "complete", report="r")],
                 }
             ]
         )
@@ -434,12 +316,12 @@ async def test_user_message_is_delivered_at_the_next_turn(tmp_path: Path) -> Non
             [
                 {
                     "content": "first",
-                    "tool_calls": [_tc("a", "list_workspace")],
+                    "tool_calls": [tc("a", "list_workspace")],
                     "wait": gate.wait(),
                 },
                 {
                     "content": "second",
-                    "tool_calls": [_tc("b", "complete", report="done")],
+                    "tool_calls": [tc("b", "complete", report="done")],
                 },
             ]
         )
@@ -472,8 +354,8 @@ async def test_pause_holds_at_the_turn_boundary_until_resume(tmp_path: Path) -> 
     with isolated(tmp_path):
         llm = _StreamingLLM(
             [
-                {"content": "one", "tool_calls": [_tc("a", "list_workspace")]},
-                {"content": "two", "tool_calls": [_tc("b", "complete", report="done")]},
+                {"content": "one", "tool_calls": [tc("a", "list_workspace")]},
+                {"content": "two", "tool_calls": [tc("b", "complete", report="done")]},
             ]
         )
         agent_module.LLM = llm
@@ -887,124 +769,15 @@ def test_coalesce_deltas() -> None:
 # ---------------------------------------------------------------------------
 
 
-class _FakeActive:
-    def __init__(self, session_id: str) -> None:
-        self.session_id = session_id
-        self.running = True
-        self.hold: str | None = None  # (not paused)
-        self.finishing = 0
-        self.jobs = 0
-        self.org = Org(session_id)
-        self.session = SimpleNamespace(
-            session_id=session_id,
-            name=f"task {session_id}",
-            data=SimpleNamespace(task=f"task {session_id}", started_at=""),
-        )
-
-    async def call(self, fn):
-        """As ActiveSession.call for a session on this loop: in its context."""
-        if not self.running:
-            raise RuntimeError("This session isn't running.")
-        token = SESSION_ID.set(self.session_id)
-        try:
-            return fn()
-        finally:
-            SESSION_ID.reset(token)
-
-
-class _FakeManager:
-    """Just enough of SessionManager for the hub and server."""
-
-    def __init__(self) -> None:
-        self.sessions: dict[str, _FakeActive] = {}
-        self.max_sessions = 1
-        self.listeners: list[Any] = []
-        self.started: list[tuple[str, str | None]] = []
-
-    def add_running(self, session_id: str) -> _FakeActive:
-        self.sessions[session_id] = _FakeActive(session_id)
-        return self.sessions[session_id]
-
-    @property
-    def busy(self) -> bool:
-        return bool(self.running())
-
-    def get(self, session_id):
-        return self.sessions.get(session_id) if session_id else None
-
-    def running(self):
-        return [a for a in self.sessions.values() if a.running]
-
-    def is_running(self, session_id) -> bool:
-        active = self.get(session_id)
-        return active is not None and active.running
-
-    def add_listener(self, fn) -> None:
-        self.listeners.append(fn)
-
-    def start_new(self, task: str, project: str | None = None):
-        if len(self.running()) >= self.max_sessions:
-            raise RuntimeError("a session is already running")
-        self.started.append((task, project))
-        return self.add_running("s-new")
-
-    def resume(self, sid):
-        raise FileNotFoundError(f"no session: {sid}")
-
-    async def resume_async(self, sid):
-        return self.resume(sid)
-
-    async def stop(self, session_id):
-        if session_id in self.sessions:
-            self.sessions[session_id].running = False
-
-    async def shutdown(self):
-        for sid in list(self.sessions):
-            await self.stop(sid)
-
-
-@contextlib.asynccontextmanager
-async def web_client(manager: Any, mode: str = "serve", networks: str = "private"):
-    broker = PromptBroker()
-    hub = WebHub(manager, broker, mode=mode, server_info={"version": "test"})
-    await hub.start()
-    app = WebApp(hub, token=TOKEN, networks=parse_networks(networks), tls=False)
-    client = TestClient(TestServer(app.app))
-    await client.start_server()
-    try:
-        yield client, hub, broker
-    finally:
-        await client.close()
-        await hub.stop()
-
-
-def _origin(client: TestClient) -> str:
-    return f"http://{client.host}:{client.port}"
-
-
-async def _sign_in(client: TestClient) -> None:
-    r = await client.get(f"/?token={TOKEN}", allow_redirects=False)
-    # A same-site refresh, not a redirect (a cross-site redirect wouldn't
-    # carry the SameSite=Strict cookie), to the URL without the token.
-    assert r.status == 200
-    body = await r.text()
-    assert 'http-equiv="refresh" content="0;url=/"' in body and TOKEN not in body
-    assert cookie_name(TOKEN) in r.headers.get("Set-Cookie", "")
-    assert (
-        "HttpOnly" in r.headers["Set-Cookie"]
-        and "SameSite=Strict" in r.headers["Set-Cookie"]
-    )
-
-
 async def test_server_auth_and_headers(tmp_path: Path) -> None:
     with isolated(tmp_path):
-        async with web_client(_FakeManager()) as (client, _hub, _broker):
+        async with web_client(FakeManager()) as (client, _hub, _broker):
             r = await client.get("/")
             assert r.status == 401 and "locked" in (await r.text()).lower()
             assert (await client.get("/api/server")).status == 401
             assert (await client.get("/static/js/app.js")).status == 401
             assert (await client.get("/?token=wrong")).status == 401
-            await _sign_in(client)
+            await sign_in(client)
             r = await client.get("/")
             assert r.status == 200 and '<div id="app">' in await r.text()
             assert "default-src 'self'" in r.headers["Content-Security-Policy"]
@@ -1019,7 +792,7 @@ async def test_server_auth_and_headers(tmp_path: Path) -> None:
 
 async def test_server_rejects_disallowed_networks(tmp_path: Path) -> None:
     with isolated(tmp_path):
-        async with web_client(_FakeManager(), networks="10.0.0.0/8") as (
+        async with web_client(FakeManager(), networks="10.0.0.0/8") as (
             client,
             _hub,
             _broker,
@@ -1031,9 +804,9 @@ async def test_server_rejects_disallowed_networks(tmp_path: Path) -> None:
 
 async def test_websocket_origin_and_commands(tmp_path: Path) -> None:
     with isolated(tmp_path):
-        manager = _FakeManager()
+        manager = FakeManager()
         async with web_client(manager) as (client, _hub, _broker):
-            await _sign_in(client)
+            await sign_in(client)
             try:
                 await client.ws_connect(
                     "/ws", headers={"Origin": "http://evil.example"}
@@ -1041,7 +814,7 @@ async def test_websocket_origin_and_commands(tmp_path: Path) -> None:
                 raise AssertionError("cross-origin WebSocket must be refused")
             except Exception as e:  # noqa: BLE001
                 assert "403" in str(e), e
-            ws = await client.ws_connect("/ws", headers={"Origin": _origin(client)})
+            ws = await client.ws_connect("/ws", headers={"Origin": origin(client)})
             snap = await ws.receive_json(timeout=5)
             assert snap["t"] == "snapshot" and snap["server"]["mode"] == "serve"
 
@@ -1076,9 +849,9 @@ async def test_websocket_origin_and_commands(tmp_path: Path) -> None:
 
 async def test_run_mode_refuses_session_management(tmp_path: Path) -> None:
     with isolated(tmp_path):
-        async with web_client(_FakeManager(), mode="run") as (client, _hub, _broker):
-            await _sign_in(client)
-            ws = await client.ws_connect("/ws", headers={"Origin": _origin(client)})
+        async with web_client(FakeManager(), mode="run") as (client, _hub, _broker):
+            await sign_in(client)
+            ws = await client.ws_connect("/ws", headers={"Origin": origin(client)})
             await ws.receive_json(timeout=5)
             await ws.send_json({"t": "start_session", "task": "x", "id": 1})
             while True:
@@ -1102,8 +875,8 @@ async def test_workspace_endpoints_are_safe(tmp_path: Path) -> None:
         (tmp_path / "secret.txt").write_text("top secret", encoding="utf-8")
         session.save()
         sid = session.session_id
-        async with web_client(_FakeManager()) as (client, _hub, _broker):
-            await _sign_in(client)
+        async with web_client(FakeManager()) as (client, _hub, _broker):
+            await sign_in(client)
             files = await (await client.get(f"/api/workspace?session={sid}")).json()
             assert {f["path"] for f in files["files"]} == {
                 "src/game.py",
@@ -1152,8 +925,8 @@ async def test_export_is_the_release_folder_when_there_is_one(tmp_path: Path) ->
         async def names(r: Any) -> set[str]:
             return set(zipfile.ZipFile(io.BytesIO(await r.read())).namelist())
 
-        async with web_client(_FakeManager()) as (client, _hub, _broker):
-            await _sign_in(client)
+        async with web_client(FakeManager()) as (client, _hub, _broker):
+            await sign_in(client)
             r = await client.get(f"/api/export?session={sid}")
             assert r.status == 200 and f"{name}.zip" in r.headers["Content-Disposition"]
             assert await names(r) == {f"{name}/notes.md"}
@@ -1201,8 +974,8 @@ async def test_downloads_have_no_size_cap_and_say_why_they_cant(tmp_path: Path) 
         session.save()
         sid = session.session_id
         name = session.project_dir.name
-        async with web_client(_FakeManager()) as (client, _hub, _broker):
-            await _sign_in(client)
+        async with web_client(FakeManager()) as (client, _hub, _broker):
+            await sign_in(client)
             listing = await (await client.get(f"/api/workspace?session={sid}")).json()
             assert listing["release"] is True
             r = await client.get(f"/api/export?session={sid}&check=1")
@@ -1255,8 +1028,8 @@ async def test_a_big_workspace_isnt_walked_and_sent_every_poll(tmp_path: Path) -
         saved = server_module.LISTING_MIN_AGE
         server_module.LISTING_MIN_AGE = 0.3
         try:
-            async with web_client(_FakeManager()) as (client, _hub, _broker):
-                await _sign_in(client)
+            async with web_client(FakeManager()) as (client, _hub, _broker):
+                await sign_in(client)
                 url = f"/api/workspace?session={sid}"
                 first = await (await client.get(url)).json()
                 assert [f["path"] for f in first["files"]] == ["a.txt"]
@@ -1301,13 +1074,13 @@ async def test_workspace_pictures_are_shown_safely(tmp_path: Path) -> None:
         )
         session.save()
         sid = session.session_id
-        async with web_client(_FakeManager()) as (client, _hub, _broker):
+        async with web_client(FakeManager()) as (client, _hub, _broker):
 
             async def kind(path: str) -> Any:
                 r = await client.get(f"/api/workspace/file?session={sid}&path={path}")
                 return (await r.json())["image"]
 
-            await _sign_in(client)
+            await sign_in(client)
             assert await kind("shots/title.png") == "png"
             assert await kind("shots/photo.jpg") == "jpeg"
             assert await kind("shots/fake.png") is None
@@ -1374,7 +1147,7 @@ class _TeamLLM:
             ]
             if n == 0:
                 calls = [
-                    _tc(
+                    tc(
                         "h",
                         "hire",
                         name="Builder",
@@ -1384,13 +1157,13 @@ class _TeamLLM:
                 ]
             elif n == 1:
                 aid = next(r["agent_id"] for r in results if "agent_id" in r)
-                calls = [_tc("a", "assign", agent_id=aid, task="write main.py")]
+                calls = [tc("a", "assign", agent_id=aid, task="write main.py")]
             elif n == 2:
                 handle = next(r["task_handle"] for r in results if "task_handle" in r)
-                calls = [_tc("w", "await_results", task_handles=[handle])]
+                calls = [tc("w", "await_results", task_handles=[handle])]
             else:
                 calls = [
-                    _tc(
+                    tc(
                         "c",
                         "complete",
                         report="# Done\n\n| a | b |\n|---|---|\n| 1 | 2 |",
@@ -1398,9 +1171,9 @@ class _TeamLLM:
                 ]
         else:
             calls = (
-                [_tc("f", "write_workspace", path="main.py", content="print(1)\n")]
+                [tc("f", "write_workspace", path="main.py", content="print(1)\n")]
                 if n == 0
-                else [_tc("d", "complete", report="wrote main.py")]
+                else [tc("d", "complete", report="wrote main.py")]
             )
         return {
             "content": f"{who} turn {n}",
@@ -1422,8 +1195,8 @@ async def test_session_driven_from_a_websocket_client(tmp_path: Path) -> None:
         client = TestClient(TestServer(app.app))
         await client.start_server()
         try:
-            await _sign_in(client)
-            ws = await client.ws_connect("/ws", headers={"Origin": _origin(client)})
+            await sign_in(client)
+            ws = await client.ws_connect("/ws", headers={"Origin": origin(client)})
             await ws.send_json(
                 {"t": "start_session", "task": "make a tiny program", "id": 1}
             )
@@ -1498,7 +1271,7 @@ async def test_session_manager_runs_one_session_at_a_time(tmp_path: Path) -> Non
             async def chat(self, messages, tools=None, **_kwargs):
                 while not gate.is_set():
                     await asyncio.sleep(0.01)
-                return {"content": "", "tool_calls": [_tc("c", "complete", report="r")]}
+                return {"content": "", "tool_calls": [tc("c", "complete", report="r")]}
 
         agent_module.LLM = _SlowLLM()
         events: list[str] = []
@@ -1533,7 +1306,6 @@ async def test_error_turn_offers_a_follow_up(tmp_path: Path) -> None:
     """An error no longer ends an interactive session outright: the user can
     retry from the browser. Ending it there still exits with 1."""
     from taskgenie.runner import SessionRunner
-    from tests.helpers import auto_answer
 
     class _FailingLLM:
         async def model_name(self) -> str:

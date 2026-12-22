@@ -1,7 +1,8 @@
 """What a model server's errors say, and what TaskGenie makes of them: the
 real client and SDK against a small HTTP server that answers as LM Studio,
 llama.cpp, vLLM (FastAPI) and others do -- the SDK keeps only some of these
-shapes' words in str(exc), so made-up exceptions would test nothing.
+shapes' words in str(exc), so made-up exceptions would test nothing of that.
+Which words mean "the context is full" is tested on its own, at the end.
 
 Run: python -m tests.test_server_errors
 """
@@ -14,20 +15,17 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, ClassVar
 
 from aiohttp import web
 
 from taskgenie import archivist as archivist_module
 from taskgenie import llm as llm_module
-from taskgenie.agent import Agent
+from taskgenie.agent import Agent, _is_context_length_error
 from taskgenie.llm import LMStudioClient, error_text, is_context_length_error
 from taskgenie.prompts import worker_prompt
-from tests.test_review_round4 import _restore, _setting
-from tests.test_review_rt4 import _install
-from tests.test_view_image import _png
+from tests.fakes import Handler, say, serving, sse, sse_chunk
+from tests.helpers import install, make_png, restore_config, set_config
 
 # LM Studio's words for an overflow (sent as `{"error": "<text>"}`).
 KEEP_FIRST = (
@@ -40,86 +38,6 @@ TO_KEEP = (
     "context length. Try to load the model with a larger context length, or provide "
     "a shorter input"
 )
-
-Handler = Callable[[web.Request, dict[str, Any]], Awaitable[web.StreamResponse]]
-
-
-class Server:
-    """An OpenAI-compatible server: `chat` answers the completions, `models`
-    is what it lists (None: 503)."""
-
-    def __init__(self, chat: Handler) -> None:
-        self.chat = chat
-        self.models: list[str] | None = ["m"]
-        self.requests: list[dict[str, Any]] = []
-        self.url = ""
-
-    async def _completions(self, request: web.Request) -> web.StreamResponse:
-        body = await request.json()
-        self.requests.append(body)
-        return await self.chat(request, body)
-
-    async def _list(self, _request: web.Request) -> web.StreamResponse:
-        if self.models is None:
-            return web.json_response({"error": "loading"}, status=503)
-        return web.json_response(
-            {"object": "list", "data": [_model(m) for m in self.models]}
-        )
-
-
-def _model(name: str) -> dict[str, Any]:
-    return {"id": name, "object": "model", "created": 1, "owned_by": "x"}
-
-
-@asynccontextmanager
-async def serving(
-    chat: Handler, **settings: Any
-) -> AsyncIterator[tuple[Server, LMStudioClient]]:
-    server = Server(chat)
-    app = web.Application(client_max_size=1 << 26)
-    app.router.add_post("/v1/chat/completions", server._completions)
-    app.router.add_get("/v1/models", server._list)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    port = runner.addresses[0][1]
-    server.url = f"http://127.0.0.1:{port}/v1"
-    saved = _setting(
-        **{
-            "base_url": server.url,
-            "model": "m",
-            "stream": True,
-            "llm_retry_seconds": 5,
-            **settings,
-        }
-    )
-    client = LMStudioClient()
-    try:
-        yield server, client
-    finally:
-        await client.close_loop_client()
-        await runner.cleanup()
-        _restore(saved)
-
-
-def _chunk(delta: dict[str, Any], finish: str | None = None) -> bytes:
-    choice = {"index": 0, "delta": delta, "finish_reason": finish}
-    data = {"id": "x", "object": "chat.completion.chunk", "created": 1, "model": "m"}
-    return f"data: {json.dumps({**data, 'choices': [choice]})}\n\n".encode()
-
-
-async def _sse(request: web.Request, *pieces: bytes) -> web.StreamResponse:
-    response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-    await response.prepare(request)
-    for piece in pieces:
-        await response.write(piece)
-    await response.write_eof()
-    return response
-
-
-async def _say(request: web.Request, text: str) -> web.StreamResponse:
-    return await _sse(request, _chunk({"content": text}, "stop"), b"data: [DONE]\n\n")
 
 
 def _in_stream(error: Any) -> bytes:
@@ -144,7 +62,7 @@ async def _error(
 def _picture() -> dict[str, Any]:
     import base64
 
-    url = "data:image/png;base64," + base64.b64encode(_png(64, 64)).decode()
+    url = "data:image/png;base64," + base64.b64encode(make_png(64, 64)).decode()
     return {
         "role": "user",
         "content": [
@@ -197,7 +115,7 @@ OVERFLOWS: tuple[tuple[str, int | None, Any], ...] = (
 def _answer(status: int | None, body: Any) -> Handler:
     async def chat(request: web.Request, _body: dict[str, Any]) -> web.StreamResponse:
         if status is None:
-            return await _sse(request, _in_stream(body))
+            return await sse(request, _in_stream(body))
         if isinstance(body, str):
             return web.Response(status=status, text=body)
         return web.json_response(body, status=status)
@@ -246,9 +164,9 @@ async def test_a_context_full_of_others_requests_passes() -> None:
         ) -> web.StreamResponse:
             tries["n"] += 1
             if tries["n"] > 1:
-                return await _say(request, "ok")
+                return await say(request, "ok")
             if in_stream:
-                return await _sse(request, _in_stream(error))
+                return await sse(request, _in_stream(error))
             return web.json_response({"error": error}, status=500)
 
         async with serving(chat, llm_retry_seconds=20) as (_server, client):
@@ -267,7 +185,7 @@ async def test_an_agent_recovers_from_an_overflow_said_as_text() -> None:
 
     async def chat(request: web.Request, body: dict[str, Any]) -> web.StreamResponse:
         if "You are an Archivist" in body["messages"][0]["content"]:
-            return await _say(request, "Parts 0-9 are done.")
+            return await say(request, "Parts 0-9 are done.")
         if sum(len(str(m.get("content"))) for m in body["messages"]) > 25_000:
             return web.json_response({"error": KEEP_FIRST}, status=400)
         call = {"name": "complete", "arguments": json.dumps({"report": "all done"})}
@@ -276,10 +194,10 @@ async def test_an_agent_recovers_from_an_overflow_said_as_text() -> None:
                 {"index": 0, "id": "c1", "type": "function", "function": call}
             ]
         }
-        return await _sse(request, _chunk(delta, "tool_calls"), b"data: [DONE]\n\n")
+        return await sse(request, sse_chunk(delta, "tool_calls"), b"data: [DONE]\n\n")
 
     async with serving(chat) as (_server, client):
-        restore = _install(client)
+        restore = install(client)
         archivist_module.LLM, saved = client, archivist_module.LLM  # type: ignore[assignment]
         try:
             w = Agent(
@@ -344,8 +262,8 @@ async def test_a_picture_refused_in_the_stream_goes_again_without_it() -> None:
             if "image_url" in json.dumps(body["messages"]):
                 if not body.get("stream"):  # (the check with a tiny picture)
                     return web.json_response({"error": error}, status=400)
-                return await _sse(request, _in_stream(error))
-            return await _say(request, "fine")
+                return await sse(request, _in_stream(error))
+            return await say(request, "fine")
 
         async with serving(chat) as (server, client):
             result = await client.chat(
@@ -371,7 +289,7 @@ async def test_a_swapped_model_is_found_again() -> None:
         if body["model"] != loaded["name"]:
             error = {"message": f"The model `{body['model']}` does not exist."}
             return web.json_response({"error": error}, status=404)
-        return await _say(request, body["model"])
+        return await say(request, body["model"])
 
     async def ask(client: LMStudioClient, **kwargs: Any) -> str:
         messages = [{"role": "user", "content": "hi"}]
@@ -406,7 +324,7 @@ async def test_an_outage_while_listing_models_is_shown() -> None:
     as long as the listing was retried: agents looked as if they were thinking."""
 
     async def chat(request: web.Request, _body: dict[str, Any]) -> web.StreamResponse:
-        return await _say(request, "up")
+        return await say(request, "up")
 
     async with serving(chat, model="", llm_retry_seconds=30) as (server, client):
         server.models = None
@@ -445,7 +363,7 @@ async def test_a_409_or_408_is_tried_again() -> None:
             tries["n"] += 1
             if tries["n"] == 1:
                 return web.json_response({"error": {"message": "busy"}}, status=status)
-            return await _say(request, "ok")
+            return await say(request, "ok")
 
         async with serving(chat, llm_retry_seconds=20) as (_server, client):
             client.endpoint._PROBE_MAX_SECONDS = 0.05
@@ -470,7 +388,7 @@ async def test_waiting_out_an_outage_isnt_the_models_time() -> None:
         if tries["n"] == 1:
             return web.json_response({"error": "loading"}, status=503)
         await asyncio.sleep(0.1)
-        return await _say(request, "ok")
+        return await say(request, "ok")
 
     async with serving(chat, llm_retry_seconds=20) as (_server, client):
         result = await client.chat(
@@ -508,7 +426,7 @@ async def test_a_machine_that_doesnt_answer_isnt_waited_for_as_a_reply() -> None
         s.setblocking(False)
         s.connect_ex(full.getsockname())
         fillers.append(s)
-    saved = _setting(
+    saved = set_config(
         base_url=f"http://127.0.0.1:{full.getsockname()[1]}/v1",
         request_timeout_seconds=600,
         llm_retry_seconds=60,
@@ -535,7 +453,7 @@ async def test_a_machine_that_doesnt_answer_isnt_waited_for_as_a_reply() -> None
     finally:
         llm_module._CONNECT_TIMEOUT_SECONDS = real
         await client.close_loop_client()
-        _restore(saved)
+        restore_config(saved)
         for s in [*fillers, full]:
             s.close()
     print("[a_machine_that_doesnt_answer_isnt_waited_for_as_a_reply] OK")
@@ -580,7 +498,7 @@ async def test_half_a_summary_replaces_nothing() -> None:
     says = {"finish": "stop", "text": "All of it."}
 
     async def chat(request: web.Request, _body: dict[str, Any]) -> web.StreamResponse:
-        return await _sse(request, _chunk({"content": says["text"]}, says["finish"]))
+        return await sse(request, sse_chunk({"content": says["text"]}, says["finish"]))
 
     history = [
         {"role": "system", "content": "s"},
@@ -622,6 +540,99 @@ async def test_half_a_summary_replaces_nothing() -> None:
     print("[half_a_summary_replaces_nothing] OK")
 
 
+# -- which words mean the context is full -------------------------------------------
+
+
+def test_is_context_length_error_pattern_match() -> None:
+    assert _is_context_length_error(RuntimeError("context_length_exceeded"))
+    assert _is_context_length_error(RuntimeError("maximum context length is 128000"))
+    assert _is_context_length_error(RuntimeError("input too many tokens for model"))
+    assert _is_context_length_error(RuntimeError("context window exceeded"))
+    assert not _is_context_length_error(RuntimeError("connection refused"))
+    assert not _is_context_length_error(RuntimeError("rate limit"))
+    print("[is_context_length_error_pattern_match] OK")
+
+
+# Matches real wordings, not innocuous noise.
+def test_is_context_length_error_matches_real_wordings() -> None:
+    positive = [
+        Exception("Error code: 400 - {'error': {'code': 'context_length_exceeded'}}"),
+        Exception("This model's maximum context length is 8192 tokens"),
+        Exception("Request too large: prompt is too long for the model"),
+        Exception("too many input tokens"),
+    ]
+    for e in positive:
+        assert _is_context_length_error(e), f"missed: {e}"
+    print("[is_context_length_error_matches_real_wordings] OK")
+
+
+def test_is_context_length_error_ignores_noise() -> None:
+    negative = [
+        Exception("context length check passed; ok"),
+        Exception("warn: context length cache hit 0%"),
+        Exception("connection reset"),
+        Exception("rate limit exceeded"),  # different limit
+        Exception("invalid api key"),
+        Exception(""),
+    ]
+    for e in negative:
+        assert not _is_context_length_error(e), f"false positive on: {e!r}"
+
+    # ALSO matches when the exception has a structured `code` attr
+    # (OpenAI client). Synthesise.
+    class _Synth(Exception):
+        code = "context_length_exceeded"
+
+    assert _is_context_length_error(_Synth("boom"))
+    print("[is_context_length_error_ignores_noise] OK")
+
+
+def test_is_context_length_error_handles_anthropic_body() -> None:
+    class _Anthropic(Exception):
+        body: ClassVar[dict[str, Any]] = {
+            "error": {
+                "type": "invalid_request_error",
+                "message": "prompt is too long: 200000 tokens, max is 200000",
+            }
+        }
+
+    assert _is_context_length_error(_Anthropic("boom"))
+
+    # A different invalid_request_error (e.g. bad model) must NOT match.
+    class _NotCtx(Exception):
+        body: ClassVar[dict[str, Any]] = {
+            "error": {
+                "type": "invalid_request_error",
+                "message": "model 'foo' not found",
+            }
+        }
+
+    assert not _is_context_length_error(_NotCtx("boom"))
+    print("[is_context_length_error_handles_anthropic_body] OK")
+
+
+def test_overflow_errors_from_every_server_are_recognised() -> None:
+    class E(Exception):
+        def __init__(self, msg: str, body: dict | None = None) -> None:
+            super().__init__(msg)
+            self.body = body
+
+    for e in (
+        E("the request exceeds the available context size, try increasing it"),
+        E(
+            "bad request",
+            {"error": {"type": "exceed_context_size_error", "message": "x"}},
+        ),
+        E(
+            "The number of tokens to keep from the initial prompt is greater than the context length"
+        ),
+        E("This model's maximum context length is 4096 tokens"),
+    ):
+        assert is_context_length_error(e), str(e)
+    assert not is_context_length_error(E("context length cache hit 0%"))
+    print("[overflow_errors_from_every_server_are_recognised] OK")
+
+
 async def _async_tests() -> None:
     await test_an_overflow_is_seen_in_every_shape()
     await test_a_context_full_of_others_requests_passes()
@@ -639,6 +650,11 @@ async def _async_tests() -> None:
 def main() -> int:
     asyncio.run(_async_tests())
     test_the_outage_shown_is_the_one_there_is()
+    test_is_context_length_error_pattern_match()
+    test_is_context_length_error_matches_real_wordings()
+    test_is_context_length_error_ignores_noise()
+    test_is_context_length_error_handles_anthropic_body()
+    test_overflow_errors_from_every_server_are_recognised()
     print("All server-error tests passed.")
     return 0
 
