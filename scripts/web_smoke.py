@@ -350,6 +350,23 @@ class Smoke:
             problems = page.evaluate(_BIG_CHART_JS)
             assert not problems, "1,600 agents:\n" + "\n".join(problems)
 
+            step("write to an idle agent: it answers in the conversation")
+            page.locator("#org-search").fill("EngineManager")
+            page.locator("#org-search").press("Enter")
+            page.locator("#composer").fill("Is the engine done?")
+            page.locator("#composer").press("Enter")
+            page.locator("button.tab", has_text="Chat").click()
+            # (Its own bubble: the CEO has quoted it in one of its.)
+            answer = page.locator(
+                ".ceo-bubble", has=page.locator(".chat-who", has_text="EngineManager")
+            )
+            expect(answer).to_have_count(1, timeout=20_000)
+            expect(answer).to_contain_text("nothing pending")
+            page.screenshot(path=str(self.artifacts / "idle-agent-answers.png"))
+            page.locator("button.tab", has_text="Org").click()
+            page.keyboard.press("Escape")
+            page.locator("#org-search").fill("")
+
             step("stats, files, report")
             page.locator("button.tab", has_text="Stats").click()
             expect(page.locator(".stats table tbody tr")).to_have_count(
