@@ -162,6 +162,9 @@ class Config:
     # details). Never more than TASKGENIE_CTX_WINDOW.
     narrator_context_tokens: int = _env_int("TASKGENIE_NARRATOR_CONTEXT", 262144)
     mcp_call_timeout_seconds: int = _env_int("TASKGENIE_MCP_CALL_TIMEOUT", 60)
+    # How long an MCP server may take to start and answer: a first start may
+    # download it (npx, uvx), and TaskGenie's own start waits for it.
+    mcp_connect_timeout_seconds: int = _env_int("TASKGENIE_MCP_CONNECT_TIMEOUT", 120)
     # Context-window management knobs (see taskgenie/context.py + archivist.py).
     # Default ctx_window matches Claude 3.5+ / many local models; smaller
     # models should override via TASKGENIE_CTX_WINDOW.
@@ -293,6 +296,11 @@ class Config:
         if self.autosave_seconds < 0:
             errors.append(
                 f"autosave_seconds must be >= 0 (0 = off), got {self.autosave_seconds}"
+            )
+        if self.mcp_connect_timeout_seconds < 1:
+            errors.append(
+                "mcp_connect_timeout_seconds must be >= 1, "
+                f"got {self.mcp_connect_timeout_seconds}"
             )
         if self.dump_tool_output_above_bytes < 0:
             errors.append(

@@ -125,7 +125,7 @@ User-facing deliverables live separately at `./TaskGenie/<project>/`. The CEO's 
 
 Tool schemas carry a `schema_hash` (SHA-256 of the normalized JSON). On session resume, `Session.diff_tools_against` compares saved hashes against the current registry to surface added/removed/changed tools.
 
-**MCP integration** -- `MCPClient` (`mcp_client.py`) reads `mcp.json`, spawns stdio MCP servers, and registers their tools as work tools. Each MCP tool call goes through `session.call_tool` with a configurable timeout. Name collisions are resolved by prefixing with the server name.
+**MCP integration** -- `MCPClient` (`mcp_client.py`) reads `mcp.json`, spawns stdio MCP servers, and registers their tools as work tools. Each MCP tool call goes through `session.call_tool` with a configurable timeout. The servers are started together, and one that doesn't answer within `TASKGENIE_MCP_CONNECT_TIMEOUT` is stopped and reported. A picture in a result reaches the agent as one (as `view_image`'s do) when its model takes them; other binary data is only named. Name collisions are resolved by prefixing with the server name.
 
 ## Sessions, prompts and the terminal
 

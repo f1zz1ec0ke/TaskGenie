@@ -365,6 +365,7 @@ full list with comments. Key vars:
 | `TASKGENIE_DUMP_OVER_BYTES` | `131072` | A tool's reply bigger than this goes to the agent's scratch, in parts, with a pointer in its history (at least 2048; `0` = no limit of its own). Whatever this says, so does one over a quarter of `TASKGENIE_CTX_WINDOW`, or over what's left of it |
 | `TASKGENIE_MCP_CONFIG` | `./mcp.json` | The MCP servers' configuration (compose mounts it at `/config/mcp.json`) |
 | `TASKGENIE_MCP_CALL_TIMEOUT` | `60` | Seconds an MCP tool call may take |
+| `TASKGENIE_MCP_CONNECT_TIMEOUT` | `120` | Seconds an MCP server may take to start and answer (its first start may download it); TaskGenie then starts without it and says so. All start at once |
 | `TASKGENIE_TOKEN_COST_PER_MILLION` | `0` | Price per million tokens, for the cost line in `--stats` (0: not shown) |
 | `TASKGENIE_DATA_DIR` | `.taskgenie` | Sessions, logs and the web token (compose: the `taskgenie-data` volume) |
 | `TASKGENIE_LOG_LEVEL` | `WARNING` | Python logging level |

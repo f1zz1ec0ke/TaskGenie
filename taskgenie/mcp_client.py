@@ -11,6 +11,7 @@ every server down.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -23,6 +24,14 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from taskgenie.config import CONFIG
+from taskgenie.images import (
+    MAX_IMAGE_BYTES,
+    ImageReply,
+    data_url,
+    image_info,
+    too_big,
+)
+from taskgenie.llm import LLM
 from taskgenie.tools.registry import REGISTRY
 
 logger = logging.getLogger(__name__)
@@ -56,6 +65,47 @@ def _tool_name(name: str) -> str:
     return safe
 
 
+def _picture_url(encoded: str) -> str | None:
+    """A picture in a result as a data: URL, if it's one view_image would
+    show (its kind, its size)."""
+    if len(encoded) > MAX_IMAGE_BYTES * 4 // 3 + 4:
+        return None
+    try:
+        data = base64.b64decode(encoded)
+    except ValueError:
+        return None
+    info = image_info(data)
+    if info is None or too_big(info):
+        return None
+    return data_url(info.mime, data)
+
+
+def _reply(result: Any, pictures: bool) -> str | ImageReply:
+    """A call's result, for the agent: its text, and the first picture as a
+    picture if its model takes them (`pictures`). Any other data is only
+    named: as text, one screenshot's base64 filled a third of a window."""
+    parts: list[str] = []
+    url: str | None = None
+    for item in result.content:
+        text = getattr(item, "text", None)
+        blob = getattr(item, "data", None) or getattr(
+            getattr(item, "resource", None), "blob", None
+        )
+        if text:
+            parts.append(text)
+        elif isinstance(blob, str):
+            size = f"{item.type}, {max(1, len(blob) * 3 // 4 // 1024)} KB"
+            shown = _picture_url(blob) if pictures and url is None else None
+            url = url or shown
+            parts.append(f"[{size}: the picture follows]" if shown else f"[{size}]")
+        else:
+            parts.append(repr(item))
+    body = "\n".join(parts) if parts else "(no content)"
+    if result.isError:
+        return f"[MCP_ERROR] {body}"
+    return ImageReply(body, url) if url else body
+
+
 class _Connection:
     """One server's connection, held by a task of its own: its contexts are
     entered and left in that task (anyio's cancel scopes must be)."""
@@ -67,10 +117,22 @@ class _Connection:
         self._task: asyncio.Task[None] | None = None
 
     async def open(self) -> Any:
-        """Start the server and connect; its tools."""
+        """Start the server and connect; its tools. One that never answers
+        is given up after TASKGENIE_MCP_CONNECT_TIMEOUT, and stopped."""
         ready: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._task = asyncio.create_task(self._hold(ready), name="mcp-connection")
-        return await ready
+        limit = CONFIG.mcp_connect_timeout_seconds
+        try:
+            return await asyncio.wait_for(ready, limit)
+        except BaseException as e:  # (cancelled too: nothing is left running)
+            self._task.cancel()
+            await asyncio.wait({self._task}, timeout=10)
+            if isinstance(e, TimeoutError) and ready.cancelled():
+                raise TimeoutError(
+                    f"started, but didn't answer within {limit}s "
+                    "(TASKGENIE_MCP_CONNECT_TIMEOUT)"
+                ) from None
+            raise
 
     async def _hold(self, ready: asyncio.Future[Any]) -> None:
         try:
@@ -152,15 +214,33 @@ class MCPClient:
             for name, spec in servers.items()
             if not name.startswith("_") and isinstance(spec, dict)
         }
-        if wanted:
-            await self._wait_for_runner()
-        for name, spec in wanted.items():
+        if not wanted:
+            return
+        logger.info(
+            "Starting MCP servers: %s (up to %ss)",
+            ", ".join(wanted),
+            CONFIG.mcp_connect_timeout_seconds,
+        )
+        await self._wait_for_runner()
+
+        async def connect(name: str, spec: dict[str, Any]) -> list[Any]:
             try:
-                await self._connect_server(name, spec)
-                logger.info(f"Connected to MCP server: {name}")
+                tools = await self._connect_server(name, spec)
             except Exception as e:  # noqa: BLE001 -- one bad server must not stop the others or the run
                 logger.error(f"MCP server {name} failed: {e}")
                 self._connect_errors[name] = f"{type(e).__name__}: {e}"
+                return []
+            logger.info(f"Connected to MCP server: {name}")
+            return tools
+
+        # All at once: TaskGenie's start (its UI) waits for them, so for the
+        # slowest, not for each in turn. Their tools in the config's order,
+        # whichever answered first: names that collide come out the same
+        # every time, and so does the tool list agents send.
+        found = await asyncio.gather(*(connect(n, s) for n, s in wanted.items()))
+        for name, tools in zip(wanted, found, strict=True):
+            for tool in tools:
+                self._register_mcp_tool(name, tool)
 
     async def _wait_for_runner(self) -> None:
         """The mcp container may still be starting (its socket from its last
@@ -200,26 +280,27 @@ class MCPClient:
             },
         )
 
-    async def _connect_server(
-        self, name: str, spec: dict[str, Any], *, register: bool = True
-    ) -> None:
+    async def _connect_server(self, name: str, spec: dict[str, Any]) -> list[Any]:
+        """Start and connect one server; its tools."""
         connection = _Connection(self._params(name, spec))
         tools_result = await connection.open()
         self._connections[name] = connection
         self._specs[name] = spec
-        if register:
-            for tool in tools_result.tools:
-                self._register_mcp_tool(name, tool)
+        return list(tools_result.tools)
 
     async def _reconnect(self, name: str, broken: _Connection) -> bool:
         """Connect `name` again (once, however many calls found it gone)."""
         lock = self._reconnecting.setdefault(name, asyncio.Lock())
+        waited = lock.locked()
         async with lock:
             if self._connections.get(name) is not broken:
                 return True  # another call did it
+            if waited:
+                # Another call tried just now, and each try can take a while.
+                return False
             await broken.close()
             try:
-                await self._connect_server(name, self._specs[name], register=False)
+                await self._connect_server(name, self._specs[name])
             except Exception as e:  # noqa: BLE001 -- reported with the call's error
                 logger.warning(f"MCP server {name}: reconnecting failed: {e}")
                 return False
@@ -256,8 +337,14 @@ class MCPClient:
             },
         }
 
-        async def dispatcher(agent: Any, args: dict[str, Any]) -> str:
-            return await self._call_on_own_loop(server_name, original_name, args)
+        async def dispatcher(agent: Any, args: dict[str, Any]) -> str | ImageReply:
+            model_of = getattr(agent, "_model_override", None)
+            pictures = CONFIG.vision and LLM.takes_pictures(
+                model_of() if callable(model_of) else None
+            )
+            return await self._call_on_own_loop(
+                server_name, original_name, args, pictures=pictures
+            )
 
         REGISTRY.register(
             schema,
@@ -269,25 +356,38 @@ class MCPClient:
         self._registered_tools.append(registered_name)
 
     async def _call_on_own_loop(
-        self, server_name: str, original_name: str, args: dict[str, Any]
-    ) -> str:
+        self,
+        server_name: str,
+        original_name: str,
+        args: dict[str, Any],
+        *,
+        pictures: bool = False,
+    ) -> str | ImageReply:
         """`_call_tool` on the loop the server's connection lives on (the
         caller is usually a session's thread). Cancelling the caller
         cancels the call."""
         loop = self._loop
         if loop is None or loop is asyncio.get_running_loop():
-            return await self._call_tool(server_name, original_name, args)
+            return await self._call_tool(
+                server_name, original_name, args, pictures=pictures
+            )
         try:
             future = asyncio.run_coroutine_threadsafe(
-                self._call_tool(server_name, original_name, args), loop
+                self._call_tool(server_name, original_name, args, pictures=pictures),
+                loop,
             )
         except RuntimeError:
             return f"[MCP_ERROR] {server_name} is shut down"
         return await asyncio.wrap_future(future)
 
     async def _call_tool(
-        self, server_name: str, original_name: str, args: dict[str, Any]
-    ) -> str:
+        self,
+        server_name: str,
+        original_name: str,
+        args: dict[str, Any],
+        *,
+        pictures: bool = False,
+    ) -> str | ImageReply:
         for attempt in range(2):
             connection = self._connections.get(server_name)
             if connection is None or connection.session is None:
@@ -321,17 +421,8 @@ class MCPClient:
                             "done it. Reconnected: check, and call it again if it didn't."
                         )
                 return f"[MCP_ERROR] {server_name}.{original_name}: {type(e).__name__}: {e}"
-        parts: list[str] = []
-        for item in result.content:
-            text = getattr(item, "text", None)
-            if text:
-                parts.append(text)
-            else:
-                parts.append(repr(item))
-        body = "\n".join(parts) if parts else "(no content)"
-        if result.isError:
-            return f"[MCP_ERROR] {body}"
-        return body
+        # (In a thread: a picture is decoded, and this is the UI's loop.)
+        return await asyncio.to_thread(_reply, result, pictures)
 
     async def close(self) -> None:
         if self._closed:
