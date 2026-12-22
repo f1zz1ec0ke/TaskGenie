@@ -107,7 +107,8 @@ tg --tree <session-id>
 # model, safe on a running session. --json for machine output.
 tg --check <session-id>
 
-# Delete a session
+# Delete a session. Its project folder stays, and the history TaskGenie keeps
+# of it; if you've deleted the folder, that history goes too
 tg --delete <session-id>
 ```
 

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
+import os
 import shutil
 import signal
 import sys
@@ -31,6 +33,7 @@ from taskgenie.mcp_client import MCPClient
 from taskgenie.runner import RunOptions, SessionManager
 from taskgenie.session import Session
 from taskgenie.utils import fmt_duration
+from taskgenie.versions import git_dir_for
 from taskgenie.voices import catalog as voice_catalog
 
 
@@ -427,8 +430,11 @@ def _delete_session(session_id: str, force: bool = False) -> int:
         if answer not in ("y", "yes"):
             console.print("[yellow]Cancelled.[/]")
             return 1
-    from taskgenie.session import delete_session_folder
+    from taskgenie.session import delete_session_folder, drop_history
 
+    project_dir: Path | None = None
+    with contextlib.suppress(FileNotFoundError, ValueError):  # (no readable state)
+        project_dir = Session.load(session_dir.name, agents=False).project_dir
     try:
         # (Deleted under it, a running session's saves fail from then on.)
         delete_session_folder(session_dir)
@@ -441,6 +447,20 @@ def _delete_session(session_id: str, force: bool = False) -> int:
     # Its agents' scratch folders and home (the work folder).
     shutil.rmtree(CONFIG.work_dir / session_dir.name, ignore_errors=True)
     console.print(f"[green]Deleted session:[/] {escape(str(session_id))}")
+    if project_dir is not None:
+        # The workspace's history goes with its folder, not before it.
+        if os.path.lexists(project_dir):
+            kept = ", with its history" if git_dir_for(project_dir).is_dir() else ""
+            console.print(
+                Text(f"Its project folder stays{kept}: {project_dir}", style="dim"),
+                soft_wrap=True,
+            )
+        elif drop_history(project_dir):
+            console.print(
+                Text(
+                    "Its project's folder is gone: so is its history now.", style="dim"
+                )
+            )
     return 0
 
 
@@ -507,6 +527,7 @@ def _show_tree(session_id: str) -> int:
         )
         return 0
     ceo_id = session.data.ceo_id
+    root_data: dict[str, Any] | None
     if ceo_id and ceo_id in agents:
         root_data = agents[ceo_id]
     else:
@@ -624,7 +645,11 @@ def cli() -> None:
         type=str,
         default=None,
         metavar="SESSION_ID",
-        help="Delete a session and all its data.",
+        help=(
+            "Delete a session and all its data. The project folder stays, with "
+            "the history TaskGenie keeps of it; once the folder is gone, that "
+            "history is deleted too."
+        ),
     )
     parser.add_argument(
         "--force",

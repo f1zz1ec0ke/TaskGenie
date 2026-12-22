@@ -7,19 +7,25 @@ Standalone: `python -m tests.test_storage`. No model is used.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import io
 import json
+import shutil
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
 from taskgenie import session as session_module
+from taskgenie.__main__ import _delete_session
 from taskgenie.agent import Agent
 from taskgenie.event_logger import iter_events, read_events
 from taskgenie.org import current_org
 from taskgenie.replay import EventIndex, build_view, index_for, update_checkpoint
 from taskgenie.runner import snapshot
 from taskgenie.session import Session, agent_file_name
+from taskgenie.versions import WorkspaceVersions, git_dir_for
 from taskgenie.viewmodel import ViewModel
 from tests.test_web_ui import isolated
 
@@ -312,9 +318,49 @@ def test_checkpoints_give_the_same_view_with_less_reading(tmp_path: Path) -> Non
     print("[checkpoints_give_the_same_view_with_less_reading] OK")
 
 
+async def test_a_projects_history_goes_with_its_folder(tmp_path: Path) -> None:
+    """--delete left the project's history (git, in the data dir) for good;
+    and a new project of the same name, its old folder deleted, began with
+    the old one's files in its history."""
+
+    async def history(session: Session, name: str) -> str:
+        versions = WorkspaceVersions.open(session.project_dir)
+        assert versions is not None
+        (session.project_dir / name).write_text("x", encoding="utf-8")
+        versions.begin()
+        await versions.flush()
+        return versions.git("log", "--name-only", "--format=")
+
+    def delete(session: Session) -> str:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            assert _delete_session(session.session_id, force=True) == 0
+        return out.getvalue()
+
+    with isolated(tmp_path):
+        old = Session.create("build a game")
+        old.save()
+        git_dir = git_dir_for(old.project_dir)
+        assert "secret.csv" in await history(old, "secret.csv")
+        # Its folder is still there: so are its files, and their history.
+        assert "stays, with its history" in delete(old)
+        assert git_dir.is_dir() and (old.project_dir / "secret.csv").exists()
+
+        shutil.rmtree(old.project_dir)
+        new = Session.create("build a game")
+        new.save()
+        assert new.project_dir == old.project_dir
+        files = await history(new, "game.py")
+        assert "game.py" in files and "secret.csv" not in files, files
+
+        shutil.rmtree(new.project_dir)
+        assert "history" in delete(new)
+        assert list(git_dir.parent.iterdir()) == [], "the history was left behind"
+    print("[a_projects_history_goes_with_its_folder] OK")
+
+
 def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="tg-storage-"))
-    for name in ("dirty", "resume", "old", "index", "checkpoint"):
+    for name in ("dirty", "resume", "old", "index", "checkpoint", "history"):
         (root / name).mkdir()
     test_only_changed_agents_are_rewritten(root / "dirty")
     test_resumed_agents_are_not_rewritten_until_they_change(root / "resume")
@@ -322,6 +368,7 @@ def main() -> int:
     test_agent_file_names_are_safe()
     test_event_index_and_streaming_reads(root / "index")
     test_checkpoints_give_the_same_view_with_less_reading(root / "checkpoint")
+    asyncio.run(test_a_projects_history_goes_with_its_folder(root / "history"))
     print("\nAll storage tests passed.")
     return 0
 

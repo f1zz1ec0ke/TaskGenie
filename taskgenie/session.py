@@ -55,6 +55,7 @@ from typing import Any
 
 from taskgenie.config import CONFIG
 from taskgenie.tools.registry import REGISTRY
+from taskgenie.versions import git_dir_for
 
 logger = logging.getLogger(__name__)
 
@@ -371,6 +372,9 @@ class Session:
         else:
             raise RuntimeError("couldn't pick an unused session id")
         session.scratch_root.mkdir(parents=True, exist_ok=True)
+        # (An earlier project of this name, its folder deleted since: its
+        # files aren't this one's past.)
+        drop_history(project_path)
         project_path.mkdir(parents=True, exist_ok=True)
         return session
 
@@ -1137,6 +1141,20 @@ def _sweep_temps(root: Path) -> None:
                 f.unlink()
             except OSError:
                 pass
+
+
+def drop_history(project_dir: Path) -> bool:
+    """Delete the history kept of a project folder that isn't there any more
+    (versions.py); never one whose folder is. Whether there was one."""
+    git_dir = git_dir_for(project_dir)
+    if os.path.lexists(project_dir) or not git_dir.is_dir():
+        return False
+    # Moved aside first: a half-deleted repository would be opened as the
+    # next project's.
+    gone = git_dir.with_name(f"{git_dir.name}.gone-{secrets.token_hex(4)}")
+    git_dir.rename(gone)
+    shutil.rmtree(gone, ignore_errors=True)
+    return True
 
 
 def delete_session_folder(root: Path) -> None:
