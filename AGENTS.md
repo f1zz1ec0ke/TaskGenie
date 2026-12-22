@@ -60,7 +60,7 @@ Two storage zones per session:
 | `taskgenie/tools/matcher.py` | The lines a pattern matches: plain text in-process (`find`), a regex in a child process (`Apart`: `python -I` on this file, empty environment, in `/`) that can be killed and has a limit of processor time and memory. Standard library only. |
 | `Dockerfile`, `compose.yaml` | All of TaskGenie in a container. |
 | `taskgenie/tools/management.py` | Manager + CEO tool schemas (hire/assign/await/review/rehire/fire/ask_user/complete/...). Dispatched directly by `Agent._execute_tool`. |
-| `taskgenie/versions.py` | The workspace's history: `WorkspaceVersions` (git whose git dir is in TaskGenie's data dir, the workspace only its work tree), a background committer per project fed when a worker's run ends (`Agent.run`), and what `workspace_history` / `workspace_diff` / `restore_workspace` read. Each changed file is committed under the agent that changed it, whoever's run ended: tool writes are noted with their time (`note_write`, from `work._record_written`), agents' code as time spans (`code_started`: snippets in `_run_subprocess`, jobs while they run); a file's time in one agent's span is that agent's, overlapping spans go to the code that names the file, else to a TaskGenie commit naming them all. The folder's clock is measured against TaskGenie's each commit. Commits are made with the repository's writer lock (`_writer`, a flock): with it held, a `*.lock` of git's is a killed git's, and is removed; any git that writes passes `writing=True`, under it. Failing commits are told to the user (`on_trouble`) and in `workspace_history`. |
+| `taskgenie/versions.py` | The workspace's history: `WorkspaceVersions` (git whose git dir is in TaskGenie's data dir, the workspace only its work tree), a background committer per project fed when a worker's run ends (`Agent.run`), and what `workspace_history` / `workspace_diff` / `restore_workspace` read. Each changed file is committed under the agent that changed it, whoever's run ended: tool writes are noted with their time (`note_write`, from `work._record_written`), agents' code as time spans (`code_started`: snippets in `_run_argv`, once they have a slot, jobs while they run); a file's time in one agent's span is that agent's, overlapping spans go to the code that names the file, else to a TaskGenie commit naming them all. The folder's clock is measured against TaskGenie's each commit. Commits are made with the repository's writer lock (`_writer`, a flock): with it held, a `*.lock` of git's is a killed git's, and is removed; any git that writes passes `writing=True`, under it. Failing commits are told to the user (`on_trouble`) and in `workspace_history`; what can't be committed (`left_out`: repositories of the agents' own, `.gitignore`d, unreadable) is named in what the tools answer, and stops nothing else. |
 | `taskgenie/tools/registry.py` | Tool registration, signature hashing for resume-time diff. |
 
 ## Conventions you MUST keep
@@ -235,6 +235,10 @@ Two storage zones per session:
   never used: the git dir is in TaskGenie's data dir, and git runs with no
   system/user config, `core.hooksPath=/dev/null`, no fsmonitor, no pager.
   A commit id an agent names goes through `versions._ref` (never an option).
+  A repository inside the workspace never reaches `git add`, and every
+  `status` / `diff` that looks at the files passes `--ignore-submodules=all`:
+  git runs in one it has recorded, with that one's config (a filter there is
+  a command).
 
 - **An agent's regex runs in `matcher.py`'s process.** Never `re` an agent's
   pattern against anything in TaskGenie's own: a match can't be interrupted

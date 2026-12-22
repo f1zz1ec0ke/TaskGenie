@@ -436,7 +436,12 @@ _WORKSPACE_HISTORY_SCHEMA = {
             "commit id, time, author and how much it changed. Give `path` for one file "
             "or folder's history. Use the ids with `workspace_diff` (what changed) and "
             "`restore_workspace` (put a file back: workers have it; if you lead a team, ask "
-            "a worker to restore the file)."
+            "a worker to restore the file).\n"
+            "'NOT IN THIS HISTORY' names what it can't keep: a folder that is a git "
+            "repository of its own (`git init` or `git clone` made it: its own `git log` "
+            "has its past, or delete its `.git` to have it kept here), what a "
+            "`.gitignore` names (take it out of there to have it kept), and files that "
+            "can't be read."
         ),
         "parameters": {
             "type": "object",
@@ -460,12 +465,14 @@ _WORKSPACE_DIFF_SCHEMA = {
         "name": "workspace_diff",
         "description": (
             "What changed in the workspace, as a diff: by default, everything changed "
-            "since the last commit (work not committed yet). `since`: a commit id from "
+            "since the last commit (work not committed yet, new files included). "
+            "`since`: a commit id from "
             "`workspace_history` (or HEAD~3) -- changes from then to now; add `until` "
             "for between two commits. `stat: true` for just the files and line counts "
             "(start there on a big change). Use it to see exactly what a teammate or "
             "fixer changed instead of re-reading whole files, or to prove tests "
-            "weren't touched (an empty diff of tests/)."
+            "weren't touched (an empty diff of tests/). 'NOT IN THIS HISTORY' names what "
+            "it can't compare (see `workspace_history`): look at those files themselves."
         ),
         "parameters": {
             "type": "object",
@@ -480,7 +487,7 @@ _WORKSPACE_DIFF_SCHEMA = {
                 },
                 "until": {
                     "type": "string",
-                    "description": "A commit id. Default: now (the files as they are).",
+                    "description": "A commit id: compare with that commit instead of the files as they are now.",
                 },
                 "stat": {
                     "type": "boolean",
@@ -499,9 +506,16 @@ _RESTORE_WORKSPACE_SCHEMA = {
             "Put a workspace file back as it was at a commit (`workspace_history` "
             "lists them): a revert. The file as it is now is committed first, so "
             "nothing is lost -- restoring is undoable the same way.\n"
-            "Failure modes: 1. 'not in that commit' -- the file didn't exist then "
-            "(check `workspace_history` with its path). 2. 'not a commit' -- use an "
-            "id from `workspace_history`."
+            "Failure modes:\n"
+            "1. 'not in that commit' -- the file didn't exist then (check "
+            "`workspace_history` with its path), or the history can't keep it (it says "
+            "so).\n"
+            "2. 'not a commit' -- use an id from `workspace_history`.\n"
+            "3. 'is a folder in that commit' -- restore the files it names, one call "
+            "each.\n"
+            "4. 'would lose it' -- the file as it is now can't be committed (a "
+            "`.gitignore` names it, say): copy it somewhere else first, delete it, then "
+            "restore."
         ),
         "parameters": {
             "type": "object",
@@ -1798,37 +1812,49 @@ def _rel_or_error(agent: Any, rel: Any) -> str:
     )
 
 
+@_workspace_paths("path")
 async def _workspace_history(agent: Any, args: dict[str, Any]) -> str:
     versions = _versions_or_error(agent)
     if isinstance(versions, str):
         return versions
     try:
         rel = _rel_or_error(agent, args.get("path"))
-        out = await asyncio.to_thread(versions.history, rel, args.get("limit") or 20)
+        none = "No commits yet" + (f" touching {rel}" if rel else "") + "."
+        return await _unless_paused(
+            agent,
+            "look at the history",
+            lambda stopped: (
+                versions.warning()
+                + versions.not_kept(rel)
+                + (
+                    versions.history(rel, args.get("limit") or 20, stopped=stopped)
+                    or none
+                )
+            ),
+        )
     except (ValueError, RuntimeError) as e:
         return f"ERROR: {e}"
-    none = "No commits yet" + (f" touching {rel}" if rel else "") + "."
-    return versions.warning() + (out or none)
 
 
+@_workspace_paths("path")
 async def _workspace_diff(agent: Any, args: dict[str, Any]) -> str:
     versions = _versions_or_error(agent)
     if isinstance(versions, str):
         return versions
     try:
         rel = _rel_or_error(agent, args.get("path"))
-        out = await asyncio.to_thread(
-            versions.diff,
-            rel,
-            str(args.get("since") or ""),
-            str(args.get("until") or ""),
-            bool(args.get("stat")),
+        since, until = str(args.get("since") or ""), str(args.get("until") or "")
+        stat = bool(args.get("stat"))
+        return await _unless_paused(
+            agent,
+            "diff",
+            lambda stopped: versions.diff(rel, since, until, stat, stopped=stopped),
         )
     except (ValueError, RuntimeError) as e:
         return f"ERROR: {e}"
-    return out or "No changes."
 
 
+@_workspace_paths("path")
 async def _restore_workspace(agent: Any, args: dict[str, Any]) -> str:
     versions = _versions_or_error(agent)
     if isinstance(versions, str):
@@ -1843,19 +1869,23 @@ async def _restore_workspace(agent: Any, args: dict[str, Any]) -> str:
 
     def restore(agent: Any, _args: dict[str, Any]) -> tuple[str, Any]:
         try:
-            data = versions.show(commit, rel)
-        except ValueError as e:
-            return f"ERROR: {e}", None
-        except RuntimeError as e:
-            return f"ERROR: {rel} is not in that commit ({e})", None
+            data, executable = versions.show(commit, rel)
+        except (ValueError, RuntimeError) as e:
+            return f"ERROR: {e}\n{versions.not_kept(rel)}".rstrip(), None
         # The file as it is now goes into the history first (each change
         # under whoever made it): nothing lost.
         versions.commit_changes()
         base = Path(agent.workspace_dir)
         p = _safe_path(str(base), rel, "workspace")
+        if os.path.lexists(p) and not versions.keeps(rel):
+            return (
+                f"ERROR: refused -- workspace/{rel} as it is now can't be committed, "
+                "and restoring over it would lose it. Copy it somewhere else first, "
+                f"delete it, then restore.\n{versions.not_kept(rel)}"
+            ).rstrip(), None
         _make_parents(p, base)
         try:
-            replace_safe(p, base, data)
+            replace_safe(p, base, data, 0o755 if executable else None)
         except OSError as e:
             return _path_safety_error(f"workspace/{rel}", e) or f"ERROR: {e}", None
         return (
@@ -2882,22 +2912,6 @@ def _resolve_file_argv(language: str, path: str) -> list[str] | None:
 async def _run_subprocess(
     agent: Any, args: dict[str, Any], cwd: str, label: str
 ) -> str:
-    # What the workspace's history gives this agent: what changes while
-    # its code runs (versions.py).
-    versions = getattr(getattr(agent, "org", None), "versions", None)
-    run = (
-        versions.code_started(agent, str(args.get("code") or "")) if versions else None
-    )
-    try:
-        return await _run_subprocess_inner(agent, args, cwd, label)
-    finally:
-        if run is not None:
-            run.ended()
-
-
-async def _run_subprocess_inner(
-    agent: Any, args: dict[str, Any], cwd: str, label: str
-) -> str:
     code = args["code"]
     language = args.get("language") or _guess_language(code)
     argv = _resolve_argv(language, code)
@@ -2913,12 +2927,16 @@ async def _run_subprocess_inner(
         await asyncio.to_thread(_write_text_safe, snippet, base, code, "create")
         try:
             result = await _run_argv(
-                agent, _resolve_file_argv(language, str(snippet)) or argv, cwd, label
+                agent,
+                _resolve_file_argv(language, str(snippet)) or argv,
+                cwd,
+                label,
+                code,
             )
         finally:
             await asyncio.to_thread(_remove_safe, snippet, base)
     else:
-        result = await _run_argv(agent, argv, cwd, label)
+        result = await _run_argv(agent, argv, cwd, label, code)
     return result + _language_hint(language, code, result)
 
 
@@ -2970,21 +2988,30 @@ NO_RUNNER = (
 )
 
 
-async def _run_argv(agent: Any, argv: list[str], cwd: str, label: str) -> str:
+async def _run_argv(
+    agent: Any, argv: list[str], cwd: str, label: str, code: str = ""
+) -> str:
     """Run `argv` (agents' code, or a command an agent chose) in the
     runner, in `cwd` there, with the scrubbed environment: output capped, a
     timeout, at most TASKGENIE_EXEC_CONCURRENCY at once across every session
-    (each on its own thread: a threading semaphore, polled)."""
+    (each on its own thread: a threading semaphore, polled). `code`: what the
+    agent wrote, for the workspace's history."""
     if not CONFIG.exec_socket:
         return f"[{label} error] {NO_RUNNER}"
     env = _scrubbed_env(agent)
     home = session_home(agent) if getattr(agent, "scratch_dir", None) else None
     while not _EXEC_SLOTS.acquire(blocking=False):
         await asyncio.sleep(0.05)
+    # What the workspace's history gives this agent: what changes while its
+    # code runs (versions.py) -- not while it waits for a slot.
+    versions = getattr(getattr(agent, "org", None), "versions", None)
+    run = versions.code_started(agent, code) if versions else None
     try:
         return await _run_confined(runner_argv(cwd, argv, home), env, label)
     finally:
         _EXEC_SLOTS.release()
+        if run is not None:
+            run.ended()
 
 
 async def _run_confined(argv: list[str], env: dict[str, str], label: str) -> str:
@@ -3194,16 +3221,16 @@ def register_builtin_work_tools() -> None:
     REGISTRY.register(
         _WORKSPACE_HISTORY_SCHEMA,
         kind="both",
-        version="1.0",
+        version="1.1",
         dispatcher=_workspace_history,
     )
     REGISTRY.register(
-        _WORKSPACE_DIFF_SCHEMA, kind="both", version="1.0", dispatcher=_workspace_diff
+        _WORKSPACE_DIFF_SCHEMA, kind="both", version="1.1", dispatcher=_workspace_diff
     )
     REGISTRY.register(
         _RESTORE_WORKSPACE_SCHEMA,
         kind="work",
-        version="1.0",
+        version="1.1",
         dispatcher=_restore_workspace,
     )
     REGISTRY.register(

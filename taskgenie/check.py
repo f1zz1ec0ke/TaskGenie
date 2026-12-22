@@ -157,6 +157,8 @@ def classify(content: str) -> str | None:
             )
         ):
             return "search_refused"
+        if "is a folder in that commit" in text or "restoring over it would" in text:
+            return "restore_refused"
         if any(
             s in text
             for s in (

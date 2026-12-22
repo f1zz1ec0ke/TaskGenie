@@ -167,6 +167,9 @@ def test_classify() -> None:
         "ERROR: the pattern has a line break, and lines": "search_refused",
         "ERROR: workspace/a is too large to search here (": "search_refused",
         "ERROR: workspace/a isn't text: not searched.": "search_refused",
+        "ERROR: src is a folder in that commit: restore": "restore_refused",
+        "ERROR: refused -- workspace/a as it is now can't be committed, and "
+        "restoring over it would lose it.": "restore_refused",
         "ERROR: something else": "other_error",
         "[workspace/a: 3 bytes]\nERROR inside the file": None,
         "all good": None,

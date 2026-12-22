@@ -303,7 +303,7 @@ async def test_the_history_goes_on_after_a_killed_git() -> None:
         await versions.flush()
         assert len(told) == 2 and not told[1][1], told
         assert not (await work._workspace_history(dev, {})).startswith("[WARNING")
-        assert versions.show("HEAD", "a.txt") == b"v4\n"
+        assert versions.show("HEAD", "a.txt") == (b"v4\n", False)
 
         # A file deleted between the look and the `add` doesn't stop the rest.
         (ws / "c.txt").write_text("c", encoding="utf-8")
