@@ -1,6 +1,6 @@
 """An agent given a new task on top of a long history compacts that first,
 not in the middle of the new task; what a compaction replaces stays in files
-the agent can read; and agents know what day it is.
+the agent can read; and agents know what day it is and which tools they have.
 
 Standalone: `python -m tests.test_between_tasks`. No real model is used.
 """
@@ -25,8 +25,13 @@ from taskgenie.archivist import (
     compact_messages,
 )
 from taskgenie.config import CONFIG
-from taskgenie.prompts import DATE_NOTE_PREFIX, today, worker_prompt
-from taskgenie.tools import work
+from taskgenie.prompts import (
+    DATE_NOTE_PREFIX,
+    TOOLS_NOTE_PREFIX,
+    today,
+    worker_prompt,
+)
+from taskgenie.tools import REGISTRY, work
 from tests.helpers import install
 
 
@@ -294,12 +299,61 @@ async def test_agents_know_the_day() -> None:
     print("[agents_know_the_day] OK")
 
 
+async def test_agents_know_their_tools() -> None:
+    """An idle agent whose tools changed is told at its next task: its own,
+    once. A lead whose prompt is from before `deliverables` learns how to use
+    it. One saved before agents kept this goes by the session's own record."""
+    w, llm = _worker(0)
+    restore = install(llm)
+    try:
+        await w.run("Task one.")
+        assert TOOLS_NOTE_PREFIX not in str(w.messages)
+        now = dict(w._told_tools or {})
+        w._told_tools = {**now, "message": "as it was", "old_tool": "x"}
+        del w._told_tools["exec_code"]
+        await w.run("Task two.")
+        notes = [
+            (i, str(m["content"]))
+            for i, m in enumerate(w.messages)
+            if str(m.get("content")).startswith(TOOLS_NOTE_PREFIX)
+        ]
+        ((i, note),) = notes
+        assert w.messages[i - 1] == {"role": "user", "content": "Task two."}
+        assert (
+            "New: `exec_code`." in note
+            and "Gone (don't call them): `old_tool`." in (note)
+        ), note
+        assert "again): `message`." in note, note
+        assert w.to_dict()["told_tools"] == now
+        await w.run("Task three.")
+        assert str(w.messages).count(TOOLS_NOTE_PREFIX) == 1, "told again"
+    finally:
+        restore()
+
+    lead = Agent(name="Lead", role_type="manager", system_prompt="(an old one)")
+    kinds: tuple[Any, ...] = ("management", "work", "ceo")
+    saved = {kind: dict(REGISTRY.signature(kind)) for kind in kinds}
+    lead._told_tools = None
+    lead.knew_tools(saved)
+    assert not lead.changed_on_load
+    del saved["management"]["deliverables"], saved["work"]["exec_code"]
+    lead._told_tools = None
+    lead.knew_tools(saved)
+    assert lead.changed_on_load, "not saved: it would never be told"
+    lead._tell_tools()
+    note = str(lead.messages[-1]["content"])
+    assert "New: `deliverables`." in note and "in every `assign` from now on" in note
+    assert "exec_code" not in note, "a worker's tool"
+    print("[agents_know_their_tools] OK")
+
+
 async def _async_tests() -> None:
     await test_a_new_task_compacts_the_ones_before_it()
     await test_only_a_new_task_does()
     await test_whats_replaced_can_be_read_back()
     await test_a_long_message_and_a_full_disk()
     await test_agents_know_the_day()
+    await test_agents_know_their_tools()
 
 
 def main() -> int:

@@ -104,7 +104,9 @@ async def test_a_note_never_looks_like_the_task() -> None:
         n = len(worker.messages)
         worker._told_date = "another day"
         worker._tell_date()
-        assert len(worker.messages) == n + 1
+        worker._told_tools = {}
+        worker._tell_tools()
+        assert len(worker.messages) == n + 2
     finally:
         restore()
     print("[a_note_never_looks_like_the_task] OK")

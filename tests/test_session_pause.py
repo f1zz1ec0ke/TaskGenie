@@ -10,6 +10,7 @@ Standalone: `python -m tests.test_session_pause`. No model is used.
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -17,7 +18,9 @@ from typing import Any
 
 from taskgenie import agent as agent_module
 from taskgenie.config import CONFIG
+from taskgenie.prompts import TOOLS_NOTE_PREFIX
 from taskgenie.session import Session
+from taskgenie.tools.registry import REGISTRY
 from tests.fakes import ScriptLLM, TeamLLM, reply
 from tests.helpers import (
     ThreadEvent,
@@ -26,6 +29,8 @@ from tests.helpers import (
     isolated,
     make_team,
     quiet_console,
+    restore_config,
+    set_config,
     tc,
     wait_for,
 )
@@ -415,6 +420,82 @@ async def test_a_paused_session_resumes_in_place_after_a_restart(
     print("[a_paused_session_resumes_in_place_after_a_restart] OK")
 
 
+async def test_after_an_update_everyone_hears_of_their_own_tools(
+    tmp_path: Path,
+) -> None:
+    """TaskGenie updated while a session is paused: only agents that were
+    between turns were told what changed in the tools, and of every role's.
+    The CEO and the managers, waiting on their teams, never were. (Also a
+    session from before agents kept what they know.)"""
+    from taskgenie.runner import RunOptions, SessionManager
+
+    def tool(name: str) -> dict[str, Any]:
+        parameters = {"type": "object", "properties": {}}
+        function = {"name": name, "description": "new", "parameters": parameters}
+        return {"type": "function", "function": function}
+
+    saved_settings = set_config(narrator=False)
+    saved_llm = agent_module.LLM
+    options = RunOptions(headless=True)
+    try:
+        for before_this in (False, True):
+            with isolated(tmp_path / str(before_this)):
+                llm = _TreeLLM()
+                agent_module.LLM = llm  # type: ignore[assignment]
+                first = SessionManager(
+                    broker=None, console=quiet_console(), options=options
+                )
+                try:
+                    active = first.start_new("build the tree")
+                    sid = active.session_id
+                    await wait_for(
+                        lambda llm=llm: (
+                            len(llm.requests.get("Dev", [])) == 1
+                            and len(llm.requests.get("Lead", [])) == 3
+                        )
+                    )
+                    await first.pause(sid)
+                    llm.release.set()
+                    await wait_for(lambda active=active: active.hold == "paused")
+                finally:
+                    await first.shutdown()
+                if before_this:
+                    heads = list((CONFIG.sessions_dir / sid / "agents").glob("*.json"))
+                    assert len(heads) >= 3, heads
+                    for head in heads:
+                        state = json.loads(head.read_text(encoding="utf-8"))
+                        del state["told_tools"]
+                        head.write_text(json.dumps(state), encoding="utf-8")
+                REGISTRY.register(tool("for_leads"), kind="management")
+                REGISTRY.register(tool("for_workers"), kind="work")
+                second = SessionManager(
+                    broker=None, console=quiet_console(), options=options
+                )
+                try:
+                    again = await second.resume_async(sid)
+                    assert await asyncio.wait_for(again.wait(), 10) == 0
+                finally:
+                    await second.shutdown()
+                    REGISTRY.unregister("for_leads")
+                    REGISTRY.unregister("for_workers")
+                for who, own, others in (
+                    ("CEO", "for_leads", "for_workers"),
+                    ("Lead", "for_leads", "for_workers"),
+                    ("Dev", "for_workers", "for_leads"),
+                ):
+                    told = [
+                        str(m["content"])
+                        for m in llm.requests[who][-1]
+                        if str(m.get("content")).startswith(TOOLS_NOTE_PREFIX)
+                    ]
+                    assert len(told) == 1, (who, before_this, told)
+                    assert f"New: `{own}`." in told[0] and others not in told[0], told
+    finally:
+        agent_module.LLM = saved_llm
+        restore_config(saved_settings)
+    print("[after_an_update_everyone_hears_of_their_own_tools] OK")
+
+
 class _AskLLM:
     """A CEO that asks, then completes with what it was last told."""
 
@@ -642,6 +723,7 @@ async def _async_tests(root: Path) -> None:
     await test_what_changes_during_the_save_is_saved_too(root / "during")
     await test_the_model_is_free_while_a_job_runs(root / "job")
     await test_a_paused_session_resumes_in_place_after_a_restart(root / "in-place")
+    await test_after_an_update_everyone_hears_of_their_own_tools(root / "tools")
     await test_an_answer_given_while_paused_survives_a_stop(root / "answer")
     await test_a_pause_is_paused_only_once_its_on_disk(root / "full")
     await test_a_blocked_managers_workers_resume_in_place(root / "blocked")

@@ -75,6 +75,7 @@ from taskgenie.prompts import (
     HARNESS_NUDGES,
     MAIL_PREFIXES,
     RESUMED_NOTE,
+    TOOLS_NOTE_PREFIX,
     UNFINISHED_PREFIX,
 )
 
@@ -216,7 +217,8 @@ def is_instruction(msg: dict[str, Any]) -> bool:
     task assignments, USER FOLLOW-UP / ANSWER / UNBLOCK, /reset notices.
 
     Excludes the harness's own `user`-role filler: the no-tool-call nudge,
-    the notes after a pause and on a new day, and earlier archived summaries.
+    the notes after a pause, on a new day and when its tools changed, and
+    earlier archived summaries.
     """
     if msg.get("role") != "user":
         return False
@@ -227,7 +229,13 @@ def is_instruction(msg: dict[str, Any]) -> bool:
         return False
     # Mail ("how's it going?") is conversation, not the task to keep.
     if content.startswith(
-        (*MAIL_PREFIXES, UNFINISHED_PREFIX, RESUMED_NOTE, DATE_NOTE_PREFIX)
+        (
+            *MAIL_PREFIXES,
+            UNFINISHED_PREFIX,
+            RESUMED_NOTE,
+            DATE_NOTE_PREFIX,
+            TOOLS_NOTE_PREFIX,
+        )
     ):
         return False
     return content not in HARNESS_NUDGES

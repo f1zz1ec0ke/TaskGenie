@@ -5,6 +5,7 @@ import importlib.util
 import shutil
 import sys
 import time
+from collections.abc import Iterable
 
 from taskgenie.config import CONFIG
 
@@ -260,8 +261,8 @@ UNFINISHED_PREFIX = (
 HARNESS_NUDGES = frozenset({NO_TOOL_CALL_NUDGE, CUT_OFF_NUDGE})
 
 # What an agent that was between turns at a pause is told when it goes on
-# after a restart (what changed in its tools may follow). Not an instruction
-# either: pinned as one, it took the real one's place.
+# after a restart. Not an instruction either: pinned as one, it took the real
+# one's place.
 RESUMED_NOTE = "Continue. (The session was paused, and has resumed where you were.)"
 
 # Added when snippets can run a real browser (TASKGENIE_EXEC_BROWSER).
@@ -375,6 +376,46 @@ def machine_note() -> str:
 # Opens the note an agent gets when the day has changed since it was last told
 # (Agent._tell_date). Not an instruction to keep through compaction.
 DATE_NOTE_PREFIX = "[Today is "
+
+
+# Opens the note an agent gets when its tools have changed since it was last
+# told (Agent._tell_tools). Not an instruction either.
+TOOLS_NOTE_PREFIX = "[Your tools have changed."
+
+# How to use a tool added since, for the agents whose prompt was written before
+# it (a prompt stays as it was: see "An agent's history only grows").
+NEW_TOOL_NOTES = {
+    "deliverables": (
+        "`deliverables` is your list of what you have to hand in, and the user "
+        "follows the work by it. If that's several parts, add them now (one item for "
+        "each part you'd accept on its own), mark `done` the ones you've already "
+        "accepted, and name the item in every `assign` from now on: it's done once "
+        "you accept the result with `review`. A task already under way isn't linked "
+        "to an item: mark that one `done` yourself once you've accepted the result. "
+        "Add, reword, drop or reopen items whenever the plan changes."
+    ),
+}
+
+
+def tools_note(then: dict[str, str], now: dict[str, str]) -> str:
+    """What to tell an agent whose tools were `then` and are `now` (name ->
+    schema hash)."""
+
+    def names(tools: Iterable[str]) -> str:
+        return ", ".join(f"`{name}`" for name in sorted(tools))
+
+    new, gone = now.keys() - then.keys(), then.keys() - now.keys()
+    changed = [name for name in now.keys() & then.keys() if now[name] != then[name]]
+    parts = [TOOLS_NOTE_PREFIX]
+    if new:
+        parts.append(f"New: {names(new)}.")
+    if changed:
+        parts.append(f"Changed (read their descriptions again): {names(changed)}.")
+    if gone:
+        parts.append(f"Gone (don't call them): {names(gone)}.")
+    parts.append("Your task is the same: go on with it.]")
+    how = [NEW_TOOL_NOTES[name] for name in sorted(new) if name in NEW_TOOL_NOTES]
+    return "\n\n".join([" ".join(parts), *how])
 
 
 def today() -> str:

@@ -43,6 +43,7 @@ from taskgenie.prompts import (
     UNFINISHED_PREFIX,
     manager_prompt,
     today,
+    tools_note,
     worker_prompt,
 )
 from taskgenie.result import RunResult
@@ -674,6 +675,7 @@ class Agent:
             "follow_ups_delivered": self._follow_ups_delivered,
             "compaction_floor": self._compaction_floor,
             "told_date": self._told_date,
+            "told_tools": self._told_tools,
             "compaction_stats": dict(self.compaction_stats),
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
@@ -778,6 +780,8 @@ class Agent:
         agent._compaction_floor = d.get("compaction_floor", len(agent.messages))
         # (None, a session from before: told at its next turn.)
         agent._told_date = d.get("told_date")
+        # (None, a session from before: see knew_tools.)
+        agent._told_tools = d.get("told_tools")
         # Restore compaction telemetry from the snapshot; default to a
         # zeroed-out shape so resumed sessions still track activity from
         # the new run (cumulative across resumes).
@@ -977,6 +981,8 @@ class Agent:
         self._mail_waits_reported: dict[str, int] = {}
         # The date it was last told (its system prompt has it): _tell_date.
         self._told_date: str | None = today()
+        # Its tools as it last knew them (name -> schema hash): _tell_tools.
+        self._told_tools: dict[str, str] | None = self._own_tools()
         # Where in its history the task it was just given is, until its first
         # turn: the finished work before it may be compacted (_maybe_compact).
         self._new_task_at: int | None = None
@@ -1051,6 +1057,43 @@ class Agent:
         if now != self._told_date:
             self._told_date = now
             self._add_note(f"{DATE_NOTE_PREFIX}{now}.]")
+
+    def _own_tools(
+        self, signature: dict[str, dict[str, str]] | None = None
+    ) -> dict[str, str]:
+        """This agent's tools, name -> schema hash: as they are, or as they
+        were when a session was saved with this `signature` (a kind it doesn't
+        have: as they are)."""
+        kinds: tuple[Literal["management", "work", "ceo"], ...] = ("management",)
+        if self.role_type == "worker":
+            kinds = ("work",)
+        elif self.role_type == "ceo":
+            kinds = ("management", "ceo")
+        own: dict[str, str] = {}
+        for kind in kinds:
+            saved = (signature or {}).get(kind)
+            own.update(REGISTRY.signature(kind) if saved is None else saved)
+        return own
+
+    def knew_tools(self, signature: dict[str, dict[str, str]]) -> None:
+        """Loaded from a session saved before agents kept what they know of
+        their tools: they knew those of that save (its `tool_signature`)."""
+        if self._told_tools is None:
+            self._told_tools = self._own_tools(signature)
+            if self._told_tools != self._own_tools():
+                # Saved even if it doesn't run: the session's next save has
+                # today's tools, and it would never be told.
+                self.changed_on_load = True
+
+    def _tell_tools(self) -> None:
+        """Tell the agent when its tools have changed since it was last told
+        (TaskGenie was updated, an MCP server came or went): its own, once, at
+        its next turn, whether it was working, waiting or idle then."""
+        then, now = self._told_tools, self._own_tools()
+        if then != now:
+            self._told_tools = now
+            if then is not None:
+                self._add_note(tools_note(then, now))
 
     def _add_note(self, text: str) -> None:
         """Say something of the harness's own to the agent, as a message. A
@@ -2809,6 +2852,7 @@ class Agent:
             # deliver any messages the user queued for this agent.
             await self._checkpoint()
             self._tell_date()
+            self._tell_tools()
 
             # Pre-call compaction: if we're approaching the context
             # window, summarise older messages via the Archivist BEFORE
@@ -3791,6 +3835,7 @@ class Agent:
         self._compaction_failures = 0
         self._compaction_retry_at = 0
         self._told_date = today()
+        self._told_tools = self._own_tools()
         self._usage_anchor = None
         # Files the old charter read or wrote: kept, the new one could
         # overwrite a version it has never seen, and its fact sheet named

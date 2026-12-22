@@ -182,7 +182,10 @@ failing version to support, such as sessions saved before a field existed
    `"work"` (workers only), `"management"` (managers + CEO),
    `"both"` (everyone), or `"ceo"` (CEO only).
 4. If it touches the filesystem, use `_safe_path` + `_safe_open`.
-5. If the result can be large, the framework will dump it to scratch
+5. If a system prompt explains it, add how to use it to
+   `prompts.NEW_TOOL_NOTES`: agents of a resumed session keep the prompt
+   they have, and are told of the tool with that (`Agent._tell_tools`).
+6. If the result can be large, the framework will dump it to scratch
    automatically via `dump_large_tool_result` -- no special handling
    needed in the dispatcher.
 

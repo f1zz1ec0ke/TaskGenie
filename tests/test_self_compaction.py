@@ -31,7 +31,7 @@ from taskgenie.context import count_tokens
 from taskgenie.events import BUS
 from taskgenie.llm import _StreamAccumulator
 from taskgenie.org import current_org
-from taskgenie.prompts import RESUMED_NOTE, worker_prompt
+from taskgenie.prompts import RESUMED_NOTE, tools_note, worker_prompt
 from taskgenie.result import RunResult
 from tests.helpers import install
 
@@ -397,7 +397,7 @@ async def test_the_note_after_a_pause_isnt_the_instruction() -> None:
     dropped the follow-up it was working on -- one an earlier compaction had
     kept too."""
     follow_up = "USER FOLLOW-UP: port it to Rust, and keep the Python tests."
-    tool_diff = "Your tools changed since: + workspace_diff"
+    tools = tools_note({}, {"deliverables": "hash"})
 
     async def itself(_messages: list[dict[str, Any]]) -> dict[str, Any]:
         return {"content": "(summary)", "tool_calls": []}
@@ -407,7 +407,7 @@ async def test_the_note_after_a_pause_isnt_the_instruction() -> None:
             "W", messages, 3, in_context=itself
         )
 
-    for note in (RESUMED_NOTE, f"{RESUMED_NOTE}\n\n{tool_diff}"):
+    for note in (RESUMED_NOTE, tools):
         resumed = {"role": "user", "content": note}
         steps = _worker(6).messages
         asked = [*steps, {"role": "user", "content": follow_up}, *steps[2:]]

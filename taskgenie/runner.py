@@ -88,19 +88,13 @@ def build_followup_message(user_text: str) -> str:
     )
 
 
-def build_unblock_message(user_response: str, tool_diff: str | None) -> str:
-    parts = ["USER UNBLOCK: " + user_response]
-    if tool_diff:
-        parts += ["", tool_diff]
-    parts += [
-        "",
-        (
-            "Resume your work using your existing subordinates and memory. "
-            "You may hire new agents, rehire existing ones, or re-assign with "
-            "the new context. Call `complete` when you have the final answer."
-        ),
-    ]
-    return "\n".join(parts)
+def build_unblock_message(user_response: str) -> str:
+    return (
+        f"USER UNBLOCK: {user_response}\n\n"
+        "Resume your work using your existing subordinates and memory. "
+        "You may hire new agents, rehire existing ones, or re-assign with "
+        "the new context. Call `complete` when you have the final answer."
+    )
 
 
 def build_answer_message(user_answer: str) -> str:
@@ -628,9 +622,7 @@ def paused_runs(org: Org, ceo: Agent) -> dict[str, dict[str, Any]] | None:
     return runs
 
 
-def reattach_paused_runs(
-    session: Session, ceo: Agent, tool_diff: str | None = None
-) -> dict[str, Any] | None:
+def reattach_paused_runs(session: Session, ceo: Agent) -> dict[str, Any] | None:
     """A paused session resumed after a restart: every agent that was
     running at the pause runs again where it was, under its manager's same
     task handle -- one that was waiting waits again, one between turns is
@@ -644,7 +636,6 @@ def reattach_paused_runs(
     org = ceo.org
     back: set[str] = set()
     ceo_entry: dict[str, Any] | None = None
-    note = RESUMED_NOTE + (f"\n\n{tool_diff}" if tool_diff else "")
     loop = asyncio.get_running_loop()
     for aid, entry in sorted(
         runs.items(), key=lambda kv: getattr(org.agents.get(kv[0]), "depth", 0)
@@ -667,11 +658,16 @@ def reattach_paused_runs(
             agent._restored_results.setdefault(h, payload)
         task = str(entry.get("task") or "")
         if agent is ceo:
-            ceo_entry = {"task": task, "waits": waits, "note": None if waits else note}
+            ceo_entry = {
+                "task": task,
+                "waits": waits,
+                "note": None if waits else RESUMED_NOTE,
+            }
             continue
         assert parent is not None
         run = loop.create_task(
-            agent.resume_paused(task, waits, None if waits else note), name=handle
+            agent.resume_paused(task, waits, None if waits else RESUMED_NOTE),
+            name=handle,
         )
         agent._own_run(run)
         run.add_done_callback(parent._child_finished)
@@ -870,9 +866,12 @@ class SessionRunner:
 
     async def _run(self, message: str | None, plan: ResumePlan | None) -> int:
         in_place: dict[str, Any] | None = None
+        if plan is not None and plan.tool_diff:
+            # (For the user: each agent is told of its own, Agent._tell_tools.)
+            self.notice(plan.tool_diff)
         if plan is not None and self.session.data.paused_runs:
             # Paused, then stopped (an update): everyone where they were.
-            in_place = reattach_paused_runs(self.session, self.ceo, plan.tool_diff)
+            in_place = reattach_paused_runs(self.session, self.ceo)
             self.notice(
                 "Resumed where the pause left it: agents that were working go on, "
                 "those that were waiting wait again."
@@ -1008,9 +1007,7 @@ class SessionRunner:
                 if guidance is None:
                     return await self._abandon(result.partial_progress)
                 self.session.mark_unblock(guidance)
-                message = build_unblock_message(
-                    guidance, current_tool_diff(self.session)
-                )
+                message = build_unblock_message(guidance)
                 self._stage_turn(message)
                 await self._save()
                 continue
@@ -1353,8 +1350,6 @@ class SessionRunner:
                 emit_json_result("error", error=error)
             raise _ExitCode(2)
 
-        if plan.tool_diff:
-            self.notice(plan.tool_diff)
         message: str | None
         if plan.kind == "question":
             self.phase("asking")
@@ -1381,7 +1376,7 @@ class SessionRunner:
                 self.console.print("[yellow]Resume cancelled.[/]")
                 return None
             self.session.mark_unblock(guidance)
-            message = build_unblock_message(guidance, plan.tool_diff)
+            message = build_unblock_message(guidance)
 
         note = interrupted_resume_note(self.ceo)
         if note:
@@ -1778,6 +1773,8 @@ class SessionManager:
 
         async def open_session(org: Org) -> tuple[Agent, str | None, ResumePlan | None]:
             Agent.bulk_load(session.data.agents, org)
+            for a in org.agents.values():
+                a.knew_tools(session.data.tool_signature)
             # What's on disk -- except agents loading changed (marked
             # interrupted, replies sealed in): those are written next save.
             session.mark_agents_saved(
