@@ -580,6 +580,7 @@ def _log_call(
                 "cached_tokens": int(usage.get("cached_tokens") or 0),
                 "duration_ms": response.get("duration_ms", 0.0),
                 "queued_ms": response.get("queued_ms", 0.0),
+                "answer_ms": response.get("answer_ms"),
                 "finish_reason": response.get("finish_reason"),
                 "turns_kept": len(conversation.turns),
                 "transcript_lines": len(conversation.transcript),

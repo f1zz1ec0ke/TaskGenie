@@ -445,6 +445,42 @@ async def test_a_409_or_408_is_tried_again() -> None:
     print("[a_409_or_408_is_tried_again] OK")
 
 
+async def test_waiting_out_an_outage_isnt_the_models_time() -> None:
+    """Stats' "Model time" (and tokens a second) was all of a call but its
+    wait for a slot: the wait for a server that was down counted, too."""
+    from taskgenie.stats import StatsAccumulator
+
+    tries = {"n": 0}
+
+    async def chat(request: web.Request, _body: dict[str, Any]) -> web.StreamResponse:
+        tries["n"] += 1
+        if tries["n"] == 1:
+            return web.json_response({"error": "loading"}, status=503)
+        await asyncio.sleep(0.1)
+        return await _say(request, "ok")
+
+    async with serving(chat, llm_retry_seconds=20) as (_server, client):
+        result = await client.chat(
+            [{"role": "user", "content": "hi"}], on_delta=lambda _d: None
+        )
+    waited = result["duration_ms"] - result["queued_ms"] - result["answer_ms"]
+    assert tries["n"] == 2 and result["answer_ms"] >= 100, result
+    assert waited >= 500, result  # (the client's wait before it tries again)
+
+    def model_seconds(**data: Any) -> float:
+        stats = StatsAccumulator()
+        row = {"kind": "llm_call", "agent_id": "a1", "agent_name": "Dev", "data": data}
+        stats.feed({**row, "kind": "spawn", "data": {"role_type": "worker"}})
+        stats.feed(row)
+        return stats.result().model_seconds_total
+
+    times = {k: result[k] for k in ("duration_ms", "queued_ms", "answer_ms")}
+    assert abs(model_seconds(**times) - result["answer_ms"] / 1000) < 0.01
+    # A log from before it was measured: as it was.
+    assert model_seconds(duration_ms=3000.0, queued_ms=1000.0) == 2.0
+    print("[waiting_out_an_outage_isnt_the_models_time] OK")
+
+
 async def test_a_machine_that_doesnt_answer_isnt_waited_for_as_a_reply() -> None:
     """The request timeout (600 s, for slow replies) was the connection's too:
     a machine that's off held a slot for ten minutes, and no one was told."""
@@ -580,6 +616,7 @@ async def _async_tests() -> None:
     await test_a_swapped_model_is_found_again()
     await test_an_outage_while_listing_models_is_shown()
     await test_a_409_or_408_is_tried_again()
+    await test_waiting_out_an_outage_isnt_the_models_time()
     await test_a_machine_that_doesnt_answer_isnt_waited_for_as_a_reply()
     await test_half_a_summary_replaces_nothing()
 

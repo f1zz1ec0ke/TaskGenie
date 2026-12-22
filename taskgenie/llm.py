@@ -1072,8 +1072,10 @@ class LMStudioClient:
         """Send a chat-completion request with retry-on-transient errors.
 
         Returns {content, reasoning, reasoning_key (the field the server
-        sent reasoning in), tool_calls, finish_reason, usage, duration_ms,
-        queued_ms}.
+        sent reasoning in), tool_calls, finish_reason, usage, duration_ms (all
+        of it: waiting for a slot, for a server that was down, for a try that
+        failed), queued_ms (waiting for a slot), answer_ms (the server at
+        work on the reply)}.
 
         `lane` is the request's place in TaskGenie's queue (see
         `scheduler`): "ceo", "manager", "system" (the Archivist, which
@@ -1212,6 +1214,7 @@ class LMStudioClient:
                         ticket.granted_at or ticket.enqueued_at
                     ) - ticket.enqueued_at
                     progress.clear()  # (this attempt's own, not the last one's)
+                    asked = time.perf_counter()
                     if stream:
                         assert on_delta is not None
                         result = await self._stream(
@@ -1219,6 +1222,7 @@ class LMStudioClient:
                         )
                     else:
                         result = _parse_completion(await self._create(kwargs))
+                    result["answer_ms"] = (time.perf_counter() - asked) * 1000.0
                 self.endpoint.succeeded(probe)
                 break
             except _EndpointDown:

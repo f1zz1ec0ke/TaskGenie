@@ -118,6 +118,18 @@ def compute(events_path: Path, ceo_id: str | None = None) -> RunStats:
     return acc.result()
 
 
+def _call_seconds(data: dict[str, Any]) -> tuple[float, float]:
+    """An `llm_call`'s time in line for a slot, and the server's own time on
+    the reply. (Not all the rest: a call that waited out the server's restart
+    counted that too, and the model looked slower than it is. Logs from
+    before `answer_ms` have no better.)"""
+    queued = float(data.get("queued_ms") or 0.0)
+    answer = data.get("answer_ms")
+    if answer is None:
+        answer = max(0.0, float(data.get("duration_ms") or 0.0) - queued)
+    return queued / 1000.0, float(answer) / 1000.0
+
+
 class StatsAccumulator:
     """The stats of an event log, fed one row at a time: a running session's
     stats are kept up to date by feeding only the rows added since
@@ -171,10 +183,7 @@ class StatsAccumulator:
         pt = int(data.get("prompt_tokens", 0) or 0)
         cached = min(pt, int(data.get("cached_tokens", 0) or 0))
         ct = int(data.get("completion_tokens", 0) or 0)
-        queued = float(data.get("queued_ms", 0.0) or 0.0) / 1000.0
-        generating = max(
-            0.0, float(data.get("duration_ms", 0.0) or 0.0) / 1000.0 - queued
-        )
+        queued, generating = _call_seconds(data)
         self.llm_calls_total += 1
         self.prompt_tokens_total += pt
         self.cached_tokens_total += cached
@@ -270,12 +279,11 @@ class StatsAccumulator:
             self.prompt_tokens_total += pt
             self.cached_tokens_total += cached
             self.completion_tokens_total += ct
-            queued = float(data.get("queued_ms", 0.0) or 0.0) / 1000.0
-            total = float(data.get("duration_ms", 0.0) or 0.0) / 1000.0
+            queued, generating = _call_seconds(data)
             agent.queued_seconds += queued
-            agent.model_seconds += max(0.0, total - queued)
+            agent.model_seconds += generating
             self.queued_seconds_total += queued
-            self.model_seconds_total += max(0.0, total - queued)
+            self.model_seconds_total += generating
         elif kind == "follow_up_suggested":
             agent.follow_ups_raised += 1
             self.follow_ups_total += 1

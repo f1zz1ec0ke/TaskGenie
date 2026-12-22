@@ -30,6 +30,7 @@ from taskgenie.session import Session
 from taskgenie.viewmodel import ViewModel
 from taskgenie.web import hub as hub_module
 from taskgenie.web.hub import WebHub
+from tests.test_sessions import _wait_for
 from tests.test_web_ui import _FakeManager, isolated
 
 
@@ -265,9 +266,10 @@ async def test_the_terminal_names_sessions_and_asks_which(tmp_path: Path) -> Non
 
     a = asyncio.create_task(ask(a_sid, "Which database (A)?"))
     b = asyncio.create_task(ask(b_sid, "Delete the old posts (B)?"))
-    await asyncio.sleep(0.01)
-    shown = out.getvalue()
-    assert session_tag(a_sid) in shown and session_tag(b_sid) in shown, shown
+    # (Said once both are asked: 10 ms wasn't always enough on a busy machine.)
+    await _wait_for(
+        lambda: all(session_tag(sid) in out.getvalue() for sid in (a_sid, b_sid))
+    )
 
     on_line("Postgres")
     await asyncio.sleep(0.01)

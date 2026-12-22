@@ -261,7 +261,7 @@ async def test_the_model_is_free_while_a_job_runs(tmp_path: Path) -> None:
             assert org is not None
             dev = next(a for a in org.agents.values() if a.name == "Dev")
             begun = Path(dev.scratch_dir) / "begun"
-            await _wait_for(begun.exists)
+            await _wait_for(begun.exists, 30)  # (a busy machine starts code slowly)
             calls = {who: len(r) for who, r in llm.requests.items()}
             await asyncio.sleep(0.7)  # (the watch looks twice a second)
             assert active.hold == "jobs", "paused before the code had ended"

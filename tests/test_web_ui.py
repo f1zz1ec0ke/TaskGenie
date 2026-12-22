@@ -886,9 +886,11 @@ class _FakeActive:
         self.running = True
         self.hold: str | None = None  # (not paused)
         self.finishing = 0
+        self.jobs = 0
         self.org = Org(session_id)
         self.session = SimpleNamespace(
             session_id=session_id,
+            name=f"task {session_id}",
             data=SimpleNamespace(task=f"task {session_id}", started_at=""),
         )
 
