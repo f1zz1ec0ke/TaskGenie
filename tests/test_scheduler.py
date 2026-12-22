@@ -276,6 +276,24 @@ def test_lanes_and_validation() -> None:
     print("[lanes_and_validation] OK")
 
 
+async def test_a_narration_leaves_the_only_reserved_slot() -> None:
+    from taskgenie.scheduler import SlotScheduler
+
+    sched = SlotScheduler(4, reserved=1)
+    log: list[str] = []
+    workers = [_Holder(sched, "worker", f"w{i}", log) for i in range(5)]
+    await _settle()
+    narrator = _Holder(sched, "background", "narrator", log)
+    await _settle()
+    assert not narrator.started.is_set(), "it took the only slot a lead has"
+    for h in [*workers, narrator]:
+        h.release.set()
+    for h in workers:
+        await h.task
+    await narrator.task
+    print("[a_narration_leaves_the_only_reserved_slot] OK")
+
+
 async def _async_tests() -> None:
     await test_workers_leave_the_reserved_slots_to_leads()
     await test_a_freed_slot_goes_to_the_best_waiter()
@@ -285,6 +303,7 @@ async def _async_tests() -> None:
     await test_cancelling_a_waiter_or_a_fresh_grant_frees_its_place()
     await test_a_retry_keeps_its_place_in_line()
     await test_llm_chat_serves_a_late_manager_first()
+    await test_a_narration_leaves_the_only_reserved_slot()
 
 
 def main() -> int:

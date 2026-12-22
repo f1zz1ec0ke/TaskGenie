@@ -22,10 +22,16 @@ from taskgenie.llm import LLM
 from taskgenie.mcp_client import MCPClient, _Connection
 from taskgenie.org import current_org
 from taskgenie.tools.registry import REGISTRY
-from tests.test_review_full1 import _team
-from tests.test_review_round4 import _restore, _setting
-from tests.test_review_rt4 import ScriptLLM, _install, reply, tc
-from tests.test_view_image import _png, _png_header
+from tests.fakes import ScriptLLM, reply
+from tests.helpers import (
+    install,
+    make_png,
+    make_team,
+    png_header,
+    restore_config,
+    set_config,
+    tc,
+)
 
 GOOD = """\
 import sys, time
@@ -77,7 +83,7 @@ async def test_a_silent_server_doesnt_hold_up_the_start() -> None:
             "good": [str(folder / "good.py"), "good", "0"],
         },
     )
-    saved = _setting(mcp_connect_timeout_seconds=8)
+    saved = set_config(mcp_connect_timeout_seconds=8)
     try:
         started = time.monotonic()
         client = await asyncio.wait_for(MCPClient.from_config(config), 40)
@@ -98,7 +104,7 @@ async def test_a_silent_server_doesnt_hold_up_the_start() -> None:
         finally:
             await client.close()
     finally:
-        _restore(saved)
+        restore_config(saved)
     print("[a_silent_server_doesnt_hold_up_the_start] OK")
 
 
@@ -175,7 +181,7 @@ async def test_a_picture_in_a_result_is_a_picture() -> None:
     """A screenshot tool's picture came back as its repr: 80,000 characters
     of base64 in the history. It's shown, like view_image's, or named."""
     # (Bytes a PNG reader ignores after its end: a picture of a real size.)
-    png = _png(300, 200) + b"\0" * 60_000
+    png = make_png(300, 200) + b"\0" * 60_000
     text = SimpleNamespace(type="text", text="Page loaded.")
     blob = SimpleNamespace(
         type="resource",
@@ -205,14 +211,14 @@ async def test_a_picture_in_a_result_is_a_picture() -> None:
     )
     try:
         for vision, refused in ((True, False), (False, False), (True, True)):
-            saved = _setting(vision=vision)
-            restore = _install(llm)
+            saved = set_config(vision=vision)
+            restore = install(llm)
             llm.turns.clear()
             model, LLM._model = LLM._model, "m"
             if refused:
                 LLM.no_pictures.add("m")
             try:
-                dev = _team()[2]
+                dev = make_team()[2]
                 assert (await dev.run("take a shot")).kind == "done"
                 got = next(m for m in dev.messages if m.get("tool_call_id") == "c0")
                 shown = isinstance(got["content"], list)
@@ -228,9 +234,9 @@ async def test_a_picture_in_a_result_is_a_picture() -> None:
                 LLM.no_pictures.discard("m")
                 LLM._model = model
                 restore()
-                _restore(saved)
+                restore_config(saved)
         # Too many pixels, or not a picture at all: named.
-        for data in (_png_header(20_000, 20_000), b"not a picture"):
+        for data in (png_header(20_000, 20_000), b"not a picture"):
             content[:] = [_item("image", data)]
             out = await client._call_tool("s", "shot", {}, pictures=True)
             assert out == "[image, 1 KB]", out

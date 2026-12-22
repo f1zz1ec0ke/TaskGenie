@@ -27,8 +27,8 @@ from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.runner import RunOptions, SessionRunner
 from taskgenie.session import PROJECTS_ROOT_ENV, Session
-from tests.helpers import auto_answer, quiet_console
-from tests.test_loop import ScriptedLLM, tc
+from tests.fakes import ScriptedLLM
+from tests.helpers import auto_answer, quiet_console, tc
 
 
 class AskUserLLM(ScriptedLLM):

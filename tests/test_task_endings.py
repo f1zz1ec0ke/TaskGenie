@@ -1,7 +1,9 @@
 """How an agent's task ends, and what a call's arguments may look like:
 `complete` (or an ending in prose) over work still going on or unread mail,
 `rehire` starting really afresh, a blocker told once, and the slips models
-make in JSON (null, 30.0, half an emoji, NaN).
+make in JSON (null, 30.0, half an emoji, NaN); a task that ends without a
+result (the model's server gone, the turn limit, nothing said), and a report
+that's no report.
 
 Standalone: `python -m tests.test_task_endings`. No real model is used.
 """
@@ -11,15 +13,27 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 from typing import Any
 
+from taskgenie import agent as agent_module
 from taskgenie.agent import Agent, _fit_args, _load_arguments, _object_arguments
 from taskgenie.archivist import _is_instruction
 from taskgenie.check import classify
+from taskgenie.config import CONFIG
 from taskgenie.events import BUS
 from taskgenie.org import Org, current_org
-from tests.test_messaging import _team
-from tests.test_review_rt4 import ScriptLLM, _install, _wait_until, reply, tc
+from taskgenie.prompts import CUT_OFF_NUDGE
+from tests.fakes import ScriptLLM, reply
+from tests.helpers import (
+    install,
+    make_team,
+    new_ceo,
+    restore_config,
+    set_config,
+    tc,
+    wait_until_settled,
+)
 
 
 async def test_complete_over_running_work_is_refused_once() -> None:
@@ -46,9 +60,9 @@ async def test_complete_over_running_work_is_refused_once() -> None:
                 return reply(tc("c", "await_results", task_handles=handles))
             return reply(tc("e", "complete", report="Dev: written"))
 
-        restore = _install(ScriptLLM({"Eng": eng, "Dev": dev}))
+        restore = install(ScriptLLM({"Eng": eng, "Dev": dev}))
         try:
-            _ceo, mgr, wkr = _team()
+            _ceo, mgr, wkr = make_team()
             result = await mgr.run("Get it written")
             handle = next(iter(mgr.task_assignments))
             assert handle in said[0] and "Dev" in said[0], said
@@ -86,9 +100,9 @@ async def test_ending_in_prose_reads_the_mail_first() -> None:
             return reply(tc("c", "complete", report="Renamed too."))
         raise AssertionError("one turn too many")
 
-    restore = _install(ScriptLLM({"Eng": eng}))
+    restore = install(ScriptLLM({"Eng": eng}))
     try:
-        ceo, mgr, _wkr = _team()
+        ceo, mgr, _wkr = make_team()
         result = await mgr.run("Put it in place")
         assert result.report == "Renamed too." and not mgr.inbox
     finally:
@@ -107,9 +121,9 @@ async def test_ending_in_prose_reads_the_mail_first() -> None:
         await asyncio.sleep(3600)
         raise AssertionError("unreachable")
 
-    restore = _install(ScriptLLM({"Eng": ends_in_prose, "Dev": dev}))
+    restore = install(ScriptLLM({"Eng": ends_in_prose, "Dev": dev}))
     try:
-        _ceo, mgr, wkr = _team()
+        _ceo, mgr, wkr = make_team()
         result = await mgr.run("Go")
         # Turn 0 nudged, 1 assigns, 2 nudged, 3 refused, 4 nudged, 5 taken.
         assert result.report == "Done 5.", result.report
@@ -131,11 +145,11 @@ async def test_rehire_starts_afresh() -> None:
             return reply(tc("a", "assign", agent_id=wkr.id, task="write it"))
         return reply(tc("b", "report_blocker", reason="no key", needs="a key"))
 
-    restore = _install(ScriptLLM({"Eng": eng, "Dev": dev}))
+    restore = install(ScriptLLM({"Eng": eng, "Dev": dev}))
     try:
-        ceo, mgr, wkr = _team()
+        ceo, mgr, wkr = make_team()
         assert (await mgr.run("Go")).kind == "blocked"
-        await _wait_until(lambda: wkr.status == "working")
+        await wait_until_settled(lambda: wkr.status == "working")
         mgr.workspace_stamps["a.txt"] = (1, 2)
         mgr.files_touched["a.txt"] = "workspace"
         mgr.read_workspace_paths.add("a.txt")
@@ -147,7 +161,7 @@ async def test_rehire_starts_afresh() -> None:
         assert not (mgr.workspace_stamps or mgr.files_touched)
         assert not (mgr.read_workspace_paths or mgr.blocker_reason)
         assert len(mgr.messages) == 1 and "docs" in mgr.messages[0]["content"]
-        await _wait_until(lambda: wkr.status == "interrupted")
+        await wait_until_settled(lambda: wkr.status == "interrupted")
     finally:
         restore()
     print("[rehire_starts_afresh] OK")
@@ -176,12 +190,12 @@ async def test_a_blocker_in_an_answer_is_told_once() -> None:
             )
         )
 
-    restore = _install(ScriptLLM({"Eng": eng}))
+    restore = install(ScriptLLM({"Eng": eng}))
     try:
-        ceo, mgr, _wkr = _team()
+        ceo, mgr, _wkr = make_team()
         mgr.status = "done"
         await ceo._tool_message(mgr.id, "How is it going?")
-        await _wait_until(lambda: not mgr.side_tasks)
+        await wait_until_settled(lambda: not mgr.side_tasks)
         assert len(ceo.inbox) == 1, ceo.inbox
         assert ceo.inbox[0]["reply"]
         assert "no key" in ceo.inbox[0]["text"] and "a key" in ceo.inbox[0]["text"]
@@ -200,9 +214,9 @@ async def test_an_old_blocker_does_not_come_back() -> None:
             return reply(tc("a", "report_blocker", reason="no key", needs="a key"))
         return reply(tc("b", "ask_user", question="Dark or light?"))
 
-    restore = _install(ScriptLLM({"CEO": ceo_script}))
+    restore = install(ScriptLLM({"CEO": ceo_script}))
     try:
-        ceo, _mgr, _wkr = _team()
+        ceo, _mgr, _wkr = make_team()
         assert (await ceo.run("Go")).kind == "blocked"
         assert ceo.to_dict()["blocker_reason"] == "no key"
         assert (await ceo.run("UNBLOCK: here it is")).kind == "question"
@@ -261,15 +275,261 @@ async def test_half_an_emoji_and_nan() -> None:
             tc("b", "complete") | {"arguments": half}, content="half \ud83d of it"
         )
 
-    restore = _install(ScriptLLM({"Eng": eng}))
+    restore = install(ScriptLLM({"Eng": eng}))
     try:
-        _ceo, mgr, _wkr = _team()
+        _ceo, mgr, _wkr = make_team()
         result = await mgr.run("Go")
         assert result.report == "ok \ufffd"
         json.dumps(mgr.messages, ensure_ascii=False).encode("utf-8")
     finally:
         restore()
     print("[half_an_emoji_and_nan] OK")
+
+
+# -- turns that end without a result ------------------------------------------------
+
+
+class _RaisingLLM:
+    """Always raises -- simulates a transport error."""
+
+    async def model_name(self) -> str:
+        return "raises"
+
+    async def chat(self, messages, tools=None, **_kwargs):
+        raise ConnectionError("boom: cannot reach LLM")
+
+
+async def test_llm_transport_failure_returns_error_result() -> None:
+    ceo = new_ceo()
+    agent_module.LLM = _RaisingLLM()
+    result = await ceo.run("do the thing")
+    assert result.kind == "error", result
+    assert "LLM failure" in (result.error or "")
+    # Agent status is set to error.
+    assert ceo.status == "error"
+    print("[llm_transport_failure_returns_error_result] OK")
+
+
+class _LoopingNoOpLLM:
+    """Returns a tool call that does NOT terminate the agent loop, every
+    turn. Specifically `suggest_follow_up` -- it appends a tool message
+    and continues; it never sets done/blocked/exhausted on its own. So
+    the outer for-_turn loop hits max_turns_per_agent and falls through
+    to the "exhausted" path. Using `complete` or empty turns instead
+    would short-circuit before exhaustion."""
+
+    def __init__(self) -> None:
+        self._n = 0
+
+    async def model_name(self) -> str:
+        return "loop"
+
+    async def chat(self, messages, tools=None, **_kwargs):
+        self._n += 1
+        return {
+            "content": "still going",
+            "tool_calls": [
+                tc(
+                    f"fu_{self._n}",
+                    "suggest_follow_up",
+                    what_is_needed=f"thing #{self._n}",
+                    rationale="reason",
+                    who_should_do_it="someone",
+                )
+            ],
+        }
+
+
+async def test_turn_limit_exhaustion_returns_exhausted() -> None:
+    """If the LLM keeps responding with no tool calls forever, the agent
+    eventually returns kind="exhausted". Monkeypatch the cap to keep this
+    test fast."""
+    original_max = CONFIG.max_turns_per_agent
+    object.__setattr__(CONFIG, "max_turns_per_agent", 3)
+    try:
+        ceo = new_ceo()
+        agent_module.LLM = _LoopingNoOpLLM()
+        result = await ceo.run("loop forever")
+        assert result.kind == "exhausted", result
+        assert ceo.status == "exhausted"
+    finally:
+        object.__setattr__(CONFIG, "max_turns_per_agent", original_max)
+    print("[turn_limit_exhaustion_returns_exhausted] OK")
+
+
+async def test_waiting_for_nothing_counts_as_a_turn() -> None:
+    def dev(turn: int, messages: list) -> Any:
+        return reply(tc(f"w{turn}", "wait_for_messages", seconds=1))
+
+    saved = set_config(max_turns_per_agent=3)
+    restore = install(ScriptLLM({"Dev": dev}))
+    try:
+        _ceo, _mgr, worker = make_team()
+        started = time.monotonic()
+        result = await asyncio.wait_for(worker.run("poll"), 30)
+        assert result.kind == "exhausted" and "turn limit" in result.error, result
+        assert time.monotonic() - started < 15
+    finally:
+        restore()
+        restore_config(saved)
+    print("[waiting_for_nothing_counts_as_a_turn] OK")
+
+
+async def test_waiting_turns_dont_use_up_the_limit() -> None:
+    """Waits that bring something (here: mail, after a while) don't count
+    toward the turn limit. (One that brings nothing does: see
+    test_waiting_for_nothing_counts_as_a_turn.)"""
+    team: dict[str, Any] = {}
+
+    def dev(n: int, messages: list) -> dict[str, Any]:
+        if n < 4:
+            asyncio.get_running_loop().call_later(
+                1.2, lambda: team["dev"].receive_mail(f"update {n}", team["mgr"])
+            )
+            return reply(tc(f"w{n}", "wait_for_messages", seconds=5))
+        return reply(tc("c", "complete", report="done"))
+
+    restore = install(ScriptLLM({"Dev": dev}))
+    saved = CONFIG.max_turns_per_agent
+    object.__setattr__(CONFIG, "max_turns_per_agent", 2)
+    try:
+        _boss, mgr, worker = make_team()
+        team.update(dev=worker, mgr=mgr)
+        result = await worker.run("wait a while, then finish")
+        assert result.kind == "done", result
+    finally:
+        object.__setattr__(CONFIG, "max_turns_per_agent", saved)
+        restore()
+    print("[waiting_turns_dont_use_up_the_limit] OK")
+
+
+class _SilentLLM:
+    def __init__(self, finish_reason: str) -> None:
+        self.finish_reason = finish_reason
+        self.seen: list[list[dict[str, Any]]] = []
+
+    async def model_name(self) -> str:
+        return "silent"
+
+    async def chat(self, messages, tools=None, **_kwargs):
+        self.seen.append(list(messages))
+        return {
+            "content": "",
+            "tool_calls": [],
+            "finish_reason": self.finish_reason,
+            "usage": {},
+        }
+
+
+async def test_an_agent_that_says_nothing_hasnt_succeeded() -> None:
+    for finish in ("stop", "length"):
+        llm = _SilentLLM(finish)
+        restore = install(llm)
+        try:
+            _ceo, _mgr, dev = make_team()
+            result = await dev.run("write it")
+            assert result.kind == "error" and "no answer" in (result.error or ""), (
+                result
+            )
+            if finish == "length":
+                assert llm.seen[1][-1]["content"] == CUT_OFF_NUDGE
+        finally:
+            restore()
+    print("[an_agent_that_says_nothing_hasnt_succeeded] OK")
+
+
+async def test_a_runaway_reasoning_is_clipped() -> None:
+    from taskgenie.prompts import CUT_OFF_NUDGE
+
+    loop = "But wait -- is that the right conversion? " * 15000  # ~630k chars
+
+    def dev(n: int, messages: list) -> dict[str, Any]:
+        if n == 0:
+            return {
+                "content": "",
+                "tool_calls": [],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 177687,
+                    "total_tokens": 177697,
+                },
+                "finish_reason": "length",
+                "reasoning": "Level 1 camera faces +z. "
+                + loop
+                + "B) Fix the level data.",
+            }
+        return reply(tc("c", "complete", report="decided: fix the level data"))
+
+    restore = install(ScriptLLM({"Dev": dev}))
+    try:
+        _boss, _mgr, worker = make_team()
+        result = await worker.run("check the camera directions")
+        assert result.kind == "done", result
+        stored = next(m for m in worker.messages if m.get("role") == "assistant")
+        thought = str(stored.get("reasoning_content") or "")
+        assert (
+            len(thought) < 10_000 and "characters of this reasoning dropped" in thought
+        ), len(thought)
+        assert thought.startswith("Level 1 camera") and thought.endswith(
+            "B) Fix the level data."
+        )
+        assert any(m.get("content") == CUT_OFF_NUDGE for m in worker.messages)
+        assert "thought for too long" in CUT_OFF_NUDGE
+    finally:
+        restore()
+    print("[a_runaway_reasoning_is_clipped] OK")
+
+
+# -- the report ---------------------------------------------------------------------
+
+
+async def test_a_report_that_isnt_a_string_is_kept_as_text() -> None:
+    restore = install(
+        ScriptLLM(
+            {
+                "CEO": lambda n, m: reply(
+                    tc("c", "complete", report={"summary": "ok", "files": ["a.py"]})
+                )
+            }
+        )
+    )
+    try:
+        ceo, _mgr, _dev = make_team()
+        result = await ceo.run("go")
+        assert isinstance(result.report, str) and '"summary": "ok"' in result.report
+    finally:
+        restore()
+    print("[a_report_that_isnt_a_string_is_kept_as_text] OK")
+
+
+async def test_a_placeholder_report_is_refused_once() -> None:
+    """Live run: two leads completed with "placeholder" (their deliverable
+    unwritten) and were fired with their teams. The first such `complete`
+    in a run is refused; a second goes through; a real report never is."""
+    seen: list[str] = []
+
+    def eng(turn: int, messages: list) -> Any:
+        if turn > 0:
+            seen.append(str(messages[-1].get("content")))
+        if turn == 0:
+            return reply(tc("c0", "complete", report="placeholder"))
+        return reply(tc(f"c{turn}", "complete", report="placeholder2"))
+
+    restore = install(ScriptLLM({"Eng": eng}))
+    try:
+        _ceo, mgr, _dev = make_team()
+        result = await mgr.run("write qa/BUGS.md")
+    finally:
+        restore()
+    assert len(seen) == 1 and "it's all your manager gets" in seen[0], seen
+    assert result.report == "placeholder2", result  # (the second goes through)
+    assert (
+        mgr._placeholder_refusal(
+            {"report": "Wrote qa/BUGS.md (13 bugs); checked by QAReviewer."}
+        )
+        is None
+    )
+    print("[a_placeholder_report_is_refused_once] OK")
 
 
 async def main() -> int:
@@ -280,6 +540,14 @@ async def main() -> int:
     await test_an_old_blocker_does_not_come_back()
     test_nulls_and_whole_floats_fit()
     await test_half_an_emoji_and_nan()
+    await test_llm_transport_failure_returns_error_result()
+    await test_turn_limit_exhaustion_returns_exhausted()
+    await test_waiting_for_nothing_counts_as_a_turn()
+    await test_waiting_turns_dont_use_up_the_limit()
+    await test_an_agent_that_says_nothing_hasnt_succeeded()
+    await test_a_runaway_reasoning_is_clipped()
+    await test_a_report_that_isnt_a_string_is_kept_as_text()
+    await test_a_placeholder_report_is_refused_once()
     print("\n== all task ending tests passed ==")
     return 0
 

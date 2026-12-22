@@ -24,29 +24,8 @@ from taskgenie.org import current_org
 from taskgenie.result import RunResult
 from taskgenie.viewmodel import ViewModel
 from taskgenie.web.hub import CommandError, Connection, WebHub
-from tests.test_review_rt4 import ScriptLLM, _install, reply, tc
-from tests.test_web_ui import _FakeManager, isolated
-
-
-def _team() -> tuple[Agent, Agent, Agent]:
-    ceo = Agent(name="CEO", role_type="ceo", system_prompt="CEO of TaskGenie")
-    mgr = Agent(
-        name="Eng",
-        role_type="manager",
-        system_prompt="You are Eng, a manager",
-        parent=ceo,
-        depth=1,
-    )
-    ceo.children.append(mgr)
-    wkr = Agent(
-        name="Dev",
-        role_type="worker",
-        system_prompt="You are Dev, a worker",
-        parent=mgr,
-        depth=2,
-    )
-    mgr.children.append(wkr)
-    return ceo, mgr, wkr
+from tests.fakes import FakeManager, ScriptLLM, reply
+from tests.helpers import install, isolated, make_team, tc
 
 
 async def _wait_until(cond, timeout: float = 5.0) -> None:
@@ -58,9 +37,9 @@ async def _wait_until(cond, timeout: float = 5.0) -> None:
 
 
 async def test_await_results_wakes_for_mail_and_resumes() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     try:
-        ceo, mgr, _ = _team()
+        ceo, mgr, _ = make_team()
         gate = asyncio.Event()
 
         async def work() -> RunResult:
@@ -97,9 +76,9 @@ async def test_await_results_wakes_for_mail_and_resumes() -> None:
 
 
 async def test_message_a_busy_agent_wakes_it() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     try:
-        ceo, mgr, wkr = _team()
+        ceo, mgr, wkr = make_team()
         mgr.status = "working"
         mgr.task_assignments["h"] = asyncio.create_task(asyncio.sleep(3600))
         mgr.task_targets["h"] = wkr.id
@@ -128,7 +107,7 @@ async def test_message_a_busy_agent_wakes_it() -> None:
 
 async def test_a_blocker_reaches_the_lead_as_mail() -> None:
     """`report_blocker` mails the manager, waking a wait it is in."""
-    restore = _install(
+    restore = install(
         ScriptLLM(
             {
                 "Dev": lambda n, m: reply(
@@ -138,7 +117,7 @@ async def test_a_blocker_reaches_the_lead_as_mail() -> None:
         )
     )
     try:
-        _ceo, mgr, wkr = _team()
+        _ceo, mgr, wkr = make_team()
         mgr.status = "working"
         mgr.task_assignments["h"] = asyncio.create_task(asyncio.sleep(3600))
         mgr.task_targets["h"] = wkr.id
@@ -169,9 +148,9 @@ async def test_message_an_idle_agent_gets_a_reply() -> None:
 
         return run
 
-    restore = _install(ScriptLLM({"Eng": script("Eng"), "CEO": script("CEO")}))
+    restore = install(ScriptLLM({"Eng": script("Eng"), "CEO": script("CEO")}))
     try:
-        ceo, mgr, _ = _team()
+        ceo, mgr, _ = make_team()
         mgr.status = "done"
         out = await ceo._tool_message(mgr.id, "Did the files land?")
         assert "woken to answer" in out
@@ -214,7 +193,7 @@ def _company() -> dict[str, Agent]:
 
 
 def test_leads_message_any_lead() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     try:
         c = _company()
         # A lead deep in one department reaches a director in another.
@@ -244,9 +223,9 @@ def test_leads_message_any_lead() -> None:
 
 
 async def test_who_may_message_whom() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     try:
-        ceo, mgr, wkr = _team()
+        ceo, mgr, wkr = make_team()
         other = Agent(
             name="Docs", role_type="manager", system_prompt="m", parent=ceo, depth=1
         )
@@ -268,9 +247,9 @@ async def test_who_may_message_whom() -> None:
 
 
 async def test_wait_for_messages() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     try:
-        _ceo, mgr, wkr = _team()
+        _ceo, mgr, wkr = make_team()
         assert await wkr._tool_wait_for_messages(1) == "No messages arrived in 1s."
         waiting = asyncio.create_task(wkr._tool_wait_for_messages(30))
         await asyncio.sleep(0.05)
@@ -283,9 +262,9 @@ async def test_wait_for_messages() -> None:
 
 
 def test_check_status_reads_the_live_team() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     try:
-        ceo, mgr, wkr = _team()
+        ceo, mgr, wkr = make_team()
         mgr._set_status("working", task="Build the engine")
         mgr.current_task = "Build the engine"
         mgr.waiting_on = [wkr.id]
@@ -318,10 +297,10 @@ async def test_reply_to_user_and_stand_by() -> None:
             return reply(tc("a", "reply_to_user", text="All good so far."))
         return reply(tc("b", "stand_by", note="just chatting"))
 
-    restore = _install(ScriptLLM({"CEO": ceo_script}))
+    restore = install(ScriptLLM({"CEO": ceo_script}))
     queue = BUS.subscribe()
     try:
-        ceo, _mgr, _ = _team()
+        ceo, _mgr, _ = make_team()
         result = await ceo.run("USER FOLLOW-UP: everything ok?")
         assert result.kind == "standby" and ceo.status == "idle"
         chats = []
@@ -347,9 +326,9 @@ async def test_stand_by_waits_for_running_work() -> None:
         assert "still going on" in messages[-1]["content"]
         return reply(tc("c", "complete", report="ok"))
 
-    restore = _install(ScriptLLM({"CEO": ceo_script}))
+    restore = install(ScriptLLM({"CEO": ceo_script}))
     try:
-        ceo, mgr, _ = _team()
+        ceo, mgr, _ = make_team()
         ceo.task_assignments["h"] = asyncio.create_task(asyncio.sleep(3600))
         ceo.task_targets["h"] = mgr.id
         result = await ceo.run("USER FOLLOW-UP: hi?")
@@ -395,9 +374,9 @@ async def test_firing_stops_a_reply_and_wakes_run_downhill() -> None:
 
         return slow
 
-    restore = _install(ScriptLLM({"Eng": script("Eng"), "Dev": script("Dev")}))
+    restore = install(ScriptLLM({"Eng": script("Eng"), "Dev": script("Dev")}))
     try:
-        ceo, mgr, wkr = _team()
+        ceo, mgr, wkr = make_team()
         mgr.status = wkr.status = "done"
         await ceo._tool_message(mgr.id, "How are things?")
         await _wait_until(lambda: "Dev" in started)
@@ -428,9 +407,9 @@ def test_mail_is_not_pinned_as_the_task() -> None:
 
 
 def test_inbox_senders_survive_a_save() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     try:
-        ceo, mgr, _ = _team()
+        ceo, mgr, _ = make_team()
         ceo.inbox.append(
             {
                 "text": "hi",
@@ -591,7 +570,7 @@ def test_the_chat_timeline() -> None:
 
 async def test_the_chat_box_routes_by_state(tmp_path: Path) -> None:
     with isolated(tmp_path):
-        manager = _FakeManager()
+        manager = FakeManager()
         broker = PromptBroker()
         hub = WebHub(manager, broker, mode="serve", server_info={})
         conn = Connection(None)  # type: ignore[arg-type]

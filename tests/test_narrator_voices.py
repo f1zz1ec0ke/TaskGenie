@@ -21,7 +21,8 @@ from taskgenie.interaction import PromptBroker
 from taskgenie.session import Session
 from taskgenie.viewmodel import ViewModel
 from taskgenie.web.hub import CommandError, Connection, WebHub
-from tests.test_web_ui import _FakeManager, isolated
+from tests.fakes import FakeManager
+from tests.helpers import isolated
 
 _IDS = (
     "cynic",
@@ -588,7 +589,7 @@ async def test_the_story_tab_changes_the_voices(tmp_path: Path) -> None:
             return self.voices
 
     with isolated(tmp_path):
-        manager = _FakeManager()
+        manager = FakeManager()
         active = manager.add_running("s1")
         hub = WebHub(manager, PromptBroker(), mode="serve", server_info={})
         conn = Connection(None)  # type: ignore[arg-type]
@@ -789,7 +790,7 @@ async def test_the_story_tab_switches_the_narrator(tmp_path: Path) -> None:
     await n.start()  # off: it starts nothing
     assert n._task is None
     with isolated(tmp_path):
-        manager = _FakeManager()
+        manager = FakeManager()
         manager.add_running("s1").narrator = n  # type: ignore[attr-defined]
         hub = WebHub(manager, PromptBroker(), mode="serve", server_info={})
         conn = Connection(None)  # type: ignore[arg-type]

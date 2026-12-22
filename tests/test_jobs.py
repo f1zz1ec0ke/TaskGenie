@@ -18,8 +18,8 @@ from typing import Any
 
 from taskgenie.config import CONFIG
 from taskgenie.tools import jobs, work
-from tests.test_review_full1 import _team
-from tests.test_review_rt4 import ScriptLLM, _install, reply, tc
+from tests.fakes import ScriptLLM, reply
+from tests.helpers import install, make_team, tc
 
 
 def _port() -> int:
@@ -72,9 +72,9 @@ def _id(started: str) -> str:
 
 
 async def test_a_job_outlives_the_snippet_and_is_tested_from_the_next() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     try:
-        _ceo, _mgr, dev = _team()
+        _ceo, _mgr, dev = make_team()
         port = _port()
         started = await jobs._start_job(dev, _server(port))
         assert started.startswith("started."), started
@@ -121,9 +121,9 @@ async def _answers_once(dev: Any, port: int) -> bool:
 
 
 async def test_a_job_that_fails_to_start_says_so() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     try:
-        _ceo, _mgr, dev = _team()
+        _ceo, _mgr, dev = make_team()
         out = await jobs._start_job(
             dev, {"code": "echo oops >&2; exit 3", "language": "shell"}
         )
@@ -148,9 +148,9 @@ async def test_jobs_end_with_the_agents_run() -> None:
             ),
         }
     )
-    restore = _install(llm)
+    restore = install(llm)
     try:
-        _ceo, _mgr, dev = _team()
+        _ceo, _mgr, dev = make_team()
         await dev.run("serve")
         assert not jobs._running(dev.id), "a job outlived its agent's run"
         assert not await _answers_once(dev, port), "the server outlived the run"
@@ -163,9 +163,9 @@ async def test_jobs_end_with_the_agents_run() -> None:
 
 
 async def test_a_pause_stops_jobs_and_job_status_says_so() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     try:
-        _ceo, _mgr, dev = _team()
+        _ceo, _mgr, dev = make_team()
         started = await jobs._start_job(dev, {"code": "sleep 600", "language": "shell"})
         job_id = _id(started)
         dev.paused = True
@@ -187,10 +187,10 @@ async def test_a_pause_stops_jobs_and_job_status_says_so() -> None:
 
 
 async def test_the_caps_refuse() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     old = (CONFIG.jobs_per_agent, CONFIG.jobs_total)
     try:
-        _ceo, mgr, dev = _team()
+        _ceo, mgr, dev = make_team()
         object.__setattr__(CONFIG, "jobs_per_agent", 2)
         object.__setattr__(CONFIG, "jobs_total", 3)
         sleeper = {"code": "sleep 600", "language": "shell"}
@@ -216,10 +216,10 @@ async def test_the_caps_refuse() -> None:
 
 
 async def test_a_job_stops_at_its_maximum_lifetime() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     old = CONFIG.job_max_seconds
     try:
-        _ceo, _mgr, dev = _team()
+        _ceo, _mgr, dev = make_team()
         object.__setattr__(CONFIG, "job_max_seconds", 2)
         started = await jobs._start_job(dev, {"code": "sleep 600", "language": "shell"})
         job_id = _id(started)
@@ -234,10 +234,10 @@ async def test_a_job_stops_at_its_maximum_lifetime() -> None:
 
 
 async def test_a_timed_out_snippet_returns_what_it_printed() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     old = CONFIG.exec_timeout_seconds
     try:
-        _ceo, _mgr, dev = _team()
+        _ceo, _mgr, dev = make_team()
         object.__setattr__(CONFIG, "exec_timeout_seconds", 2)
         out = await work._exec_code(
             dev,

@@ -33,7 +33,7 @@ from taskgenie.llm import _StreamAccumulator
 from taskgenie.org import current_org
 from taskgenie.prompts import RESUMED_NOTE, worker_prompt
 from taskgenie.result import RunResult
-from tests.test_review_rt4 import _install
+from tests.helpers import install
 
 
 class RecordingLLM:
@@ -109,7 +109,7 @@ async def test_the_request_is_the_history_plus_one_message() -> None:
     llm = RecordingLLM(
         {"content": "I read parts 0-11 of the notes; nothing written yet."}
     )
-    restore = _install(llm)
+    restore = install(llm)
     try:
         w = _worker()
         history = copy.deepcopy(w.messages)
@@ -146,7 +146,7 @@ async def test_the_request_is_the_history_plus_one_message() -> None:
 
 async def test_the_call_is_counted_and_announced() -> None:
     llm = RecordingLLM({"content": "Summary.", "reasoning": "What matters?"})
-    restore = _install(llm)
+    restore = install(llm)
     queue = BUS.subscribe()
     try:
         w = _worker()
@@ -178,7 +178,7 @@ async def test_a_tool_call_instead_of_a_summary_is_asked_again() -> None:
         "content": "",
     }
     llm = RecordingLLM(tool_call, {"content": "The summary."})
-    restore = _install(llm)
+    restore = install(llm)
     saved_archivist = archivist_module.LLM
     archivist_module.LLM = RecordingLLM()  # the first part must not reach it
     try:
@@ -215,7 +215,7 @@ async def test_a_tool_call_instead_of_a_summary_is_asked_again() -> None:
 async def test_an_overflow_falls_back_to_the_archivist() -> None:
     agent_llm = RecordingLLM(ContextOverflow())
     archivist_llm = RecordingLLM({"content": "The Archivist's summary."})
-    restore = _install(agent_llm)
+    restore = install(agent_llm)
     saved = archivist_module.LLM
     archivist_module.LLM = archivist_llm
     queue = BUS.subscribe()
@@ -245,7 +245,7 @@ async def test_forced_compaction_uses_the_archivist() -> None:
     request can't fit: the Archivist summarises."""
     agent_llm = RecordingLLM()
     archivist_llm = RecordingLLM({"content": "Earlier work."})
-    restore = _install(agent_llm)
+    restore = install(agent_llm)
     saved = archivist_module.LLM
     archivist_module.LLM = archivist_llm
     try:
@@ -260,7 +260,7 @@ async def test_forced_compaction_uses_the_archivist() -> None:
 
 async def test_the_fact_sheet() -> None:
     llm = RecordingLLM({"content": "My summary."})
-    restore = _install(llm)
+    restore = install(llm)
     try:
         w = _worker()
         boss = Agent(
@@ -307,7 +307,7 @@ async def test_the_fact_sheet() -> None:
 
 
 async def test_files_written_are_recorded() -> None:
-    restore = _install(RecordingLLM())
+    restore = install(RecordingLLM())
     try:
         w = _worker(0)
         w._note_file_written(
@@ -380,7 +380,7 @@ async def test_a_run_keeps_its_reasoning() -> None:
             ],
         }
     )
-    restore = _install(llm)
+    restore = install(llm)
     try:
         w = _worker(0)
         await w.run("Finish up.")

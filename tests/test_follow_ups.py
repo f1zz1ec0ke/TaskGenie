@@ -12,13 +12,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from typing import Any
+
 from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
 from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
-from tests.helpers import BusRecorder
-from tests.test_loop import ScriptedLLM, _last_tool_results, tc
+from tests.fakes import ScriptedLLM, ScriptLLM, last_tool_results, reply
+from tests.helpers import BusRecorder, install, tc
 
 
 class FollowUpLLM(ScriptedLLM):
@@ -28,7 +30,7 @@ class FollowUpLLM(ScriptedLLM):
     that it was raised, and completes."""
 
     def _respond(self, who, turn, messages):
-        last_results = _last_tool_results(messages)
+        last_results = last_tool_results(messages)
         if who == "CEO":
             return self._ceo(turn, last_results)
         if who == "Mgr":
@@ -240,8 +242,32 @@ async def test_follow_up_propagation() -> None:
     print("[follow_up_propagation] OK")
 
 
+async def test_follow_ups_delivered_once() -> None:
+    def w(n: int, _m: list) -> dict[str, Any]:
+        if n == 0:
+            return reply(
+                tc("f0", "suggest_follow_up", what_is_needed="add tests", rationale="r")
+            )
+        return reply(tc(f"f{n}", "complete", report=f"run {n}"))
+
+    restore = install(ScriptLLM({"wkr": w}))
+    try:
+        a = Agent(name="W", role_type="worker", system_prompt="wkr")
+        r1 = await a.run("first")
+        r2 = await a.run("second")
+        assert [f["what"] for f in r1.follow_ups] == ["add tests"], r1.follow_ups
+        assert r2.follow_ups == [], f"re-delivered: {r2.follow_ups}"
+        assert len(a.follow_ups) == 1, "cumulative list should stay intact"
+        Agent.bulk_load({a.id: a.to_dict()})
+        assert current_org().agents[a.id]._follow_ups_delivered == 1
+    finally:
+        restore()
+    print("[follow_ups_delivered_once] OK")
+
+
 async def main() -> int:
     await test_follow_up_propagation()
+    await test_follow_ups_delivered_once()
     print("\nAll follow-up tests passed.")
     return 0
 

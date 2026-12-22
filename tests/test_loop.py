@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import sys
 from pathlib import Path
 
@@ -25,55 +24,8 @@ from taskgenie.agent import Agent
 from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
-from tests.helpers import BusRecorder
-
-
-def tc(call_id: str, tool_name: str, **args):
-    return {"id": call_id, "name": tool_name, "arguments": json.dumps(args)}
-
-
-def _agent_name_from_sysprompt(sysprompt: str) -> str:
-    if "CEO of TaskGenie" in sysprompt:
-        return "CEO"
-    m = re.search(r"You are ([A-Za-z0-9_]+), a (manager|worker)", sysprompt)
-    return m.group(1) if m else "UNKNOWN"
-
-
-def _last_tool_results(messages):
-    results = []
-    last_assistant_idx = -1
-    for i in range(len(messages) - 1, -1, -1):
-        if messages[i]["role"] == "assistant" and messages[i].get("tool_calls"):
-            last_assistant_idx = i
-            break
-    if last_assistant_idx < 0:
-        return results
-    tool_calls = messages[last_assistant_idx]["tool_calls"]
-    for j, tc_ in enumerate(tool_calls):
-        idx = last_assistant_idx + 1 + j
-        if idx < len(messages) and messages[idx]["role"] == "tool":
-            results.append((tc_["function"]["name"], messages[idx]["content"]))
-    return results
-
-
-class ScriptedLLM:
-    """Base class. Subclasses define _respond(who, turn, messages)."""
-
-    def __init__(self) -> None:
-        self._turn: dict[str, int] = {}
-
-    async def model_name(self) -> str:
-        return "scripted-mock"
-
-    async def chat(self, messages, tools=None, **_kwargs):
-        who = _agent_name_from_sysprompt(messages[0]["content"])
-        turn = self._turn.get(who, 0)
-        self._turn[who] = turn + 1
-        return self._respond(who, turn, messages)
-
-    def _respond(self, who, turn, messages):
-        raise NotImplementedError
-
+from tests.fakes import EscalationLLM, ScriptedLLM, last_tool_results
+from tests.helpers import BusRecorder, tc
 
 # ---------------------------------------------------------------------------
 # Scenario 1: happy path
@@ -82,7 +34,7 @@ class ScriptedLLM:
 
 class HappyPathLLM(ScriptedLLM):
     def _respond(self, who, turn, messages):
-        last_results = _last_tool_results(messages)
+        last_results = last_tool_results(messages)
         if who == "CEO":
             return self._ceo(turn, last_results)
         if who == "ResearchMgr":
@@ -223,166 +175,6 @@ class HappyPathLLM(ScriptedLLM):
         return {
             "content": "stuck",
             "tool_calls": [tc("mx", "complete", report="stuck")],
-        }
-
-
-# ---------------------------------------------------------------------------
-# Scenario 2: full escalation chain with user unblock and resume
-# ---------------------------------------------------------------------------
-
-
-class EscalationLLM(ScriptedLLM):
-    """Worker blocks because code exec is stubbed. Manager escalates. CEO escalates
-    to user. After user unblock, CEO retries with the new info and completes."""
-
-    def _respond(self, who, turn, messages):
-        last_results = _last_tool_results(messages)
-        if who == "CEO":
-            return self._ceo(turn, last_results, messages)
-        if who == "AnalysisMgr":
-            return self._mgr(turn, last_results)
-        if who.startswith("Quant"):
-            return self._worker(turn)
-        return {"content": "stuck", "tool_calls": [tc("x", "complete", report="?")]}
-
-    def _ceo(self, turn, last_results, messages):
-        # Detect whether we've been resumed: look for a 2nd user message containing UNBLOCK.
-        user_msgs = [m for m in messages if m["role"] == "user"]
-        resumed = any("USER UNBLOCK" in m.get("content", "") for m in user_msgs)
-
-        if not resumed:
-            if turn == 0:
-                return {
-                    "content": "I'll need an analysis department.",
-                    "tool_calls": [
-                        tc(
-                            "c-1",
-                            "hire",
-                            name="AnalysisMgr",
-                            role_type="manager",
-                            role_prompt="Compute some numbers from a local dataset.",
-                        )
-                    ],
-                }
-            if turn == 1:
-                mgr_id = json.loads(last_results[0][1])["agent_id"]
-                return {
-                    "content": "Assigning.",
-                    "tool_calls": [
-                        tc("c-2", "assign", agent_id=mgr_id, task="Run analysis.")
-                    ],
-                }
-            if turn == 2:
-                handle = json.loads(last_results[0][1])["task_handle"]
-                return {
-                    "content": "Awaiting.",
-                    "tool_calls": [tc("c-3", "await_results", task_handles=[handle])],
-                }
-            if turn == 3:
-                # Got blocked result from manager → escalate to user.
-                results = json.loads(last_results[0][1])
-                blocker = next(iter(results.values()))
-                return {
-                    "content": "My team is stuck and I cannot route around it. Escalating to the user.",
-                    "tool_calls": [
-                        tc(
-                            "c-4",
-                            "report_blocker",
-                            reason=f"AnalysisMgr reports: {blocker.get('reason', '')}",
-                            needs="A working sandboxed code execution tool (or instructions to skip this analysis).",
-                            partial_progress=blocker.get("partial_progress", ""),
-                        )
-                    ],
-                }
-
-        # Resumed branch — read the user's guidance and complete accordingly.
-        last_user = user_msgs[-1]["content"]
-        if "skip" in last_user.lower():
-            return {
-                "content": "User said to skip — wrapping with caveat.",
-                "tool_calls": [
-                    tc(
-                        "c-5",
-                        "complete",
-                        report=(
-                            "FINAL ANSWER:\nUser opted to skip the numeric analysis. "
-                            "Reporting partial-progress only."
-                        ),
-                    )
-                ],
-            }
-        return {
-            "content": "User responded — wrapping up.",
-            "tool_calls": [
-                tc(
-                    "c-5",
-                    "complete",
-                    report=f"FINAL ANSWER (with user unblock):\n{last_user}",
-                )
-            ],
-        }
-
-    def _mgr(self, turn, last_results):
-        if turn == 0:
-            return {
-                "content": "Hiring a quant worker.",
-                "tool_calls": [
-                    tc(
-                        "m-1",
-                        "hire",
-                        name="Quant",
-                        role_type="worker",
-                        role_prompt="Run numeric analysis.",
-                    ),
-                ],
-            }
-        if turn == 1:
-            wk_id = json.loads(last_results[0][1])["agent_id"]
-            return {
-                "content": "Assigning.",
-                "tool_calls": [
-                    tc("m-2", "assign", agent_id=wk_id, task="Compute summary stats.")
-                ],
-            }
-        if turn == 2:
-            handle = json.loads(last_results[0][1])["task_handle"]
-            return {
-                "content": "Awaiting.",
-                "tool_calls": [tc("m-3", "await_results", task_handles=[handle])],
-            }
-        if turn == 3:
-            # Quant reported blocked → escalate (we have no other worker tools either).
-            results = json.loads(last_results[0][1])
-            blocker = next(iter(results.values()))
-            return {
-                "content": "My worker is blocked and I have no alternate tools available.",
-                "tool_calls": [
-                    tc(
-                        "m-4",
-                        "report_blocker",
-                        reason=f"Worker blocker: {blocker.get('reason', '')}",
-                        needs=blocker.get("needs", ""),
-                        partial_progress=blocker.get("partial_progress", ""),
-                    )
-                ],
-            }
-        return {
-            "content": "stuck",
-            "tool_calls": [tc("mx", "complete", report="stuck")],
-        }
-
-    def _worker(self, turn):
-        return {
-            "content": "I need to run computations.",
-            "tool_calls": [
-                tc(
-                    "w-1",
-                    "report_blocker",
-                    reason="this scripted scenario forbids using exec_code so I cannot actually compute anything.",
-                    needs="permission to run the computation.",
-                    partial_progress="Identified the analysis approach (mean, median, p95) but did not execute.",
-                )
-            ],
         }
 
 

@@ -27,7 +27,7 @@ from taskgenie.archivist import (
 from taskgenie.config import CONFIG
 from taskgenie.prompts import DATE_NOTE_PREFIX, today, worker_prompt
 from taskgenie.tools import work
-from tests.test_review_rt4 import _install
+from tests.helpers import install
 
 
 class _setting:
@@ -100,7 +100,7 @@ async def test_a_new_task_compacts_the_ones_before_it() -> None:
     """A worker carried everything it had read for its finished tasks into the
     next, until the window filled up in the middle of it."""
     w, llm = _worker(6)
-    restore = _install(llm)
+    restore = install(llm)
     try:
         # (Six reads of ~4,000 characters are ~8,000 tokens as counted.)
         with _setting(compact_between_tasks_tokens=5000):
@@ -150,7 +150,7 @@ async def test_only_a_new_task_does() -> None:
         (0, "done", False),
     ):
         w, llm = _worker(6)
-        restore = _install(llm)
+        restore = install(llm)
         try:
             with _setting(compact_between_tasks_tokens=limit):
                 await w.run("Task one: read the parts.")
@@ -162,7 +162,7 @@ async def test_only_a_new_task_does() -> None:
     # Nor what a compaction left, however long: every task compacted it again.
     w, llm = _worker(6)
     llm.summary = "All fine. " * 1800
-    restore = _install(llm)
+    restore = install(llm)
     try:
         with _setting(compact_between_tasks_tokens=5000):
             await w.run("Task one: read the parts.")
@@ -177,7 +177,7 @@ async def test_only_a_new_task_does() -> None:
         restore()
     # A small window: a quarter of it is long.
     w, llm = _worker(6)
-    restore = _install(llm)
+    restore = install(llm)
     try:
         with _setting(ctx_window_tokens=30_000):
             await w.run("Task one: read the parts.")
@@ -193,7 +193,7 @@ async def test_whats_replaced_can_be_read_back() -> None:
     """The messages a compaction replaced were gone: an exact value the
     summary left out had to be worked out again."""
     w, llm = _worker(6)
-    restore = _install(llm)
+    restore = install(llm)
     try:
         with _setting(compact_between_tasks_tokens=5000, ctx_window_tokens=30_000):
             await w.run("Task one: read the parts.")
@@ -270,7 +270,7 @@ async def test_agents_know_the_day() -> None:
     this one. It's in the system prompt, and said again when it changes."""
     w, llm = _worker(0)
     assert f"TODAY is {today()}." in w.system_prompt
-    restore = _install(llm)
+    restore = install(llm)
     saved = agent_module.today
     try:
         await w.run("Task one.")

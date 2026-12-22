@@ -19,8 +19,8 @@ from taskgenie.agent import Agent
 from taskgenie.config import CONFIG
 from taskgenie.org import current_org
 from taskgenie.tools import work
-from tests.test_review_full1 import _team
-from tests.test_review_rt4 import ScriptLLM, _install, reply, tc
+from tests.fakes import ScriptLLM, reply
+from tests.helpers import install, make_team, tc
 
 
 def _ws() -> Path:
@@ -28,9 +28,9 @@ def _ws() -> Path:
 
 
 async def test_reads_say_which_version_and_take_line_ranges() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     try:
-        _ceo, mgr, dev = _team()
+        _ceo, mgr, dev = make_team()
         (_ws() / "doc.md").write_text("one\ntwo\nthree\nfour\n", encoding="utf-8")
         data = (_ws() / "doc.md").read_bytes()
         whole = await work._read_workspace(mgr, {"path": "doc.md"})
@@ -56,9 +56,9 @@ async def test_reads_say_which_version_and_take_line_ranges() -> None:
 
 
 async def test_search_list_and_file_info() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     try:
-        _ceo, mgr, _dev = _team()
+        _ceo, mgr, _dev = make_team()
         ws = _ws()
         (ws / "src").mkdir()
         (ws / "src" / "a.js").write_text(
@@ -119,9 +119,9 @@ async def test_search_list_and_file_info() -> None:
 
 
 async def test_overwrite_only_a_version_you_have_seen() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     try:
-        _ceo, _mgr, dev = _team()
+        _ceo, _mgr, dev = make_team()
         ws = _ws()
         (ws / "spec.md").write_text("v1\n", encoding="utf-8")
         args = {"path": "spec.md", "content": "mine\n", "mode": "overwrite"}
@@ -179,9 +179,9 @@ async def test_results_say_what_was_written_and_reports_are_kept() -> None:
             )
         )
 
-    restore = _install(ScriptLLM({"Dev": dev}))
+    restore = install(ScriptLLM({"Dev": dev}))
     try:
-        _ceo, mgr, worker = _team()
+        _ceo, mgr, worker = make_team()
         result = await worker.run("build it")
         assert result.kind == "done" and result.files_written == ["src/game.js"], result
         refusals = [
@@ -296,7 +296,7 @@ def test_agents_are_told_the_exec_limit() -> None:
 def test_sharp_edges() -> None:
     from taskgenie.agent import _fit_args
 
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     try:
         # A message sent with assign's `task`: taken as its text.
         args, problem = _fit_args("message", {"to": "x", "task": "hello"})
@@ -320,11 +320,11 @@ async def test_the_workspace_has_a_history() -> None:
     from taskgenie.config import CONFIG
     from taskgenie.versions import WorkspaceVersions
 
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     saved = CONFIG.data_dir
     object.__setattr__(CONFIG, "data_dir", tempfile.mkdtemp(prefix="tg-versions-"))
     try:
-        _ceo, _mgr, dev = _team()
+        _ceo, _mgr, dev = make_team()
         ws = _ws()
         marker = Path(tempfile.mkdtemp()) / "pwned"
         (ws / ".git" / "hooks").mkdir(parents=True)
@@ -381,11 +381,11 @@ async def test_a_burst_of_finished_workers_is_committed_per_author() -> None:
     from taskgenie.config import CONFIG
     from taskgenie.versions import WorkspaceVersions
 
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     saved = CONFIG.data_dir
     object.__setattr__(CONFIG, "data_dir", tempfile.mkdtemp(prefix="tg-versions-"))
     try:
-        _ceo, mgr, dev = _team()
+        _ceo, mgr, dev = make_team()
         ana = Agent(
             name="Ana",
             role_type="worker",
@@ -455,12 +455,12 @@ async def test_each_file_is_committed_under_the_agent_that_changed_it() -> None:
     from taskgenie import versions as versions_module
     from taskgenie.versions import WorkspaceVersions
 
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     saved = CONFIG.data_dir, versions_module._SLACK
     object.__setattr__(CONFIG, "data_dir", tempfile.mkdtemp(prefix="tg-versions-"))
     versions_module._SLACK = 0.3
     try:
-        _ceo, mgr, drummer = _team()
+        _ceo, mgr, drummer = make_team()
         steel = Agent(
             name="SteelPan",
             role_type="worker",
@@ -551,9 +551,9 @@ async def _async_tests() -> None:
 
 
 async def test_the_ceo_is_asked_once_for_a_release() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     try:
-        ceo, mgr, _dev = _team()
+        ceo, mgr, _dev = make_team()
         ws = _ws()
         # No files: a plain answer completes.
         assert await ceo._release_refusal() is None

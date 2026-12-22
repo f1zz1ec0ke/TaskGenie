@@ -23,8 +23,8 @@ from taskgenie.config import CONFIG
 from taskgenie.org import current_org
 from taskgenie.tools import work, wsindex
 from taskgenie.versions import WorkspaceVersions
-from tests.test_review_full1 import _team
-from tests.test_review_rt4 import ScriptLLM, _install
+from tests.fakes import ScriptLLM
+from tests.helpers import install, make_team
 
 
 def _never() -> bool:
@@ -205,7 +205,7 @@ def test_calls_share_a_scan_that_started_after_them() -> None:
 
 
 async def test_a_pause_stops_a_search() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     saved = work._PAUSE_GRACE_SECONDS, wsindex._read
     work._PAUSE_GRACE_SECONDS = 0.2
     wsindex.CONTENTS.clear()
@@ -217,7 +217,7 @@ async def test_a_pause_stops_a_search() -> None:
         return b"text", False
 
     try:
-        _ceo, _mgr, dev = _team()
+        _ceo, _mgr, dev = make_team()
         ws = Path(current_org().workspace_root or "")
         for n in range(1500):
             (ws / f"f{n}.txt").write_text("text", encoding="utf-8")
@@ -249,11 +249,11 @@ async def test_a_pause_stops_a_search() -> None:
 
 
 async def test_the_history_goes_on_after_a_killed_git() -> None:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     saved = CONFIG.data_dir
     object.__setattr__(CONFIG, "data_dir", tempfile.mkdtemp(prefix="tg-versions-"))
     try:
-        _ceo, mgr, dev = _team()
+        _ceo, mgr, dev = make_team()
         ana = Agent(
             name="Ana", role_type="worker", system_prompt="Ana", parent=mgr, depth=2
         )

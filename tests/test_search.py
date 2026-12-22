@@ -22,8 +22,8 @@ from typing import Any
 from taskgenie.agent import Agent
 from taskgenie.org import current_org
 from taskgenie.tools import matcher, work, wsindex
-from tests.test_review_full1 import _team
-from tests.test_review_rt4 import ScriptLLM, _install
+from tests.fakes import ScriptLLM
+from tests.helpers import install, make_team
 
 # Python's `re` never comes back from this one.
 _ENDLESS = r"(a+)+$"
@@ -32,9 +32,9 @@ _TRAP = "a" * 60 + "b"
 
 @contextlib.contextmanager
 def _worker() -> Iterator[tuple[Agent, Path]]:
-    restore = _install(ScriptLLM({}))
+    restore = install(ScriptLLM({}))
     try:
-        _ceo, _mgr, dev = _team()
+        _ceo, _mgr, dev = make_team()
         yield dev, Path(current_org().workspace_root or "")
     finally:
         current_org().holding = False
