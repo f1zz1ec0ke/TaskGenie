@@ -17,9 +17,10 @@ in CI. Set up before taskgenie.config is imported:
   `.taskgenie/` may be someone's live sessions). Temp dirs the tests make
   go under it too, and it's removed when the run exits.
 - A runner (taskgenie/execd.py) of the tests' own, which agents' code in the
-  tests runs in: started from this checkout's execd.py, stopped at exit. Run
-  as root (with the runner's capabilities), it's started as root, as in
-  compose.yaml, and the tests go on as the image's user (uid 1000).
+  tests runs in: started from this checkout's execd.py, stopped when the
+  tests' process ends (however it ends). Run as root (with the runner's
+  capabilities), it's started as root, as in compose.yaml, and the tests go
+  on as the image's user (uid 1000).
 """
 
 import atexit
@@ -35,9 +36,26 @@ _EXECD = os.path.join(
 )
 
 
+# Starts the runner and stops it when the tests' process is gone, however it
+# ended: its end of the pipe closes. (Not the tests' own job: run as root,
+# they're uid 1000 by then and can't signal it. Each run left one behind,
+# looking through /proc twice a second.)
+_UNTIL_WE_END = (
+    "import os, shutil, subprocess, sys\n"
+    "execd, path = sys.argv[1:]\n"
+    "argv = [sys.executable, execd, 'serve', '--socket', path]\n"
+    "runner = subprocess.Popen(argv, stdin=subprocess.DEVNULL)\n"
+    "sys.stdin.read()\n"
+    "runner.terminate()\n"
+    "runner.wait()\n"
+    "shutil.rmtree(os.path.dirname(path), ignore_errors=True)\n"
+)
+
+
 def _start_runner(socket_path: str) -> subprocess.Popen[bytes]:
     runner = subprocess.Popen(  # this checkout's own runner
-        [sys.executable, _EXECD, "serve", "--socket", socket_path],
+        [sys.executable, "-c", _UNTIL_WE_END, _EXECD, socket_path],
+        stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
@@ -57,7 +75,7 @@ if RUNNER_AS_ROOT:
     _socket_dir = tempfile.mkdtemp(prefix="taskgenie-tests-runner-")
     os.chmod(_socket_dir, 0o755)
     RUNNER_SOCKET = os.path.join(_socket_dir, "exec.sock")
-    _start_runner(RUNNER_SOCKET)  # (it ends with the container)
+    _runner = _start_runner(RUNNER_SOCKET)
     os.setgroups([])
     os.setgid(1000)
     os.setuid(1000)
@@ -80,5 +98,5 @@ atexit.register(shutil.rmtree, _scratch, ignore_errors=True)
 if sys.platform == "linux":
     if not RUNNER_AS_ROOT:
         RUNNER_SOCKET = os.path.join(_scratch, "runner", "exec.sock")
-        atexit.register(_start_runner(RUNNER_SOCKET).kill)
+        _runner = _start_runner(RUNNER_SOCKET)
     os.environ["TASKGENIE_EXEC_SOCKET"] = RUNNER_SOCKET

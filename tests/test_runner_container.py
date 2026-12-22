@@ -529,6 +529,36 @@ def _daemon_pid() -> int | None:
     return None
 
 
+def test_the_tests_runner_ends_with_them() -> None:
+    """Each test process run as root left its runner behind: 380 of them, each
+    looking through /proc twice a second, took most of a machine and made the
+    timing tests fail. Killed, too, the tests take their runner with them."""
+    tests = subprocess.Popen(
+        [
+            *(sys.executable, "-c"),
+            "import time, tests; print(tests.RUNNER_SOCKET, flush=True); time.sleep(60)",
+        ],
+        cwd=Path(__file__).parents[1],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert tests.stdout is not None
+        socket_path = tests.stdout.readline().strip()
+        theirs = f"execd.py serve --socket {socket_path}"
+        assert socket_path != RUNNER_SOCKET and _running(theirs), socket_path
+    finally:
+        tests.kill()
+        tests.wait()
+    for _ in range(100):
+        if not _running(theirs):
+            break
+        time.sleep(0.1)
+    assert not _running(theirs), "the runner outlived its tests"
+    assert _running(f"execd.py serve --socket {RUNNER_SOCKET}"), "ours still runs"
+    print("[the_tests_runner_ends_with_them] OK")
+
+
 def test_a_run_cant_start_runs() -> None:
     """A run asking the daemon for a run of its own was refused nothing: it
     wasn't the supervisor's, so it outlived the call, its timeout and the
@@ -796,6 +826,7 @@ def main() -> int:
     test_killed_by_sigkill_says_so()
     test_malformed_requests_dont_leak()
     test_runs_cant_touch_the_daemon()
+    test_the_tests_runner_ends_with_them()
     test_a_run_cant_start_runs()
     test_a_run_cant_stop_its_supervisor()
     test_a_run_starts_clean()
