@@ -186,7 +186,15 @@ _COMPLETE_SCHEMA = {
                 "report": {
                     "type": "string",
                     "description": "The synthesized deliverable. Be thorough and well-structured.",
-                }
+                },
+                "task_finished": {
+                    "type": "boolean",
+                    "description": (
+                        "Only when a message woke you after your task was cut off (you're "
+                        "told so then): true if that task is finished now, and this report "
+                        "is its report. Otherwise leave it out."
+                    ),
+                },
             },
             "required": ["report"],
         },

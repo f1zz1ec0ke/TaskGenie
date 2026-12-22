@@ -16,13 +16,16 @@ from pathlib import Path
 from typing import Any
 
 from taskgenie import agent as agent_module
+from taskgenie.agent import Agent
 from taskgenie.events import BUS, SESSION_ID, Event
 from taskgenie.interaction import PromptBroker
+from taskgenie.org import current_org
 from taskgenie.runner import (
     RunOptions,
     SessionManager,
     SessionRunner,
     cancel_tree_tasks,
+    interrupted_resume_note,
 )
 from taskgenie.viewmodel import ViewModel
 from taskgenie.web.hub import Connection, WebHub
@@ -34,6 +37,8 @@ from tests.helpers import (
     isolated,
     make_team,
     quiet_console,
+    restore_config,
+    set_config,
     tc,
     wait_for,
 )
@@ -134,6 +139,186 @@ async def test_a_reply_carries_its_follow_ups_and_status() -> None:
     finally:
         restore()
     print("[a_reply_carries_its_follow_ups_and_status] OK")
+
+
+async def _cut_off(lead: Agent, agent: Agent, how: str) -> str:
+    """`agent`, given a task by its lead that ends before it's finished;
+    returns its handle."""
+    said = await lead._execute_tool(
+        "assign", {"agent_id": agent.id, "task": "Write the parser", **_ITEM}
+    )
+    handle = str(said["task_handle"])
+    if how == "interrupted":
+        await asyncio.sleep(0.02)  # (it's at its model)
+        lead.task_assignments[handle].cancel()
+    await wait_for(lambda: not agent._busy())
+    assert agent.status == how, agent.status
+    return handle
+
+
+_ITEM = {"deliverables": ["d1"]}
+
+
+async def test_a_message_can_finish_a_task_that_was_cut_off() -> None:
+    """Told "go on with it", an agent that had been interrupted did, and
+    completed: back to interrupted it went, as after any answer, and the CEO
+    was told at the next resume to assign finished work again."""
+    now = {"how": ""}
+    asked: list[str] = []
+
+    def dev(n: int, messages: list) -> Any:
+        said = messages[-1]["content"]
+        if said == "Write the parser":
+            if now["how"] == "error":
+                raise ValueError("no such model")
+            if now["how"] == "exhausted":
+                return reply(tc(f"n{n}", "list_workspace"))
+            return asyncio.sleep(3600)
+        asked.append(said)
+        return reply(
+            tc("c", "complete", report="It parses everything.", task_finished=True)
+        )
+
+    def eng(n: int, messages: list) -> Any:
+        raise AssertionError("its lead isn't woken: nothing is asked of it")
+
+    for how in ("interrupted", "restart", "error", "exhausted"):
+        for sender in ("lead", "user", "CEO"):
+            now["how"] = how
+            asked.clear()
+            restore = install(ScriptLLM({"Dev": dev, "Eng": eng}))
+            bus, saved = BusRecorder(), set_config(max_turns_per_agent=1)
+            try:
+                ceo, mgr, worker = make_team()
+                await mgr._execute_tool("deliverables", {"add": ["Parser"]})
+                ended = "interrupted" if how == "restart" else how
+                handle = await _cut_off(mgr, worker, ended)
+                files = ["src/lexer.py"]
+                worker._run_files = set(files)
+                if how == "restart":
+                    team, files = (ceo, mgr, worker), []  # (those aren't saved)
+                    saves = json.loads(json.dumps({a.id: a.to_dict() for a in team}))
+                    Agent.bulk_load(saves)
+                    ceo, mgr, worker = (current_org().agents[a.id] for a in team)
+                item = mgr.deliverables.items["d1"]
+                assert item.state == "stopped"
+                if ended != "interrupted":  # (its lead has read how it ended)
+                    await mgr._tool_await_results([handle])
+                if sender == "user":
+                    worker.post_user_message("Go on with the parser.")
+                else:
+                    who = mgr if sender == "lead" else ceo
+                    await who._tool_message(worker.id, "Go on with the parser.")
+                await wait_for(lambda: not worker._busy() and worker.status != ended)  # noqa: B023
+                case = (how, sender)
+                assert len(asked) == 1 and '"Write the parser"' in asked[0], asked
+                assert "cut off" in asked[0] and "between assign" not in asked[0]
+                assert worker.status == "done", case
+                assert worker.to_dict()["status"] == "done", case
+                assert worker.current_task == "Write the parser", case
+                view = bus.projection().agents[worker.id]
+                assert (view.status, view.report) == ("done", "It parses everything.")
+                assert interrupted_resume_note(ceo) is None, case
+                # Its lead has it to review, and hears so, once.
+                assert item.state == "review", (case, item.state)
+                assert len(mgr.inbox) == 1 and handle in mgr.inbox[0]["text"], case
+                full = "It parses everything." in mgr.inbox[0]["text"]
+                assert full == (sender == "lead"), case
+                if sender == "CEO":
+                    assert "It parses everything." in ceo.inbox[0]["text"]
+                # The task's own handle has the result: in a save too.
+                kept = mgr.to_dict()["pending_results"]
+                assert kept[handle]["status"] == "done", (case, kept)
+                got = (await mgr._tool_await_results([handle]))[handle]
+                assert got["report"] == "It parses everything.", (case, got)
+                assert got.get("files_written", []) == files, (case, got)
+                mgr._tool_review(handle, True, "")
+                assert item.state == "done"
+            finally:
+                restore_config(saved)
+                bus.close()
+                restore()
+    print("[a_message_can_finish_a_task_that_was_cut_off] OK")
+
+
+async def test_an_answer_alone_leaves_a_cut_off_task_open() -> None:
+    """Only the agent knows which it was: without its word, a question about
+    unfinished work mustn't make it look finished. And its word counts only
+    for a task that was cut off."""
+    says: dict[str, Any] = {}
+
+    def dev(n: int, messages: list) -> Any:
+        if messages[-1]["content"] == "Write the parser":
+            return asyncio.sleep(3600)
+        return reply(tc("c", "complete", report="About half.", **says))
+
+    restore = install(ScriptLLM({"Dev": dev}))
+    bus = BusRecorder()
+    try:
+        _ceo, mgr, worker = make_team()
+        await mgr._execute_tool("deliverables", {"add": ["Parser"]})
+        handle = await _cut_off(mgr, worker, "interrupted")
+        for given in ({}, {"task_finished": False}):
+            says.clear()
+            says.update(given)
+            worker.post_user_message("How far did you get?")
+            await wait_for(lambda: not worker._busy())
+            assert worker.status == "interrupted", given
+            assert mgr.deliverables.items["d1"].state == "stopped"
+            assert not mgr.inbox and handle not in mgr._restored_results
+        # Done, or blocked: there's nothing that was cut off.
+        says["task_finished"] = True
+        for status in ("done", "blocked", "idle"):
+            worker._set_status(status)
+            worker.post_user_message("How far did you get?")
+            await wait_for(lambda: not worker._busy())
+            assert worker.status == status
+            assert not mgr.inbox
+        assert bus.projection().agents[worker.id].report == ""
+    finally:
+        bus.close()
+        restore()
+    print("[an_answer_alone_leaves_a_cut_off_task_open] OK")
+
+
+async def test_a_task_finished_by_a_message_is_checked_as_any() -> None:
+    """Its report is the task's: files it names that aren't there, or nothing
+    said, are pointed out, as they aren't in a short answer. And a lead that's
+    waiting on the rest of its team gets it at once."""
+    reports = ["placeholder", "It's in src/parser.py.", "It's in src/parser.py."]
+    refused: list[str] = []
+
+    def dev(n: int, messages: list) -> Any:
+        said = str(messages[-1]["content"])
+        if said == "Write the parser":
+            return asyncio.sleep(3600)
+        if messages[-1]["role"] == "tool":
+            refused.append(said)
+        report = reports[len(refused)]
+        return reply(tc(f"c{n}", "complete", report=report, task_finished=True))
+
+    restore = install(ScriptLLM({"Dev": dev}))
+    try:
+        _ceo, mgr, worker = make_team()
+        worker.workspace_dir = tempfile.mkdtemp()
+        await mgr._execute_tool("deliverables", {"add": ["Parser"]})
+        handle = await _cut_off(mgr, worker, "interrupted")
+        other = asyncio.ensure_future(asyncio.sleep(3600))
+        mgr.task_assignments["task-other"] = other
+        waiting = asyncio.create_task(mgr._tool_await_results([handle, "task-other"]))
+        await asyncio.sleep(0.02)
+        worker.post_user_message("Go on with the parser.")
+        got = await asyncio.wait_for(waiting, 5)
+        assert got["task-other"]["status"] == "still_running", got
+        assert got[handle]["status"] == "done", got
+        assert "src/parser.py" in got[handle]["report"]
+        assert len(refused) == 2, refused
+        assert "all your manager gets" in refused[0], refused
+        assert "aren't there: src/parser.py" in refused[1], refused
+        other.cancel()
+    finally:
+        restore()
+    print("[a_task_finished_by_a_message_is_checked_as_any] OK")
 
 
 async def test_a_reply_cancelled_before_it_starts_still_answers() -> None:
@@ -566,6 +751,9 @@ async def _async_tests(root: Path) -> None:
     await test_answering_leaves_a_blocked_manager_and_its_team_alone()
     await test_back_to_its_task_after_answering()
     await test_a_reply_carries_its_follow_ups_and_status()
+    await test_a_message_can_finish_a_task_that_was_cut_off()
+    await test_an_answer_alone_leaves_a_cut_off_task_open()
+    await test_a_task_finished_by_a_message_is_checked_as_any()
     await test_a_reply_cancelled_before_it_starts_still_answers()
     await test_a_message_that_wakes_an_agent_is_not_left_unread()
     await test_a_message_sent_mid_call_isnt_the_answer(root / "ask")

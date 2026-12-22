@@ -138,7 +138,7 @@ def _is_task(msg: dict[str, Any]) -> bool:
     text = str(msg.get("content", ""))
     if text.startswith(("[Message from", "[Reply from")):
         # Mail -- unless it's what woke an idle agent to answer it.
-        return "You're between assignments" in text
+        return "is waiting for your answer" in text
     return not text.startswith(_NOT_A_TASK)
 
 

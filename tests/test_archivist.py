@@ -21,12 +21,12 @@ from taskgenie import archivist as archivist_module
 from taskgenie.archivist import (
     STANDING_MARKER,
     CompactionSkipped,
-    _latest_instruction,
     _plan,
     _safe_recent_keep,
     _splice,
     _standing_messages,
     compact_messages,
+    latest_instruction,
 )
 from taskgenie.config import CONFIG
 from taskgenie.prompts import CUT_OFF_NUDGE, NO_TOOL_CALL_NUDGE
@@ -446,7 +446,7 @@ def test_compaction_doesnt_pin_a_nudge() -> None:
         {"role": "user", "content": CUT_OFF_NUDGE},
         {"role": "user", "content": NO_TOOL_CALL_NUDGE},
     ]
-    assert _latest_instruction(band) == task
+    assert latest_instruction(band) == task
     print("[compaction_doesnt_pin_a_nudge] OK")
 
 

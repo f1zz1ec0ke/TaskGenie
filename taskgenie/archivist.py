@@ -245,7 +245,7 @@ def is_instruction(msg: dict[str, Any]) -> bool:
     return content not in HARNESS_NUDGES
 
 
-def _latest_instruction(middle: list[dict[str, Any]]) -> str | None:
+def latest_instruction(middle: list[dict[str, Any]]) -> str | None:
     """Text of the newest instruction in the about-to-be-summarised band.
 
     Walks newest-first. A real instruction message wins; failing that, an
@@ -365,7 +365,7 @@ def _plan(messages: list[dict[str, Any]], keep_recent: int) -> _Plan:
     # user's actual request. Pin it verbatim alongside the summary. (A
     # user message carries no tool_call_ids, so moving it is safe.)
     pinned_text = (
-        None if any(is_instruction(m) for m in recent) else _latest_instruction(middle)
+        None if any(is_instruction(m) for m in recent) else latest_instruction(middle)
     )
     return _Plan(
         system_msg,

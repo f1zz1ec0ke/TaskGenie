@@ -19,6 +19,7 @@ from taskgenie.archivist import (
     CompactionTransientFailure,
     compact_messages,
     is_instruction,
+    latest_instruction,
 )
 from taskgenie.config import CONFIG
 from taskgenie.context import (
@@ -69,6 +70,12 @@ RoleType = Literal["ceo", "manager", "worker"]
 Status = Literal[
     "idle", "working", "done", "blocked", "fired", "exhausted", "error", "interrupted"
 ]
+# The ones that mean its task was cut off before it was finished, and how.
+_CUT_OFF = {
+    "interrupted": "its run was stopped",
+    "error": "an error ended it",
+    "exhausted": "you ran out of turns",
+}
 
 
 def _interrupted_tool_note(tool_name: str) -> str:
@@ -1419,8 +1426,9 @@ class Agent:
 
         `answering`: a short run to answer a message while the agent is
         between assignments (see `_start_reply_run`). Afterwards the agent
-        is back where it was -- same status and task -- and the work its
-        team still has running is left alone (no drain)."""
+        is back where it was -- same status and task (but done, if it says
+        it finished a task that was cut off: `_finishes_task`) -- and the
+        work its team still has running is left alone (no drain)."""
         logger.debug(f"Agent {self.name} starting run")
         # Always text: a task that arrived as an object would sit in a
         # message's `content` and fail every later request (servers want a
@@ -1452,8 +1460,11 @@ class Agent:
             try:
                 result = await self._run_body(drain=False)
                 self._unanswered = result.kind in ("error", "exhausted")
+                if result.finished_task:
+                    result.files_written = sorted(files_before | self._run_files)
                 return result
             finally:
+                back_to = self._status_before_reply
                 self._status_before_reply = None
                 # Back to the assignment's counts (and its files: a reply's
                 # are its own).
@@ -1463,7 +1474,7 @@ class Agent:
                     self.current_task = before[1]
                     # With the task, or views keep showing the message
                     # that was answered as what the agent is doing.
-                    self._set_status(before[0], task=before[1], restored=True)
+                    self._set_status(back_to, task=before[1], restored=True)
         return await self._run_body()
 
     async def resume_paused(
@@ -2051,13 +2062,30 @@ class Agent:
         mailed back as the reply (to the user: shown in the conversation)."""
         sender = self.org.agents.get(entry.get("from_id") or "")
         floor = " (it's the user's turn to speak)" if self.role_type == "ceo" else ""
-        prompt = (
-            f"{self._mail_label(entry)}: {entry['text']}\n\n"
-            f"You're between assignments{floor} and "
-            f"{sender.name if sender else 'the user'} is waiting for your answer. Do only what the message asks (check your "
-            "files or your team if you must), then call `complete`: your report is "
-            "sent back to them as your reply. Keep it short."
-        )
+        who = sender.name if sender else "the user"
+        prompt = f"{self._mail_label(entry)}: {entry['text']}\n\n"
+        if self._cut_off():
+            # (Not saved: after a restart, from its history.)
+            self.current_task = (
+                self.current_task or latest_instruction(self.messages) or ""
+            )
+            prompt += (
+                f"{who} is waiting for your answer. Your last task was cut off before "
+                f'you finished it ({_CUT_OFF[self.status]}): "'
+                f'{_clip(self.current_task, 300)}". If the message asks you to go '
+                "on with it, do, and once all of it is finished call `complete` with "
+                "`task_finished` true and your full report. If not, do only what the "
+                "message asks (check your files or your team if you must), then call "
+                "`complete` with a short answer and without `task_finished`: the task "
+                "stays open. Either way your report is sent back to them as your reply."
+            )
+        else:
+            prompt += (
+                f"You're between assignments{floor} and {who} is waiting for your "
+                "answer. Do only what the message asks (check your files or your team "
+                "if you must), then call `complete`: your report is sent back to them "
+                "as your reply. Keep it short."
+            )
 
         replied = False
 
@@ -2085,6 +2113,8 @@ class Agent:
                     )
                 else:
                     text = result.report or result.error or "(no answer)"
+                if result.finished_task and self.parent is not None:
+                    text += self.parent._cut_off_task_finished(self, result, sender)
                 if result.follow_ups:
                     # Suggested while answering (a TOOL REQUEST, say): a reply
                     # run's result goes nowhere else.
@@ -2141,6 +2171,49 @@ class Agent:
                 run.cancel()
                 await asyncio.wait([run])
             await asyncio.sleep(0)  # (its release: _own_run)
+
+    def _cut_off(self) -> bool:
+        """Whether its task ended before it was finished, and nobody has given
+        it another since. (Not the CEO's: its session takes that up.)"""
+        status = self._status_before_reply or self.status
+        return status in _CUT_OFF and self.role_type != "ceo"
+
+    def _finishes_task(self, args: dict[str, Any]) -> bool:
+        """Whether this `complete`, in a run to answer a message, ends the task
+        that was cut off too. Only the agent knows: "how far did you get?" and
+        "go on with it" both end in a `complete`. (It went back to interrupted
+        after either: finished work was assigned again at the next resume.)"""
+        return (
+            self._run_answering and self._cut_off() and bool(args.get("task_finished"))
+        )
+
+    def _cut_off_task_finished(
+        self, child: Agent, result: RunResult, asked: Agent | None
+    ) -> str:
+        """A task this agent gave `child`, cut off before, is finished after
+        all: its handle has the result, and its deliverables wait for the
+        review, as if it had ended that way. Returns what to add to the
+        child's answer, if this agent is the one that `asked`; else it's told
+        in a message of its own (which doesn't wake it: nothing is asked)."""
+        handle = next(
+            (h for h, a in reversed(self.task_targets.items()) if a == child.id), None
+        )
+        if handle is None or self.status == "fired":
+            return ""
+        self.task_assignments.pop(handle, None)
+        self._read_results.pop(handle, None)  # (how it was cut off)
+        self._restored_results[handle] = result.to_tool_payload()
+        self._items_changed(self.deliverables.finished_after_all(handle))
+        if asked is self:
+            return f"\n\n(That was {handle}, which had been cut off: `review` it.)"
+        text = (
+            f"I've finished {handle}, which had been cut off, after a message from "
+            f"{asked.name if asked else 'the user'}. `await_results` it for my report, "
+            "then `review` it."
+        )
+        child._emit("mail", to_id=self.id, to_name=self.name, text=text, reply=True)
+        self.receive_mail(text, child, reply=True)
+        return ""
 
     def _only_answering_refusal(self) -> str | None:
         """An error for what ends the CEO's turn for the user, in a run that
@@ -2219,8 +2292,8 @@ class Agent:
         run's two fired leads each completed with "placeholder" before their
         deliverable existed, and took their teams with them. Once per run:
         called again, it goes through. Not in a reply run (a short answer is
-        an answer)."""
-        if self._run_answering:
+        an answer), unless it ends a task too."""
+        if self._run_answering and not self._finishes_task(args):
             return None
         run = asyncio.current_task()
         if run is not None and run is self._placeholder_refused_in:
@@ -2245,7 +2318,9 @@ class Agent:
         Paths with a folder in them (`src/game.js`, not "Three.js"), checked
         once per run: completing again goes through (a file named on purpose,
         "tests/old.py was removed")."""
-        if self._run_answering or not self.workspace_dir:
+        if self._run_answering and not self._finishes_task(args):
+            return None
+        if not self.workspace_dir:
             return None
         run = asyncio.current_task()
         if run is not None and run is self._missing_refused_in:
@@ -3176,11 +3251,17 @@ class Agent:
 
                 if name == "complete":
                     report = _as_text(args.get("report", content or ""))
+                    if finished := self._finishes_task(args):
+                        self._status_before_reply = "done"  # (what it goes back to)
+                    answer_only = self._run_answering and not finished
                     self._set_status("done", report=report)
-                    self._emit("complete", report=report, reply=self._run_answering)
+                    self._emit("complete", report=report, reply=answer_only)
                     self._seal_tool_batch(tool_calls, i, "Completed.")
                     return self._result(
-                        kind="done", report=report, follow_ups=self._take_follow_ups()
+                        kind="done",
+                        report=report,
+                        follow_ups=self._take_follow_ups(),
+                        finished_task=finished,
                     )
 
                 if name == "report_blocker":
@@ -3702,6 +3783,11 @@ class Agent:
                 mail_wait.cancel()
                 self.waiting_on = []
         for h, t in live.items():
+            if h in self._restored_results:
+                # Cut off before, and finished after all while this waited
+                # (_cut_off_task_finished).
+                results[h] = self._restored_results[h]
+                continue
             if not t.done():
                 child = self.org.agents.get(self.task_targets.get(h, ""))
                 results[h] = {

@@ -24,7 +24,7 @@ from taskgenie.archivist import (
     FACTS_MARKER,
     PINNED_INSTRUCTION_MARKER,
     SELF_COMPACTION_MARKER,
-    _latest_instruction,
+    latest_instruction,
 )
 from taskgenie.config import CONFIG
 from taskgenie.context import count_tokens
@@ -299,7 +299,7 @@ async def test_the_fact_sheet() -> None:
         assert "Files you wrote (workspace): docs/a.md" in facts
         assert "Files you wrote (scratch): draft.txt" in facts
         # The next compaction still finds the pinned instruction.
-        assert _latest_instruction([boss.messages[2]]) == "Use tabs."
+        assert latest_instruction([boss.messages[2]]) == "Use tabs."
         boss.task_assignments["task-run"].cancel()
     finally:
         restore()
