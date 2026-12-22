@@ -83,7 +83,7 @@ async def test_the_reply_limit_the_server_says() -> None:
     saved = _setting(ctx_window_tokens=32768, max_output_tokens=32768, stream=False)
     try:
         client = _client(create)
-        await client.chat([{"role": "user", "content": "x" * 80_000}])
+        await client.chat([{"role": "user", "content": "x" * 80_000}], lane="worker")
         assert sent[-1] == 32768 - 28000 - 16 and len(sent) == 2, sent
     finally:
         _restore(saved)
@@ -109,13 +109,13 @@ async def test_a_request_that_fails_alone_stops() -> None:
 
         async def others() -> None:
             for _ in range(200):
-                await client.chat([{"role": "user", "content": "fine"}])
+                await client.chat([{"role": "user", "content": "fine"}], lane="worker")
                 await real_sleep(0.01)
 
         background = asyncio.ensure_future(others())
         started = time.monotonic()
         try:
-            await client.chat([{"role": "user", "content": "bad"}])
+            await client.chat([{"role": "user", "content": "bad"}], lane="worker")
             raise AssertionError("it didn't give up")
         except Exception as e:  # noqa: BLE001 -- the 500 itself
             assert "parse input" in str(e), e
@@ -161,8 +161,8 @@ async def test_pictures_by_position_and_only_named_limits() -> None:
     saved = _setting(stream=False)
     try:
         client = _client(create)
-        await client.chat(_history(shot))  # carried fine: good
-        await client.chat(_history(shot, other))
+        await client.chat(_history(shot), lane="worker")  # carried fine: good
+        await client.chat(_history(shot, other), lane="worker")
         assert "m" not in client._picture_limits, client._picture_limits
         assert images.picture_key(other) in client._bad_pictures
         assert images.picture_key(shot) not in client._bad_pictures, (

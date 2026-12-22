@@ -637,9 +637,12 @@ async def test_rate_limits_wait_without_stopping_others() -> None:
     saved = _setting(stream=False, llm_retry_seconds=30)
     try:
         client = _client(create)
-        others = [client.chat([{"role": "user", "content": "y"}]) for _ in range(3)]
+        others = [
+            client.chat([{"role": "user", "content": "y"}], lane="worker")
+            for _ in range(3)
+        ]
         result, *_ = await asyncio.gather(
-            client.chat([{"role": "user", "content": "x"}]), *others
+            client.chat([{"role": "user", "content": "x"}], lane="worker"), *others
         )
         assert result["content"] == "ok" and tries["x"] == 7, tries
         assert client.endpoint.wait_for(object()) == 0, "a 429 marked the server down"
@@ -671,7 +674,7 @@ async def test_trouble_after_a_recovery_is_new_trouble() -> None:
         client = _client_with(create)
         client.endpoint._PROBE_MAX_SECONDS = 0.05  # (probes at once, nearly)
         result = await client.chat(
-            [{"role": "user", "content": "go"}], on_delta=lambda _d: None
+            [{"role": "user", "content": "go"}], on_delta=lambda _d: None, lane="worker"
         )
         assert calls["n"] == 3 and result["tool_calls"], calls
     finally:
@@ -715,7 +718,7 @@ async def test_a_server_error_inside_the_stream_is_retried() -> None:
     try:
         client = _client_with(create)
         result = await client.chat(
-            [{"role": "user", "content": "go"}], on_delta=lambda _d: None
+            [{"role": "user", "content": "go"}], on_delta=lambda _d: None, lane="worker"
         )
         assert calls["n"] >= 2 and result["tool_calls"], calls
     finally:
@@ -808,12 +811,12 @@ async def test_too_many_pictures_unnamed_is_learned() -> None:
     saved = _setting(stream=False)
     try:
         client = _client(create)
-        await client.chat(_history(a))
-        await client.chat(_history(b))  # each fine alone
-        await client.chat(_history(a, b))  # refused, retried without
+        await client.chat(_history(a), lane="worker")
+        await client.chat(_history(b), lane="worker")  # each fine alone
+        await client.chat(_history(a, b), lane="worker")  # refused, retried without
         assert client._picture_limits.get("m") == 1, client._picture_limits
         sent.clear()
-        await client.chat(_history(a, b))
+        await client.chat(_history(a, b), lane="worker")
         assert sent == [1], sent  # one request, the newest picture
     finally:
         _restore(saved)
@@ -857,7 +860,11 @@ async def test_a_request_that_never_works_stops() -> None:
         client = _client_with(dropping)
         client.endpoint._PROBE_MAX_SECONDS = 0.05
         error = await _fails(
-            client.chat([{"role": "user", "content": "go"}], on_delta=lambda _d: None)
+            client.chat(
+                [{"role": "user", "content": "go"}],
+                on_delta=lambda _d: None,
+                lane="worker",
+            )
         )
         assert not isinstance(error, TimeoutError), (
             f"still retrying after 10 s: {calls}"
@@ -881,12 +888,14 @@ async def test_a_request_that_never_works_stops() -> None:
 
         async def others() -> None:
             while True:
-                await client.chat([{"role": "user", "content": "y"}])
+                await client.chat([{"role": "user", "content": "y"}], lane="worker")
                 await asyncio.sleep(0.05)
 
         background = asyncio.ensure_future(others())
         started = time.monotonic()
-        error = await _fails(client.chat([{"role": "user", "content": "x"}]))
+        error = await _fails(
+            client.chat([{"role": "user", "content": "x"}], lane="worker")
+        )
         assert not isinstance(error, TimeoutError), (
             "an always-429 call retried past its window"
         )
@@ -904,7 +913,7 @@ async def test_a_request_that_never_works_stops() -> None:
             )
 
         client = _client(huge)
-        await _fails(client.chat([{"role": "user", "content": "z"}]))
+        await _fails(client.chat([{"role": "user", "content": "z"}], lane="worker"))
         assert too_big["n"] == 1, too_big
     finally:
         _restore(saved)
@@ -948,11 +957,17 @@ async def test_the_server_is_back_at_the_probes_first_words() -> None:
         client = _client_with(create)
         client.endpoint._PROBE_MAX_SECONDS = 0.05
         long = asyncio.ensure_future(
-            client.chat([{"role": "user", "content": "long"}], on_delta=lambda _d: None)
+            client.chat(
+                [{"role": "user", "content": "long"}],
+                on_delta=lambda _d: None,
+                lane="worker",
+            )
         )
         short = asyncio.ensure_future(
             client.chat(
-                [{"role": "user", "content": "short"}], on_delta=lambda _d: None
+                [{"role": "user", "content": "short"}],
+                on_delta=lambda _d: None,
+                lane="worker",
             )
         )
         result = await asyncio.wait_for(short, 10)  # raised ModelServerDown before
@@ -1112,7 +1127,11 @@ async def test_a_flapping_server_is_ridden_out() -> None:
         client = _client_with(create)
         client.endpoint._PROBE_MAX_SECONDS = 0.05
         result = await asyncio.wait_for(
-            client.chat([{"role": "user", "content": "go"}], on_delta=lambda _d: None),
+            client.chat(
+                [{"role": "user", "content": "go"}],
+                on_delta=lambda _d: None,
+                lane="worker",
+            ),
             20,
         )
         assert result["tool_calls"] and calls["n"] > 5, calls

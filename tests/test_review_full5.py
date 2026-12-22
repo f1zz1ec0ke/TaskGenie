@@ -100,7 +100,11 @@ async def test_an_outage_is_ridden_out(tmp_path: Path) -> None:
             clients.append(client)
             results = await asyncio.gather(
                 *(
-                    client.chat([{"role": "user", "content": str(i)}], agent_id=f"a{i}")
+                    client.chat(
+                        [{"role": "user", "content": str(i)}],
+                        agent_id=f"a{i}",
+                        lane="worker",
+                    )
                     for i in range(6)
                 )
             )
@@ -116,7 +120,7 @@ async def test_an_outage_is_ridden_out(tmp_path: Path) -> None:
             object.__setattr__(CONFIG, "llm_retry_seconds", 1.0)
             started = time.monotonic()
             try:
-                await client.chat([{"role": "user", "content": "x"}])
+                await client.chat([{"role": "user", "content": "x"}], lane="worker")
                 raise AssertionError("an endless outage must fail eventually")
             except Exception as e:  # noqa: BLE001 -- any transient error type
                 assert "loading model" in str(e) or isinstance(e, TimeoutError), e
@@ -675,9 +679,13 @@ async def test_replies_have_a_length_limit(tmp_path: Path) -> None:
     try:
         url = f"http://{server.host}:{server.port}/v1"
         with isolated(tmp_path, base_url=url, api_key="x", model="m", stream=False):
-            await LMStudioClient().chat([{"role": "user", "content": "hi"}])
+            await LMStudioClient().chat(
+                [{"role": "user", "content": "hi"}], lane="worker"
+            )
             object.__setattr__(CONFIG, "max_output_tokens", 0)
-            await LMStudioClient().chat([{"role": "user", "content": "hi"}])
+            await LMStudioClient().chat(
+                [{"role": "user", "content": "hi"}], lane="worker"
+            )
             object.__setattr__(CONFIG, "max_output_tokens", 32768)
         assert bodies[0].get("max_tokens") == 32768, bodies[0]
         assert (

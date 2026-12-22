@@ -243,7 +243,9 @@ async def test_llm_chat_serves_a_late_manager_first() -> None:
     )
     client._model = "m"
     calls = [
-        asyncio.create_task(client.chat([{"role": "system", "content": f"w{i}"}]))
+        asyncio.create_task(
+            client.chat([{"role": "system", "content": f"w{i}"}], lane="worker")
+        )
         for i in range(12)
     ]
     await _settle()

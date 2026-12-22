@@ -568,11 +568,14 @@ async def test_requests_name_their_conversation() -> None:
     client._model = "m"
     token = SESSION_ID.set("s1")
     try:
-        await client.chat([{"role": "user", "content": "hi"}], agent_id="a1")
+        await client.chat(
+            [{"role": "user", "content": "hi"}], agent_id="a1", lane="worker"
+        )
         await client.chat(
             [{"role": "user", "content": "hi"}],
             agent_id="a1",
             conversation="a1/archivist",
+            lane="worker",
         )
     finally:
         SESSION_ID.reset(token)

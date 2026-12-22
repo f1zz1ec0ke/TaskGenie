@@ -131,7 +131,10 @@ async def _error(
 ) -> Exception:
     try:
         await client.chat(
-            [{"role": "user", "content": content}], on_delta=lambda _d: None, **kwargs
+            [{"role": "user", "content": content}],
+            on_delta=lambda _d: None,
+            lane="worker",
+            **kwargs,
         )
     except Exception as e:  # noqa: BLE001 -- returned for the test to look at
         return e
@@ -251,7 +254,9 @@ async def test_a_context_full_of_others_requests_passes() -> None:
         async with serving(chat, llm_retry_seconds=20) as (_server, client):
             client.endpoint._PROBE_MAX_SECONDS = 0.05
             messages = [{"role": "user", "content": "hi"}]
-            result = await client.chat(messages, on_delta=lambda _d: None)
+            result = await client.chat(
+                messages, on_delta=lambda _d: None, lane="worker"
+            )
             assert result["content"] == "ok" and tries["n"] == 2, (in_stream, tries)
     print("[a_context_full_of_others_requests_passes] OK")
 
@@ -343,7 +348,9 @@ async def test_a_picture_refused_in_the_stream_goes_again_without_it() -> None:
             return await _say(request, "fine")
 
         async with serving(chat) as (server, client):
-            result = await client.chat([_picture()], on_delta=lambda _d: None)
+            result = await client.chat(
+                [_picture()], on_delta=lambda _d: None, lane="worker"
+            )
             assert result["content"] == "fine", result
             # Refused, sent again without, and the check: no retries.
             assert len(server.requests) == 3, len(server.requests)
@@ -368,7 +375,9 @@ async def test_a_swapped_model_is_found_again() -> None:
 
     async def ask(client: LMStudioClient, **kwargs: Any) -> str:
         messages = [{"role": "user", "content": "hi"}]
-        result = await client.chat(messages, on_delta=lambda _d: None, **kwargs)
+        result = await client.chat(
+            messages, on_delta=lambda _d: None, lane="worker", **kwargs
+        )
         return str(result["content"])
 
     async with serving(chat, model="") as (server, client):
@@ -401,7 +410,9 @@ async def test_an_outage_while_listing_models_is_shown() -> None:
 
     async with serving(chat, model="", llm_retry_seconds=30) as (server, client):
         server.models = None
-        call = asyncio.create_task(client.chat([{"role": "user", "content": "hi"}]))
+        call = asyncio.create_task(
+            client.chat([{"role": "user", "content": "hi"}], lane="worker")
+        )
         for _ in range(100):
             if client.scheduler.outage is not None:
                 break
@@ -439,7 +450,9 @@ async def test_a_409_or_408_is_tried_again() -> None:
         async with serving(chat, llm_retry_seconds=20) as (_server, client):
             client.endpoint._PROBE_MAX_SECONDS = 0.05
             result = await client.chat(
-                [{"role": "user", "content": "hi"}], on_delta=lambda _d: None
+                [{"role": "user", "content": "hi"}],
+                on_delta=lambda _d: None,
+                lane="worker",
             )
             assert result["content"] == "ok" and tries["n"] == 2, (status, tries)
     print("[a_409_or_408_is_tried_again] OK")
@@ -461,7 +474,7 @@ async def test_waiting_out_an_outage_isnt_the_models_time() -> None:
 
     async with serving(chat, llm_retry_seconds=20) as (_server, client):
         result = await client.chat(
-            [{"role": "user", "content": "hi"}], on_delta=lambda _d: None
+            [{"role": "user", "content": "hi"}], on_delta=lambda _d: None, lane="worker"
         )
     waited = result["duration_ms"] - result["queued_ms"] - result["answer_ms"]
     assert tries["n"] == 2 and result["answer_ms"] >= 100, result
@@ -505,7 +518,9 @@ async def test_a_machine_that_doesnt_answer_isnt_waited_for_as_a_reply() -> None
     client._model = "m"
     try:
         assert real <= 30, real
-        call = asyncio.create_task(client.chat([{"role": "user", "content": "hi"}]))
+        call = asyncio.create_task(
+            client.chat([{"role": "user", "content": "hi"}], lane="worker")
+        )
         for _ in range(250):
             if client.scheduler.outage is not None:
                 break
@@ -579,7 +594,7 @@ async def test_half_a_summary_replaces_nothing() -> None:
 
     async def compacted(client: LMStudioClient, *, by_itself: bool) -> str:
         async def itself(messages: list[dict[str, Any]]) -> dict[str, Any]:
-            return await client.chat(messages, on_delta=lambda _d: None)
+            return await client.chat(messages, on_delta=lambda _d: None, lane="worker")
 
         archivist_module.LLM, saved = client, archivist_module.LLM  # type: ignore[assignment]
         try:
@@ -602,7 +617,7 @@ async def test_half_a_summary_replaces_nothing() -> None:
             out = await compacted(client, by_itself=by_itself)
             assert out.startswith("failed:") and "cut off" in out, (by_itself, out)
             # An ordinary turn keeps what came: the agent is asked to go on.
-            turn = await client.chat(history, on_delta=lambda _d: None)
+            turn = await client.chat(history, on_delta=lambda _d: None, lane="worker")
             assert turn["content"] == "The user wants" and turn["cut_short"], turn
     print("[half_a_summary_replaces_nothing] OK")
 

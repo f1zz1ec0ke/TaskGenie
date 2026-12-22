@@ -316,7 +316,9 @@ async def test_a_server_that_refuses_pictures() -> None:
         events = BUS.subscribe()
         try:
             h = history(good)
-            result = await client.chat(list(h), agent_id="qa", label="QA")
+            result = await client.chat(
+                list(h), agent_id="qa", label="QA", lane="worker"
+            )
             assert result["content"] == "Looked." and not client.takes_pictures("m")
             # The request, again without; the check; then nothing more.
             assert (
@@ -325,7 +327,7 @@ async def test_a_server_that_refuses_pictures() -> None:
             assert h[-1]["content"][1]["type"] == "image_url", (
                 "the history is left as it is"
             )
-            await client.chat(list(h), agent_id="qa", label="QA")
+            await client.chat(list(h), agent_id="qa", label="QA", lane="worker")
             assert len(sent) == 4 and PICTURE_NOT_SHOWN in sent[3][-1]["content"]
             told = []
             while not events.empty():
@@ -347,12 +349,12 @@ async def test_a_server_that_refuses_pictures() -> None:
         return ok_reply()
 
     client = client_with(one_unreadable)
-    await client.chat(history(good), agent_id="qa")  # carried fine
+    await client.chat(history(good), agent_id="qa", lane="worker")  # carried fine
     await client.chat(
-        history(good, bad), agent_id="qa"
+        history(good, bad), agent_id="qa", lane="worker"
     )  # refused, again without, check
     assert client.takes_pictures("m")
-    await client.chat(history(good, bad), agent_id="qa")
+    await client.chat(history(good, bad), agent_id="qa", lane="worker")
     last = sent[-1]
     assert urls_in(last) == [good], "the readable picture still goes"
     assert PICTURE_NOT_READ in str(last[-1]["content"])
@@ -370,7 +372,7 @@ async def test_a_server_that_refuses_pictures() -> None:
     object.__setattr__(CONFIG, "llm_retry_seconds", 30)
     try:
         client = client_with(hiccup)
-        result = await client.chat(history(good), agent_id="qa")
+        result = await client.chat(history(good), agent_id="qa", lane="worker")
         assert result["content"] == "Looked." and len(attempts) == 2
         assert client.takes_pictures("m") and not client._bad_pictures
     finally:
@@ -382,7 +384,7 @@ async def test_a_server_that_refuses_pictures() -> None:
 
     client = client_with(refuse_all)
     try:
-        await client.chat(history(good))
+        await client.chat(history(good), lane="worker")
     except Exception as e:  # noqa: BLE001
         assert "Invalid tool schema" in str(e)
     else:
@@ -441,9 +443,13 @@ async def test_retries_count_from_the_first_failure() -> None:
             chat=SimpleNamespace(completions=SimpleNamespace(create=create))
         )
         client._model = "m"
-        slow = asyncio.ensure_future(client.chat([{"role": "user", "content": "slow"}]))
+        slow = asyncio.ensure_future(
+            client.chat([{"role": "user", "content": "slow"}], lane="worker")
+        )
         await asyncio.sleep(0.1)
-        result = await client.chat([{"role": "user", "content": "queued"}])
+        result = await client.chat(
+            [{"role": "user", "content": "queued"}], lane="worker"
+        )
         assert result["content"] == "ok" and calls.count("queued") == 2
         await slow
     finally:

@@ -75,11 +75,13 @@ async def test_the_reply_fits_the_window() -> None:
     saved = _setting(ctx_window_tokens=32768, max_output_tokens=32768, stream=False)
     try:
         client = _client(create)
-        await client.chat([{"role": "user", "content": "x" * 30_000}])  # ~10K tokens
+        await client.chat(
+            [{"role": "user", "content": "x" * 30_000}], lane="worker"
+        )  # ~10K tokens
         # (A fair estimate of the prompt -- 30,000 characters, ~7,500 tokens;
         # a server that says the real size gets an exact limit: round 5.)
         assert 1024 <= sent[0]["max_tokens"] <= 32768 - 7_000, sent[0]["max_tokens"]
-        await client.chat([{"role": "user", "content": "short"}])
+        await client.chat([{"role": "user", "content": "short"}], lane="worker")
         assert sent[1]["max_tokens"] > 30_000, sent[1]["max_tokens"]
     finally:
         _restore(saved)
@@ -132,10 +134,10 @@ async def test_a_model_without_temperature() -> None:
     saved = _setting(stream=False)
     try:
         client = _client(create)
-        assert (await client.chat([{"role": "user", "content": "hi"}]))[
+        assert (await client.chat([{"role": "user", "content": "hi"}], lane="worker"))[
             "content"
         ] == "ok"
-        await client.chat([{"role": "user", "content": "again"}])
+        await client.chat([{"role": "user", "content": "again"}], lane="worker")
         assert [("temperature" in k) for k in sent] == [True, False, False], sent
     finally:
         _restore(saved)
@@ -187,10 +189,10 @@ async def test_a_server_that_takes_one_picture_per_request() -> None:
     saved = _setting(stream=False)
     try:
         client = _client(create)
-        await client.chat(_history(shots[0], shots[1]))
+        await client.chat(_history(shots[0], shots[1]), lane="worker")
         assert sent[-1] == [shots[1]], "the newest went"
         before = len(sent)
-        await client.chat(_history(*shots))
+        await client.chat(_history(*shots), lane="worker")
         assert sent[before:] == [[shots[2]]], "learned: only the newest, at once"
         assert not client._bad_pictures and "m" not in client.no_pictures
     finally:
@@ -211,7 +213,7 @@ async def test_the_picture_check_decides_only_when_told() -> None:
     saved = _setting(stream=False)
     try:
         client = _client(create)
-        await client.chat(_history(shot))
+        await client.chat(_history(shot), lane="worker")
         assert "m" not in client.no_pictures, "a refusal that says nothing"
     finally:
         _restore(saved)

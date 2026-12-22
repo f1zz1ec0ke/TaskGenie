@@ -195,7 +195,7 @@ async def test_stream_reassembles_reply_and_reports_deltas() -> None:
 
     deltas: list[dict[str, Any]] = []
     result = await _client_with(create).chat(
-        [{"role": "user", "content": "go"}], on_delta=deltas.append
+        [{"role": "user", "content": "go"}], on_delta=deltas.append, lane="worker"
     )
     assert result["content"] == "Hiring now."
     assert result["reasoning"] == "Two facets."
@@ -231,7 +231,7 @@ async def test_stream_tolerates_missing_index_and_id() -> None:
         return _FakeStream(chunks)
 
     result = await _client_with(create).chat(
-        [{"role": "user", "content": "x"}], on_delta=lambda d: None
+        [{"role": "user", "content": "x"}], on_delta=lambda d: None, lane="worker"
     )
     assert len(result["tool_calls"]) == 1
     call = result["tool_calls"][0]
@@ -262,11 +262,13 @@ async def test_stream_falls_back_when_server_rejects_stream_options() -> None:
 
     client = _client_with(create)
     result = await client.chat(
-        [{"role": "user", "content": "x"}], on_delta=lambda d: None
+        [{"role": "user", "content": "x"}], on_delta=lambda d: None, lane="worker"
     )
     assert result["content"] == "Hiring now."
     assert "stream_options" not in calls[-1]
-    await client.chat([{"role": "user", "content": "x"}], on_delta=lambda d: None)
+    await client.chat(
+        [{"role": "user", "content": "x"}], on_delta=lambda d: None, lane="worker"
+    )
     assert "stream_options" not in calls[-1], "remembered: don't ask again"
     print("[stream_falls_back_when_server_rejects_stream_options] OK")
 
@@ -290,7 +292,9 @@ async def test_stream_retry_after_mid_stream_drop_resets_live_view() -> None:
         hub = LiveHub()
         hub.begin("a1", "A")
         result = await _client_with(create).chat(
-            [{"role": "user", "content": "x"}], on_delta=lambda d: hub.delta("a1", d)
+            [{"role": "user", "content": "x"}],
+            on_delta=lambda d: hub.delta("a1", d),
+            lane="worker",
         )
     finally:
         llm_module.asyncio.sleep = real_sleep  # type: ignore[assignment]
@@ -319,7 +323,9 @@ async def test_non_streaming_captures_reasoning_and_missing_ids() -> None:
             usage=SimpleNamespace(prompt_tokens=5, completion_tokens=2),
         )
 
-    result = await _client_with(create).chat([{"role": "user", "content": "x"}])
+    result = await _client_with(create).chat(
+        [{"role": "user", "content": "x"}], lane="worker"
+    )
     assert result["reasoning"] == "thinking"
     assert result["tool_calls"][0]["id"].startswith("call_")
     print("[non_streaming_captures_reasoning_and_missing_ids] OK")

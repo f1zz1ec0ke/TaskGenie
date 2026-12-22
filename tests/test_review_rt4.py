@@ -670,7 +670,10 @@ async def test_system_lane_is_capped_and_separate() -> None:
     calls = [
         client.chat([{"role": "system", "content": "sys-lane"}], lane="system")
         for _ in range(5)
-    ] + [client.chat([{"role": "system", "content": "agent-lane"}]) for _ in range(5)]
+    ] + [
+        client.chat([{"role": "system", "content": "agent-lane"}], lane="worker")
+        for _ in range(5)
+    ]
     await asyncio.gather(*calls)
     assert peak["system"] == CONFIG.max_concurrent_system_llm, peak
     assert peak["total"] == CONFIG.max_concurrent_llm, peak
