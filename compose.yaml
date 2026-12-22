@@ -31,7 +31,8 @@ services:
       - path: .env
         required: false
     environment:
-      # Overrides for running in here (the rest of .env applies as is).
+      # Overrides for running in here: what .env says for these is ignored
+      # (README: Configuration). The rest of it applies as is.
       TASKGENIE_BASE_URL: ${TASKGENIE_CONTAINER_BASE_URL:-http://host.docker.internal:1234/v1}
       TASKGENIE_DATA_DIR: /data/.taskgenie
       TASKGENIE_WORK_DIR: /work

@@ -306,12 +306,26 @@ project. The terminal's end-of-turn panel names the folder.
 ## Configuration
 
 All config is via `.env`. See [`.env.example`](.env.example) for the
-full list with comments. Key vars:
+full list with comments.
+
+In Docker, `compose.yaml` sets some of these for the container itself, and
+what `.env` says for them is ignored: `TASKGENIE_BASE_URL` (set
+`TASKGENIE_CONTAINER_BASE_URL` instead), `TASKGENIE_PROJECTS_DIR` (set
+`TASKGENIE_PROJECTS_HOST_DIR`, the folder on your machine),
+`TASKGENIE_MCP_CONFIG` (mount your `mcp.json`), `TASKGENIE_WEB_PORT` and
+`TASKGENIE_WEB_HOST` (publish another port or address in
+`compose.override.yaml`, e.g.
+`services: {taskgenie: {ports: !override ["127.0.0.1:9000:8765"]}}`),
+`TASKGENIE_WEB_OPEN_BROWSER`, `TASKGENIE_DATA_DIR`, `TASKGENIE_WORK_DIR`,
+`TASKGENIE_EXEC_SOCKET`, `TASKGENIE_MCP_SOCKET` and `TASKGENIE_MCP_HOME`.
+
+Key vars:
 
 | var | default | meaning |
 |---|---|---|
 | `TASKGENIE_ENV_FILE` | `.env` | The settings file read at start (relative to the current directory; empty = none). Variables already set win over it |
-| `TASKGENIE_BASE_URL` | `http://localhost:1234/v1` | OpenAI-compatible endpoint |
+| `TASKGENIE_BASE_URL` | `http://localhost:1234/v1` | OpenAI-compatible endpoint (not in Docker: see the next) |
+| `TASKGENIE_CONTAINER_BASE_URL` | `http://host.docker.internal:1234/v1` | The endpoint in Docker, as the container reaches it (`host.docker.internal` is your machine) |
 | `TASKGENIE_API_KEY` | `lm-studio` | Bearer token (falls back to `OPENAI_API_KEY` for OpenAI's API or the `OPENAI_BASE_URL` endpoint only) |
 | `TASKGENIE_MODEL` | (auto-detect) | Model name (empty = the first the endpoint lists that isn't an embedding model; asked again when the server no longer has it) |
 | `TASKGENIE_CEO_MODEL` | (none) | Override model for CEO role |
@@ -354,7 +368,7 @@ full list with comments. Key vars:
 | `TASKGENIE_NARRATOR_CONTEXT` | `262144` | Tokens each narrator voice's conversation may use (at most the window). At 80% (or sooner, so the reply still fits) its older turns condense to the lines said in them: it keeps the whole story, only the details go. A server that says it's too long anyway gets it condensed further and asked again |
 | `TASKGENIE_NARRATOR_VOICES` | (none) | A JSON file of your own voices: `{"pirate": {"name": "Pirate", "blurb": "Arr", "style": "A pirate captain who..."}}` |
 | `TASKGENIE_WEB_HOST` | `127.0.0.1` | Web UI bind address; `0.0.0.0` for LAN / VPN access |
-| `TASKGENIE_WEB_PORT` | `8765` | Web UI port (the next free one is used if taken) |
+| `TASKGENIE_WEB_PORT` | `8765` | Web UI port (the next free one is used if taken). Not in Docker: see above |
 | `TASKGENIE_WEB_TOKEN` | (generated) | Access token; empty = generate and keep in `.taskgenie/web_token` |
 | `TASKGENIE_WEB_OPEN_BROWSER` | `true` | Open the UI in a browser on start (`--no-browser` too) |
 | `TASKGENIE_WEB_ALLOWED_NETWORKS` | `private` | Who may connect: `private` and/or CIDRs. (In Docker every client arrives through Docker's network: what you publish the port on decides who can reach it) |
