@@ -13,7 +13,6 @@ import asyncio
 import contextlib
 import hashlib
 import io
-import json
 import os
 import sys
 import tempfile
@@ -505,50 +504,43 @@ def test_normalize_workspace_path_collapses_dot_segments() -> None:
     print("[normalize_workspace_path_collapses_dot_segments] OK")
 
 
-async def test_failed_read_does_not_trigger_lost_update_warning(tmp_path: Path) -> None:
-    """Pre-fix: scanning agent.messages would pick up a read_workspace
-    tool_call even if the read errored (file not found). That triggered
-    a spurious lost-update warning on a fresh file."""
+async def test_a_failed_read_isnt_seeing_the_file(tmp_path: Path) -> None:
+    """A read that failed shows the agent nothing: what's there now -- a file
+    someone else made since, one too large to read whole -- isn't its to
+    replace. A file that still doesn't exist needs no reading."""
     ws = tmp_path / "ws"
     ws.mkdir()
-    # File does NOT exist when we attempt to read.
+    (ws / "large.md").write_text("someone's " * 10, encoding="utf-8")
 
     class _FakeAgent:
         workspace_dir = str(ws)
         scratch_dir = str(ws)
-        # Note: persistent set stays empty because the read failed.
+        messages: ClassVar[list] = []
         read_workspace_paths: ClassVar[set] = set()
-        # But the messages contain a read_workspace tool_call that
-        # PRE-fix would have triggered a false warning via the union.
-        messages: ClassVar[list] = [
-            {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "id": "tc-1",
-                        "type": "function",
-                        "function": {
-                            "name": "read_workspace",
-                            "arguments": json.dumps({"path": "fresh.md"}),
-                        },
-                    }
-                ],
-            },
-            {
-                "role": "tool",
-                "tool_call_id": "tc-1",
-                "content": "ERROR: file does not exist in workspace: fresh.md",
-            },
-        ]
+        workspace_stamps: ClassVar[dict] = {}
 
-    result = await _write_workspace(
-        _FakeAgent(),
-        {"path": "fresh.md", "content": "hello", "mode": "overwrite"},
-    )
-    assert "WARNING" not in result, (
-        f"failed read should not trigger lost-update warning: {result!r}"
-    )
-    print("[failed_read_does_not_trigger_lost_update_warning] OK")
+    agent = _FakeAgent()
+
+    async def read_then_overwrite(name: str, made_since: str | None) -> str:
+        out = await work._read_workspace(agent, {"path": name})
+        assert out.startswith("ERROR"), out
+        if made_since is not None:
+            (ws / name).write_text(made_since, encoding="utf-8")
+        return await _write_workspace(
+            agent, {"path": name, "content": "mine", "mode": "overwrite"}
+        )
+
+    saved = work.READ_MAX_BYTES
+    work.READ_MAX_BYTES = 20
+    try:
+        assert "refused" in await read_then_overwrite("large.md", None)
+    finally:
+        work.READ_MAX_BYTES = saved
+    assert "refused" in await read_then_overwrite("theirs.md", "their work")
+    assert (ws / "theirs.md").read_text(encoding="utf-8") == "their work"
+    assert (await read_then_overwrite("fresh.md", None)).startswith("wrote")
+    assert (ws / "fresh.md").read_text(encoding="utf-8") == "mine"
+    print("[a_failed_read_isnt_seeing_the_file] OK")
 
 
 async def test_copy_from_workspace_records_on_the_loop() -> None:
@@ -567,7 +559,8 @@ async def test_copy_from_workspace_records_on_the_loop() -> None:
 
 async def test_a_resumed_agent_keeps_track_of_its_files() -> None:
     """A resumed agent had no workspace_stamps (set in __init__ only): its
-    own rewrites were warned about at every version, for good."""
+    own rewrites were objected to at every version, for good. It knows its
+    own versions, and still someone else's from them."""
     from taskgenie.agent import Agent
     from taskgenie.org import current_org
     from taskgenie.tools import work
@@ -585,11 +578,19 @@ async def test_a_resumed_agent_keeps_track_of_its_files() -> None:
     resumed.workspace_dir = str(ws)
     (ws / "own.md").write_text("v1", encoding="utf-8")
     await work._read_workspace(resumed, {"path": "own.md"})
-    for version in ("v2", "v3"):
-        out = await work._write_workspace(
-            resumed, {"path": "own.md", "content": version, "mode": "overwrite"}
+
+    async def overwrite(content: str) -> str:
+        return await work._write_workspace(
+            resumed, {"path": "own.md", "content": content, "mode": "overwrite"}
         )
-        assert "WARNING" not in out, out
+
+    for version in ("v2", "v3"):
+        out = await overwrite(version)
+        assert out.startswith("wrote"), out
+        assert (ws / "own.md").read_text(encoding="utf-8") == version
+    (ws / "own.md").write_text("someone else's", encoding="utf-8")
+    assert "refused" in await overwrite("v4")
+    assert (ws / "own.md").read_text(encoding="utf-8") == "someone else's"
     print("[a_resumed_agent_keeps_track_of_its_files] OK")
 
 
@@ -775,9 +776,7 @@ async def _async_tests(root: Path) -> None:
     await test_lost_update_warning_survives_path_form_drift(
         root / "lost-update-warning-survives"
     )
-    await test_failed_read_does_not_trigger_lost_update_warning(
-        root / "failed-read-does"
-    )
+    await test_a_failed_read_isnt_seeing_the_file(root / "failed-read-does")
     await test_copy_from_workspace_records_on_the_loop()
     await test_a_resumed_agent_keeps_track_of_its_files()
     await test_list_workspace_filters_tempfiles_and_surfaces_symlinks(

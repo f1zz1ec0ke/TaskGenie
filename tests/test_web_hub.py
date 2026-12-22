@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from taskgenie.events import Event
 from taskgenie.interaction import PromptBroker
@@ -291,19 +291,52 @@ async def test_pages_only_connect_back_to_their_server(tmp_path: Path) -> None:
     print("[pages_only_connect_back_to_their_server] OK")
 
 
-async def test_pairing_and_downloads(tmp_path: Path) -> None:
+async def test_a_pairing_link_signs_a_phone_in(tmp_path: Path) -> None:
+    """Only a signed-in browser gets the links. Each address the user gave is
+    one, and opening it signs in a browser that has no cookie yet."""
     with isolated(tmp_path):
-        saved = set_config(public_url="http://100.64.1.2:8765")
+        saved = set_config(public_url="http://100.64.1.2:8765, https://tg.test/")
         try:
             async with web_client(FakeManager()) as (client, _hub, _broker):
+                assert (await client.get("/api/pair")).status == 401
                 await sign_in(client)
                 data = await (await client.get("/api/pair")).json()
-                assert data["lan"] and data["urls"][0].startswith(
-                    "http://100.64.1.2:8765/?token="
-                )
+                assert data["lan"] and data["urls"] == [
+                    f"http://100.64.1.2:8765/?token={TOKEN}",
+                    f"https://tg.test/?token={TOKEN}",
+                ], data
+                client.session.cookie_jar.clear()  # (the phone)
+                assert (await client.get("/api/pair")).status == 401
+                link = data["urls"][0].removeprefix("http://100.64.1.2:8765")
+                assert (await client.get(link)).status == 200
+                assert (await client.get("/api/pair")).status == 200
         finally:
             restore_config(saved)
-    print("[pairing_and_downloads] OK")
+    print("[a_pairing_link_signs_a_phone_in] OK")
+
+
+async def test_pairing_offers_what_a_phone_can_reach() -> None:
+    """Without an address from the user: this machine's on the network, not
+    its own loopback. In a container those are the container's: none."""
+    from unittest import mock
+
+    here, network = "http://127.0.0.1:8765/", "http://192.168.1.5:8765/"
+    hub = WebHub(FakeManager(), PromptBroker(), mode="serve", server_info={})
+    app = WebApp(hub, token=TOKEN, networks=parse_networks("private"), tls=False)
+    app.urls = [here, network]
+    saved = set_config(public_url="")
+    try:
+        for container, lan, urls in ((False, True, [network]), (True, False, app.urls)):
+            with mock.patch(
+                "taskgenie.web.server.os.path.exists", return_value=container
+            ):
+                reply = await app._pair(make_mocked_request("GET", "/api/pair"))
+            data = json.loads(reply.text or "")
+            assert (data["container"], data["lan"]) == (container, lan), data
+            assert data["urls"] == [f"{u}?token={TOKEN}" for u in urls], data
+    finally:
+        restore_config(saved)
+    print("[pairing_offers_what_a_phone_can_reach] OK")
 
 
 def test_cookie_names_and_project_names(tmp_path: Path) -> None:
@@ -368,7 +401,8 @@ async def _async_tests(root: Path) -> None:
     await test_a_tab_reply_names_its_prompt()
     await test_web_start_session_refuses_a_bad_project(root / "proj")
     await test_pages_only_connect_back_to_their_server(root / "csp")
-    await test_pairing_and_downloads(root / "pair")
+    await test_a_pairing_link_signs_a_phone_in(root / "pair")
+    await test_pairing_offers_what_a_phone_can_reach()
     await test_non_ascii_sessions_work_on_the_web(root / "web")
 
 

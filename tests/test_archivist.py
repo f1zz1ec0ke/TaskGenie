@@ -30,7 +30,8 @@ from taskgenie.archivist import (
 )
 from taskgenie.config import CONFIG
 from taskgenie.prompts import CUT_OFF_NUDGE, NO_TOOL_CALL_NUDGE
-from tests.helpers import never_answered
+from tests.fakes import FakeStream, chunk, client_with
+from tests.helpers import never_answered, restore_config, set_config
 
 # -- the middle becomes a summary ---------------------------------------------------
 
@@ -568,12 +569,24 @@ async def test_archivist_overflow_even_with_excerpts_is_transient() -> None:
     print("[archivist_overflow_even_with_excerpts_is_transient] OK")
 
 
-def test_the_archivist_streams() -> None:
-    import inspect
+async def test_the_archivist_streams() -> None:
+    """Its request is a streamed one: the request timeout then applies between
+    pieces, not to a whole summary of a huge history read cold."""
+    asked: list[dict[str, Any]] = []
 
-    assert "on_delta=_discard" in inspect.getsource(
-        archivist_module._summary_by_archivist
-    )
+    async def create(**request: Any) -> Any:
+        asked.append(request)
+        return FakeStream(
+            [chunk({"content": "SUM"}), chunk({"content": "MARY"}, "stop")]
+        )
+
+    saved = set_config(stream=True)
+    try:
+        result = await _compact_with(client_with(create).chat)
+    finally:
+        restore_config(saved)
+    assert [request.get("stream") for request in asked] == [True], asked
+    assert "SUMMARY" in str(result), result
     print("[the_archivist_streams] OK")
 
 
@@ -613,6 +626,7 @@ async def _async_tests() -> None:
     await test_archivist_falls_back_to_excerpts_on_overflow()
     await test_archivist_other_errors_do_not_retry()
     await test_archivist_overflow_even_with_excerpts_is_transient()
+    await test_the_archivist_streams()
     await test_a_cut_off_summary_isnt_taken()
 
 
@@ -621,7 +635,6 @@ def main() -> int:
     test_archivist_snaps_recent_off_tool_boundary()
     test_mid_run_instructions_survive_compaction()
     test_compaction_doesnt_pin_a_nudge()
-    test_the_archivist_streams()
     print("All archivist tests passed.")
     return 0
 

@@ -133,9 +133,7 @@ async def test_ask_user_seals_its_own_tool_call() -> None:
 
 
 class _CompleteAfterSiblingTool:
-    """Returns TWO tool_calls in one turn: a benign suggest_follow_up, then
-    complete. The bug: trailing complete's tool_call_id never sealed; *also*
-    pre-fix, complete itself never sealed even when alone."""
+    """Two calls in one turn: suggest_follow_up, then complete."""
 
     async def model_name(self) -> str:
         return "scripted"
@@ -156,23 +154,24 @@ class _CompleteAfterSiblingTool:
         }
 
 
-async def test_complete_seals_trailing_tool_calls_in_same_turn() -> None:
-    """Two tool calls in one turn: suggest_follow_up THEN complete. Both
-    tool_call_ids must have a matching tool reply; trailing tool calls
-    don't exist in this scenario, but verify the seal helper handles the
-    multi-call shape correctly."""
+async def test_complete_after_another_call_answers_both() -> None:
+    """Two calls in one turn, `complete` the last: each has one reply, in
+    their order, and the first was carried out, not skipped. (A call after
+    `complete`: the next test.)"""
     ceo = new_ceo()
     agent_module.LLM = _CompleteAfterSiblingTool()
     result = await ceo.run("do both")
     assert result.kind == "done", result
+    assert [f["what"] for f in result.follow_ups] == ["a thing"], result
     _assert_no_dangling_tool_calls(ceo.messages)
-    # Both tool_call_ids should have replies.
-    tool_replies = {
-        m.get("tool_call_id") for m in ceo.messages if m.get("role") == "tool"
-    }
-    assert "call_fu_1" in tool_replies
-    assert "call_complete_2" in tool_replies
-    print("[complete_seals_trailing_tool_calls_in_same_turn] OK")
+    replies = [
+        (m["tool_call_id"], m["content"])
+        for m in ceo.messages
+        if m.get("role") == "tool"
+    ]
+    assert [call_id for call_id, _ in replies] == ["call_fu_1", "call_complete_2"]
+    assert not any("skipped" in text.lower() for _, text in replies), replies
+    print("[complete_after_another_call_answers_both] OK")
 
 
 class _CompleteFirstThenTrailing:
@@ -716,7 +715,7 @@ async def _async_tests() -> None:
     await test_complete_seals_its_own_tool_call()
     await test_blocker_seals_its_own_tool_call()
     await test_ask_user_seals_its_own_tool_call()
-    await test_complete_seals_trailing_tool_calls_in_same_turn()
+    await test_complete_after_another_call_answers_both()
     await test_complete_first_seals_trailing_call()
     await test_tool_pipeline_guard_seals_on_dump_failure()
     await test_a_cancel_during_a_dump_seals_the_call()

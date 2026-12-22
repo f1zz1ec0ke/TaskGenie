@@ -389,6 +389,8 @@ def test_view_model_restart_clears_replayed_pauses_and_report_patches() -> None:
 
 
 def test_a_resume_keeps_a_blocked_agents_progress() -> None:
+    """A resume says again who's blocked, without the partial progress: what
+    the page knew stays, and its activity doesn't list the blocker twice."""
     from taskgenie.viewmodel import ViewModel
 
     vm = ViewModel("s")
@@ -406,9 +408,8 @@ def test_a_resume_keeps_a_blocked_agents_progress() -> None:
             },
         )
     )
-    activity = (
-        len(vm.agents["w"].activity) if hasattr(vm.agents["w"], "activity") else None
-    )
+    activity = list(vm.agents["w"].activity_log)
+    assert [entry["kind"] for entry in activity].count("blocked") == 1, activity
     vm.apply(
         Event(
             "blocked",
@@ -424,8 +425,8 @@ def test_a_resume_keeps_a_blocked_agents_progress() -> None:
         )
     )
     assert vm.agents["w"].partial_progress == "half done"
-    if activity is not None:
-        assert len(vm.agents["w"].activity) == activity
+    assert vm.agents["w"].status == "blocked"
+    assert vm.agents["w"].activity_log == activity
     print("[a_resume_keeps_a_blocked_agents_progress] OK")
 
 

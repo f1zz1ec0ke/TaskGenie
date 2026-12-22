@@ -151,14 +151,16 @@ def test_a_running_session_isnt_deleted_or_loaded_unlocked(tmp_path: Path) -> No
                 pass
             else:
                 raise AssertionError("loaded while another process had it")
+            # (Neither refusal let go of the other's lock.)
+            assert Session.run_lock_held(session.root_dir)
         finally:
             session.release_run_lock()
         assert not Session.run_lock_held(session.root_dir)
         loaded = Session.lock_and_load(session.session_id)  # now it's free
-        assert (
-            Session.run_lock_held(loaded.root_dir) is False
-            or loaded._lock_fd is not None
-        )
+        # Loaded is locked: this process runs it now.
+        assert Session.run_lock_held(loaded.root_dir)
+        assert _delete_session(session.session_id, force=True) == 1
+        assert session.root_dir.exists()
         loaded.release_run_lock()
         assert _delete_session(session.session_id, force=True) == 0
         assert not session.root_dir.exists()
