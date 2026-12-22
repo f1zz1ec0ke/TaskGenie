@@ -580,7 +580,7 @@ async def test_requests_name_their_conversation() -> None:
     assert sent[1]["extra_body"] == {CONFIG.conversation_field: "s1/a1/archivist"}
     real = LMStudioClient()._make_client()
     assert real.max_retries == 0, "the SDK must not retry inside a model slot"
-    assert real.timeout == CONFIG.request_timeout_seconds
+    assert real.timeout.read == CONFIG.request_timeout_seconds
     print("[requests_name_their_conversation] OK")
 
 

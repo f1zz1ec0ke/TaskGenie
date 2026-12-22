@@ -313,7 +313,7 @@ full list with comments. Key vars:
 | `TASKGENIE_ENV_FILE` | `.env` | The settings file read at start (relative to the current directory; empty = none). Variables already set win over it |
 | `TASKGENIE_BASE_URL` | `http://localhost:1234/v1` | OpenAI-compatible endpoint |
 | `TASKGENIE_API_KEY` | `lm-studio` | Bearer token (falls back to `OPENAI_API_KEY` for OpenAI's API or the `OPENAI_BASE_URL` endpoint only) |
-| `TASKGENIE_MODEL` | (auto-detect) | Model name (empty = first model at endpoint) |
+| `TASKGENIE_MODEL` | (auto-detect) | Model name (empty = the first the endpoint lists that isn't an embedding model; asked again when the server no longer has it) |
 | `TASKGENIE_CEO_MODEL` | (none) | Override model for CEO role |
 | `TASKGENIE_MANAGER_MODEL` | (none) | Override model for managers |
 | `TASKGENIE_WORKER_MODEL` | (none) | Override model for workers |

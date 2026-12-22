@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from openai import (
@@ -19,8 +19,11 @@ from openai import (
     APITimeoutError,
     AsyncOpenAI,
     BadRequestError,
+    ConflictError,
     InternalServerError,
+    NotFoundError,
     RateLimitError,
+    Timeout,
     UnprocessableEntityError,
 )
 
@@ -57,6 +60,47 @@ def _transport_errors() -> tuple[type[BaseException], ...]:
     return tuple(found)
 
 
+# How much of a server's error is shown (logs, the UI, an agent's error
+# result): a plain-text body can be a whole web page.
+_ERROR_SHOWN_CHARS = 600
+# Where servers put an error's words. Only these: a FastAPI server's 422
+# carries the refused request too (`input`), and the agent's own history
+# mustn't be read as the server's reason.
+_ERROR_KEYS = ("error", "message", "detail", "msg", "type", "code")
+
+
+def _body_words(body: Any) -> list[str]:
+    """What an error's body says: `{"error": "text"}` (LM Studio),
+    `{"detail": ...}` (FastAPI servers), plain text, or the usual
+    `{"message", "type", "code"}` (the SDK has unwrapped its `error`)."""
+    if isinstance(body, str):
+        return [body.strip()]
+    if isinstance(body, list):
+        return [words for item in body for words in _body_words(item)]
+    if isinstance(body, dict):
+        return [words for key in _ERROR_KEYS for words in _body_words(body.get(key))]
+    return []
+
+
+def error_text(exc: BaseException) -> str:
+    """All a server's error says, to tell what kind it is. str(exc) has the
+    body's words only when they're at `error.message`: every other shape is
+    just "Error code: 400" there."""
+    text = str(exc)
+    for words in _body_words([getattr(exc, a, None) for a in ("body", "code")]):
+        if words not in text:
+            text = f"{text} - {words}"
+    return text
+
+
+def _tell_all(exc: APIError) -> None:
+    """Make str(exc) say what the server said, for whoever shows it."""
+    text = error_text(exc)
+    if len(text) > _ERROR_SHOWN_CHARS:
+        text = text[:_ERROR_SHOWN_CHARS] + "..."
+    exc.args = (text,)
+
+
 class _ServerStreamError(Exception):
     """A server error sent inside a stream (`data: {"error": {...}}`: vLLM,
     OpenRouter, LiteLLM): the SDK raises a bare APIError for it."""
@@ -79,14 +123,38 @@ _TRANSIENT: tuple[type[BaseException], ...] = (
     InternalServerError,
     RateLimitError,
     _ServerStreamError,
+    ConflictError,  # (409: "lock timeout"; the SDK's own retries had it too)
     *_transport_errors(),
 )
 
 
-def _transient_in_stream(exc: APIError) -> bool:
+def _fills_the_window(request: dict[str, Any]) -> bool:
+    """Whether a "Context size has been exceeded." sent as a server error
+    (llama.cpp) is about this request. Its slots can share one context: full,
+    every request in it fails, the small ones too -- those go through once
+    the others are done; one that takes half of it has to shrink."""
+    size = count_tokens(request["messages"]) + count_tool_tokens(request.get("tools"))
+    return size >= CONFIG.ctx_window_tokens // 2
+
+
+def _transient(exc: BaseException, request: dict[str, Any] | None = None) -> bool:
+    """Whether trying again may help. (408: the server's own timeout, which
+    has no class of its own.)"""
+    if (
+        request is not None
+        and isinstance(exc, InternalServerError)
+        and is_context_length_error(exc)
+    ):
+        return not _fills_the_window(request)
+    return isinstance(exc, _TRANSIENT) or getattr(exc, "status_code", None) == 408
+
+
+def _transient_in_stream(exc: APIError, request: dict[str, Any] | None = None) -> bool:
     """Whether a bare APIError raised mid-stream is the server's passing
     trouble (a 5xx or 429 code, or such a type) -- not a refusal."""
-    if isinstance(exc, APIStatusError) or is_context_length_error(exc):
+    if isinstance(exc, APIStatusError) or _says_no_pictures(exc):
+        return False
+    if is_context_length_error(exc) and (request is None or _fills_the_window(request)):
         return False
     body = exc.body if isinstance(exc.body, dict) else {}
     code = getattr(exc, "code", None) or body.get("code")
@@ -113,7 +181,7 @@ def _rate_limited_in_stream(exc: APIError) -> bool:
 def _too_large(exc: BaseException) -> bool:
     """A 429 no wait cures: the request alone is over the per-minute limit
     (OpenAI: "Request too large ... must be reduced")."""
-    text = str(exc).lower()
+    text = error_text(exc).lower()
     return "request too large" in text or "must be reduced" in text
 
 
@@ -136,11 +204,12 @@ _CTX_LIMIT_RE = re.compile(
     r"(?:"
     r"context[_ ]length[_ ]exceeded"
     r"|maximum (?:context|input) (?:length|window)"
-    r"|context (?:window|length)[^.]{0,40}(?:exceed|too (?:long|large|many))"
+    r"|context (?:window|length|size)[^.]{0,40}(?:exceed|too (?:long|large|many))"
     r"|exceeds? (?:the )?(?:maximum |max |available )?(?:context|input)"
     r"|exceed_context_size"  # llama.cpp server's error type
     r"|longer than the maximum model length"  # vLLM's
     r"|greater than the context (?:length|size|window)"  # LM Studio
+    r"|context length of only \d+ tokens"  # LM Studio
     r"|too many (?:input |prompt )?tokens"
     r"|(?:input|prompt) is too long"
     r")",
@@ -156,7 +225,7 @@ _NOT_SUPPORTED = ("not support", "unsupported", "only supported", "mmproj", "no 
 def _says_no_pictures(exc: BaseException) -> bool:
     """A refusal that says the model takes no pictures at all ("image input
     is not supported", "no mmproj loaded"): not just a 400."""
-    text = str(exc).lower()
+    text = error_text(exc).lower()
     return any(w in text for w in _PICTURE_WORDS) and any(
         w in text for w in _NOT_SUPPORTED
     )
@@ -175,9 +244,14 @@ def _picture_limit(exc: BaseException) -> int | None:
     """How many pictures a request may carry, if the refusal says (one that
     doesn't may be about one unreadable picture: learned as a limit, it
     left every agent one picture for good)."""
-    m = _PICTURE_LIMIT_RE.search(str(exc))
+    m = _PICTURE_LIMIT_RE.search(error_text(exc))
     return int(m.group(1) or m.group(2)) if m else None
 
+
+# Reaching the server takes a moment or fails: with the request timeout (made
+# for a slow reply) on the connection too, a machine that's off or asleep held
+# a slot for ten minutes before anyone was told.
+_CONNECT_TIMEOUT_SECONDS = 10.0
 
 # A call the server keeps answering with an error while others go through
 # stops after this many.
@@ -190,7 +264,7 @@ _MAX_TROUBLES = 4
 
 def _out_of_quota(exc: BaseException) -> bool:
     """A 429 that waiting doesn't cure: the account is out of quota."""
-    text = str(exc).lower()
+    text = error_text(exc).lower()
     return isinstance(exc, RateLimitError) and (
         "insufficient_quota" in text or "exceeded your current quota" in text
     )
@@ -224,7 +298,7 @@ def _room_for_reply(exc: BaseException) -> int | None:
     """From a refusal for prompt + max_tokens over the window: the tokens
     the reply can have (None if it doesn't say)."""
     for pattern in _REQUESTED_RES:
-        m = pattern.search(str(exc))
+        m = pattern.search(error_text(exc))
         if m is not None:
             return int(m.group(1)) - int(m.group(2)) - 16
     return None
@@ -233,7 +307,7 @@ def _room_for_reply(exc: BaseException) -> int | None:
 def _refuses_temperature(exc: BaseException) -> bool:
     """A model that takes no temperature (OpenAI's reasoning models: "only
     the default (1) value is supported")."""
-    text = str(exc).lower()
+    text = error_text(exc).lower()
     return "temperature" in text and any(
         w in text
         for w in ("unsupported", "not support", "only the default", "does not support")
@@ -242,14 +316,25 @@ def _refuses_temperature(exc: BaseException) -> bool:
 
 def _refuses_pictures(exc: BaseException) -> bool:
     """Whether a refused request could be refused for its picture: any
-    400 / 422 but a context overflow, or a server error saying it doesn't
+    400 / 422 but a context overflow, a refusal inside a stream that speaks
+    of pictures (it has no status), or a server error saying it doesn't
     support images (other server errors stay retryable: an image encoder
     out of memory for a while, say)."""
     if isinstance(exc, (BadRequestError, UnprocessableEntityError)):
         return not is_context_length_error(exc)
     if isinstance(exc, APIStatusError):
         return _says_no_pictures(exc)
+    if type(exc) is APIError:  # (what the SDK raises for one in a stream)
+        text = error_text(exc).lower()
+        return any(w in text for w in _PICTURE_WORDS) and not is_context_length_error(
+            exc
+        )
     return False
+
+
+def _model_gone(exc: APIStatusError) -> bool:
+    """The server doesn't have the model the request named (any more)."""
+    return isinstance(exc, NotFoundError) or "model_not_found" in error_text(exc)
 
 
 def is_context_length_error(exc: Exception) -> bool:
@@ -260,29 +345,10 @@ def is_context_length_error(exc: Exception) -> bool:
 
     Used by the agent loop (force-compact and retry) and the Archivist
     (retry the summary request with per-message excerpts)."""
-    code = getattr(exc, "code", "")
-    if isinstance(code, str) and code == "context_length_exceeded":
-        return True
-    body = getattr(exc, "body", None)
-    if isinstance(body, dict):
-        err = body.get("error", {})
-        if isinstance(err, dict):
-            # OpenAI shape: error.code == "context_length_exceeded"; the
-            # llama.cpp server's: error.type == "exceed_context_size_error".
-            if err.get("code") == "context_length_exceeded":
-                return True
-            if err.get("type") == "exceed_context_size_error":
-                return True
-            # Anthropic shape: error.type == "invalid_request_error" with a
-            # message about prompt length. Pair the type-check with a
-            # regex match on the message so we don't false-positive on
-            # other invalid_request_error variants (bad model, malformed
-            # tool args, etc.).
-            if err.get("type") == "invalid_request_error":
-                msg = err.get("message", "")
-                if isinstance(msg, str) and _CTX_LIMIT_RE.search(msg):
-                    return True
-    return bool(_CTX_LIMIT_RE.search(str(exc)))
+    # (The words, wherever the server puts them, with its type and code:
+    # OpenAI's code is "context_length_exceeded", the llama.cpp server's
+    # type "exceed_context_size_error"; Anthropic's only the message.)
+    return bool(_CTX_LIMIT_RE.search(error_text(exc)))
 
 
 def coalesce_user_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -593,9 +659,10 @@ class _Endpoint:
             self.down_since = None
             self._failures = 0
             self._prober = None
+            if was_down:
+                self._show_outage(None)
         if was_down:
             logger.warning("the model server is answering again")
-            self._scheduler.set_outage(None)
 
     def answering(self, caller: object) -> None:
         """`caller`'s stream has started: the server is back -- for every
@@ -608,9 +675,10 @@ class _Endpoint:
             self.down_since = None
             if self._prober is caller:
                 self._prober = None
+            if was_down:
+                self._show_outage(None)
         if was_down:
             logger.warning("the model server is answering again")
-            self._scheduler.set_outage(None)
 
     def failed(self, caller: object, error: BaseException) -> None:
         with self._lock:
@@ -632,8 +700,14 @@ class _Endpoint:
                 "error": f"{type(error).__name__}: {error}"[:300],
                 "failures": self._failures,
             }
+            self._show_outage(info)
         if started:
             logger.warning("the model server isn't answering: %s", info["error"])
+
+    def _show_outage(self, info: dict[str, Any] | None) -> None:
+        """Tell the queue (the UI's banner). With the lock held: two threads
+        that set it after letting go could do so the wrong way round, and
+        leave the banner up, or down, until the next outage."""
         self._scheduler.set_outage(info)
 
     def release(self, caller: object) -> None:
@@ -670,6 +744,7 @@ class LMStudioClient:
             asyncio.AbstractEventLoop, asyncio.Task[AsyncOpenAI]
         ] = weakref.WeakKeyDictionary()
         self._model: str | None = CONFIG.model or None
+        self._detected = False  # `_model` is what the server listed
         self.scheduler = SlotScheduler(
             CONFIG.max_concurrent_llm,
             reserved=CONFIG.reserved_priority_slots,
@@ -680,6 +755,9 @@ class LMStudioClient:
         # (`stream_options.include_usage`). Flipped off the first time a
         # server rejects the option.
         self._stream_usage = True
+        # Whether this server ends its streamed replies with a finish_reason
+        # (seen once): then one without was cut off on the way.
+        self._says_finish = False
         # Pictures (see chat()): models that don't take them, and pictures
         # a server couldn't read though its model takes others (by
         # images.picture_key) -- from then on left out of requests, the
@@ -721,7 +799,10 @@ class LMStudioClient:
             base_url=CONFIG.base_url,
             api_key=CONFIG.api_key,
             max_retries=0,
-            timeout=CONFIG.request_timeout_seconds,
+            timeout=Timeout(
+                CONFIG.request_timeout_seconds,
+                connect=min(_CONNECT_TIMEOUT_SECONDS, CONFIG.request_timeout_seconds),
+            ),
         )
 
     async def close_loop_client(self) -> None:
@@ -740,26 +821,36 @@ class LMStudioClient:
         isn't an embedding model). Asking the server waits out an outage
         like a request does (TASKGENIE_LLM_RETRY_SECONDS): the first task
         may start while the server is still loading."""
-        if self._model:
-            return self._model
         deadline = time.monotonic() + CONFIG.llm_retry_seconds
         wait = 2.0
-        while True:
+        caller = object()
+        # (Read once: another thread may clear it, see `chat`.)
+        while not (model := self._model):
             try:
                 models = await (await self._loop_client()).models.list()
-                break
-            except _TRANSIENT as e:
+            except Exception as e:
+                if isinstance(e, APIError):
+                    _tell_all(e)
+                if not _transient(e):
+                    raise
+                # An outage like any other: the UI says so (it only showed
+                # agents "thinking", for as long as this waited).
+                if not isinstance(e, RateLimitError):
+                    self.endpoint.failed(caller, e)
                 if time.monotonic() + wait > deadline:
                     raise
                 logger.warning("listing the server's models failed: %s; retrying", e)
                 await asyncio.sleep(wait)
                 wait = min(wait * 2, 30.0)
-        ids = [m.id for m in models.data]
-        if not ids:
-            raise RuntimeError(f"No models loaded at {CONFIG.base_url}")
-        self._model = next((i for i in ids if "embed" not in i.lower()), ids[0])
-        logger.info(f"Auto-detected model: {self._model}")
-        return self._model
+                continue
+            self.endpoint.succeeded(caller)
+            ids = [m.id for m in models.data]
+            if not ids:
+                raise RuntimeError(f"No models loaded at {CONFIG.base_url}")
+            self._model = next((i for i in ids if "embed" not in i.lower()), ids[0])
+            self._detected = True
+            logger.info(f"Auto-detected model: {self._model}")
+        return model
 
     async def chat(
         self,
@@ -773,6 +864,52 @@ class LMStudioClient:
         on_delta: DeltaCallback | None = None,
         conversation: str | None = None,
     ) -> dict[str, Any]:
+        """A chat request, with the retries it may need: `_chat` (transient
+        errors), `_chat_with_pictures`, and here, a model found by asking the
+        server that it has no more (another was loaded since): the one it
+        lists now, once."""
+        seq = self.scheduler.new_seq()
+
+        async def send(model: str) -> dict[str, Any]:
+            return await self._chat_with_pictures(
+                model,
+                messages,
+                tools,
+                lane=lane,
+                agent_id=agent_id,
+                label=label,
+                on_delta=on_delta,
+                conversation=conversation,
+                seq=seq,  # a retry keeps its place in line
+            )
+
+        model = model_override or await self.model_name()
+        try:
+            return await send(model)
+        except APIStatusError as e:
+            if model_override or not self._detected or not _model_gone(e):
+                raise
+            if self._model == model:  # (else another call has asked already)
+                self._model = None
+            now = await self.model_name()
+            if now == model:
+                raise
+            logger.warning("the server has no %s any more: using %s", model, now)
+            return await send(now)
+
+    async def _chat_with_pictures(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        *,
+        lane: Lane,
+        agent_id: str | None,
+        label: str,
+        on_delta: DeltaCallback | None,
+        conversation: str | None,
+        seq: int,
+    ) -> dict[str, Any]:
         """`_chat`, for a server that may not take pictures. A picture
         (view_image's) stays in an agent's history: if the server refused it,
         every later request of that agent would be refused. So a request
@@ -781,12 +918,10 @@ class LMStudioClient:
         model takes pictures at all (`no_pictures`: none are sent to it
         again) or couldn't read these (only they're left out from then on).
         Either way the agent's requests say a picture wasn't shown."""
-        model = model_override or await self.model_name()
         if has_pictures(messages):
             messages = without_pictures(messages, self._picture_note(model))
             if (limit := self._picture_limits.get(model)) is not None:
                 messages = keep_newest_pictures(messages, limit, PICTURE_EARLIER)
-        seq = self.scheduler.new_seq()
 
         async def send(msgs: list[dict[str, Any]]) -> dict[str, Any]:
             return await self._chat(
@@ -798,12 +933,12 @@ class LMStudioClient:
                 model_override=model,
                 on_delta=on_delta,
                 conversation=conversation,
-                seq=seq,  # a retry keeps its place in line
+                seq=seq,
             )
 
         try:
             result = await send(messages)
-        except APIStatusError as e:
+        except APIError as e:
             if not has_pictures(messages) or not _refuses_pictures(e):
                 raise
             logger.warning("the model server refused a request with a picture: %s", e)
@@ -815,8 +950,10 @@ class LMStudioClient:
                     result = await send(
                         keep_newest_pictures(messages, limit, PICTURE_EARLIER)
                     )
-                except APIStatusError:
-                    pass  # not (only) the number: on to the pictures themselves
+                except APIError as again:
+                    if isinstance(again, APIConnectionError):
+                        raise
+                    # Not (only) the number: on to the pictures themselves.
                 else:
                     self._picture_limits[model] = limit
                     return result
@@ -892,7 +1029,7 @@ class LMStudioClient:
                 conversation="picture-check",
                 max_tokens=16,
             )
-        except APIStatusError as e:
+        except APIError as e:
             # Only when it says so: any other refusal of the check (the
             # server's own trouble, a picture it found too small) can't
             # tell, and this verdict holds for the life of the process.
@@ -1081,9 +1218,7 @@ class LMStudioClient:
                             kwargs, on_delta, progress, answered
                         )
                     else:
-                        client = await self._loop_client()
-                        resp = await client.chat.completions.create(**kwargs)
-                        result = _parse_completion(resp)
+                        result = _parse_completion(await self._create(kwargs))
                 self.endpoint.succeeded(probe)
                 break
             except _EndpointDown:
@@ -1107,7 +1242,10 @@ class LMStudioClient:
                 # (OpenAI's reasoning models.) Without it, from now on.
                 self._no_temperature.add(model)
                 kwargs.pop("temperature")
-            except _TRANSIENT as e:
+            except Exception as e:
+                if not _transient(e, kwargs):
+                    self.endpoint.release(probe)
+                    raise
                 if pictures and _refuses_pictures(e):
                     # A server error about the picture: not the server
                     # being down (chat() goes again without it).
@@ -1170,6 +1308,19 @@ class LMStudioClient:
         result["queued_ms"] = queued * 1000.0
         return result
 
+    async def _create(self, request: dict[str, Any]) -> Any:
+        """The one call to the SDK's `create`. Untyped on purpose: a request
+        is built here as the JSON it is, for servers that take more fields
+        (and send more back) than the SDK's types know, and the reply is a
+        completion or a stream depending on it."""
+        client = await self._loop_client()
+        create: Callable[..., Awaitable[Any]] = client.chat.completions.create
+        try:
+            return await create(**request)
+        except APIError as e:
+            _tell_all(e)
+            raise
+
     async def _stream(
         self,
         kwargs: dict[str, Any],
@@ -1184,11 +1335,10 @@ class LMStudioClient:
         request = dict(kwargs, stream=True)
         if self._stream_usage:
             request["stream_options"] = {"include_usage": True}
-        client = await self._loop_client()
         try:
-            stream = await client.chat.completions.create(**request)
+            stream = await self._create(request)
         except BadRequestError as e:
-            text = str(e).lower()
+            text = error_text(e).lower()
             if "stream_options" not in request or (
                 "stream_options" not in text and "include_usage" not in text
             ):
@@ -1196,7 +1346,7 @@ class LMStudioClient:
             # This server doesn't take stream_options; stream without usage.
             self._stream_usage = False
             request.pop("stream_options")
-            stream = await client.chat.completions.create(**request)
+            stream = await self._create(request)
         try:
             async for chunk in stream:
                 if progress is not None and not progress:
@@ -1205,7 +1355,8 @@ class LMStudioClient:
                         on_first()
                 acc.feed(chunk)
         except APIError as e:
-            if not _transient_in_stream(e):
+            _tell_all(e)
+            if not _transient_in_stream(e, kwargs):
                 raise
             raise _ServerStreamError(
                 f"the server's error mid-stream: {e}",
@@ -1218,7 +1369,12 @@ class LMStudioClient:
                     await close()
                 except Exception:  # noqa: BLE001, S110 -- releasing the HTTP response is best-effort
                     pass
-        return acc.result()
+        if acc.finish_reason:
+            self._says_finish = True
+        # Said, not refused: an agent's turn copes with half a reply (it's
+        # asked to go on), and a server may have a reason not to say. Half a
+        # summary would replace a whole history (archivist.py checks this).
+        return dict(acc.result(), cut_short=self._says_finish and not acc.finish_reason)
 
 
 LLM = LMStudioClient()
