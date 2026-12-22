@@ -1390,24 +1390,6 @@ def _view_image_io(agent: Any, args: dict[str, Any]) -> str | ImageReply:
     )
 
 
-def _agent_read_workspace_paths(agent: Any) -> set[str]:
-    """Paths this agent has read from workspace this run, as a normalised
-    set. Source of truth is `agent.read_workspace_paths` (populated by
-    `_read_workspace` on SUCCESSFUL reads only -- failed reads do NOT
-    populate). This is a persistent set that survives Archivist
-    compaction.
-
-    Before round-three we also scanned `agent.messages` for read_workspace
-    tool_calls; that union false-positived on FAILED reads (the message
-    scan saw the tool_call but not whether the response was an ERROR),
-    spuriously warning on fresh files.
-    """
-    explicit = getattr(agent, "read_workspace_paths", None)
-    if explicit is None:
-        return set()
-    return {_normalize_workspace_path(p) for p in explicit}
-
-
 @_workspace_paths("path")
 async def _write_workspace(agent: Any, args: dict[str, Any]) -> str:
     def write(agent: Any, args: dict[str, Any]) -> tuple[str, Any, bool]:
@@ -1917,22 +1899,12 @@ async def _search_workspace(agent: Any, args: dict[str, Any]) -> str:
         return "ERROR: give a pattern to search for"
     flags = re.IGNORECASE if args.get("ignore_case") else 0
     regex = bool(args.get("regex"))
-    try:
-        rx = re.compile(pattern if regex else re.escape(pattern), flags)
-    except re.error as e:
-        return f"ERROR: bad regex ({e}): fix it, or search plain text (regex: false)"
-    if any("\n" in text for texts in _needed(rx.pattern, flags) for text in texts):
-        return (
-            "ERROR: the pattern has a line break, and lines are matched one at a "
-            "time: it can't be found. Search for one line of it, then `read_workspace` "
-            "around that line."
-        )
     limit = max(1, min(int(args.get("max_matches") or 50), _SEARCH_MAX_MATCHES))
     where = str(args.get("path") or "").strip().strip("/")
     return await _unless_paused(
         agent,
         "search",
-        lambda stopped: _search_io(base, where, rx, limit, stopped, regex),
+        lambda stopped: _search_io(base, where, pattern, flags, limit, stopped, regex),
     )
 
 
@@ -1969,52 +1941,11 @@ async def _unless_paused(
         over.set()  # (cancelled: the thread stops too)
 
 
-def _needed(pattern: str, flags: int) -> list[list[str]]:
-    """What every line `pattern` (a regex) matches has in it: one text of
-    each of these lists ([]: there's no telling)."""
-    # (Their names are made as they're imported, and pylint can't see them.)
-    # pylint: disable=no-member
-    from re import _constants as ops  # type: ignore[attr-defined]
-    from re import _parser  # type: ignore[attr-defined]
-
-    def needed(items: Any) -> list[list[str]]:
-        options: list[list[str]] = []
-        run = ""
-        for op, value in items:
-            if op is ops.LITERAL:
-                run += chr(value)
-                continue
-            if run:
-                options.append([run])
-                run = ""
-            if op is ops.SUBPATTERN and not value[1] and not value[2]:
-                options += needed(value[3])
-            elif op is ops.BRANCH:
-                each = [_rarest(needed(branch)) for branch in value[1]]
-                if all(each):
-                    options.append([text for one in each for text in one or []])
-            elif op in (ops.MAX_REPEAT, ops.MIN_REPEAT) and value[0] >= 1:
-                options += needed(value[2])
-        if run:
-            options.append([run])
-        return options
-
-    try:
-        return needed(_parser.parse(pattern, flags))
-    except (re.error, RecursionError):
-        return []
-
-
-def _rarest(options: list[list[str]]) -> list[str] | None:
-    """Of `_needed`'s lists, the one likely to rule out most: the longest."""
-    return max(options, key=lambda o: min(map(len, o)), default=None)
-
-
-def _may_match(rx: re.Pattern[str]) -> Callable[[bytes], bool]:
-    """Whether a file's bytes can have a line `rx` matches at all: most files
-    are ruled out by looking for a text it needs, at memory speed."""
-    fold = bool(rx.flags & re.IGNORECASE)
-    texts = _rarest(_needed(rx.pattern, rx.flags & re.IGNORECASE))
+def _may_match(needed: list[list[str]], fold: bool) -> Callable[[bytes], bool]:
+    """Whether a file's bytes can have a matching line at all: most files are
+    ruled out by looking for a text it needs (`matcher.needed`), at memory
+    speed. `fold`: whatever its case."""
+    texts = matcher.rarest(needed)
     # (U+FFFD stands for bytes that aren't UTF-8: not found as its own. And
     # beyond ASCII, upper and lower case aren't a matter of bytes.)
     if not texts or any("\ufffd" in t or (fold and not t.isascii()) for t in texts):
@@ -2048,15 +1979,16 @@ _Matches = tuple[int, list[str]]
 def _search_io(
     base: Path,
     where: str,
-    rx: re.Pattern[str],
+    pattern: str,
+    flags: int,
     limit: int,
     stopped: Callable[[], bool] = lambda: False,
     regex: bool = True,
 ) -> str:
-    """Search `where` for `rx`. A `regex` is matched in a process of its own,
-    fed from this thread (matcher.py: one can take forever, and stops all of
-    TaskGenie while it does); plain text in the threads that read the files."""
-    may = _may_match(rx)
+    """Search `where` for `pattern`. A `regex` is compiled and matched in a
+    process of its own, fed from this thread (matcher.py: either can take very
+    long, and stops all of TaskGenie while it does); plain text in the threads
+    that read the files."""
     skipped: list[tuple[str, str]] = []
     found: list[_Matches]
     at = ""
@@ -2065,7 +1997,9 @@ def _search_io(
         if stopped():
             raise wsindex.StoppedError
 
-    with matcher.Apart(rx, limit, check) as apart:
+    plain = re.compile(re.escape(pattern), flags)
+    needed, fold = [[pattern]], bool(flags & re.IGNORECASE)
+    with matcher.Apart(pattern, flags, limit, check) as apart:
 
         def match(files: list[tuple[str, bytes]]) -> list[_Matches | None]:
             nonlocal at
@@ -2074,7 +2008,7 @@ def _search_io(
             find = (
                 apart.find(each)
                 if regex
-                else (matcher.find(rx, limit, x) for x in each)
+                else (matcher.find(plain, limit, x) for x in each)
             )
             got: dict[str, tuple[int, list[str], int]] = {}
             for rel, _text in texts:
@@ -2095,6 +2029,15 @@ def _search_io(
             return (rel, data) if regex else match([(rel, data)])[0]
 
         try:
+            if regex:
+                needed, fold = apart.start()
+            if any("\n" in text for texts in needed for text in texts):
+                return (
+                    "ERROR: the pattern has a line break, and lines are matched one "
+                    "at a time: it can't be found. Search for one line of it, then "
+                    "`read_workspace` around that line."
+                )
+            may = _may_match(needed, fold)
             if where and _is_workspace_file(base, where):
                 one = _search_one(base, where, may, match)
                 if isinstance(one, str):
@@ -2113,7 +2056,16 @@ def _search_io(
                     then=match if regex else (lambda got: got),
                     skipped=skipped,
                 )
+        except matcher.BadPatternError as e:
+            return (
+                f"ERROR: bad regex ({e}): fix it, or search plain text (regex: false)"
+            )
         except matcher.TooCostlyError as e:
+            if not at:
+                return (
+                    f"ERROR: just reading this regex {e}: it's too big. Search for a "
+                    "shorter one, or a plain text the line has (regex: false)."
+                )
             return (
                 f"ERROR: the search {e} and was stopped, in {_shown_name(at)}: this "
                 "regex tries too many combinations. Drop a "
@@ -2129,7 +2081,7 @@ def _search_io(
         left = f"\nNot searched: {', '.join(some)}."
     if not found:
         return (
-            f"No matches for {rx.pattern!r}"
+            f"No matches for {pattern!r}"
             + (f" in {where}" if where else "")
             + f".{left}"
         )

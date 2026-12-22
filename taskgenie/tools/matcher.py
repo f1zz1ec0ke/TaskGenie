@@ -5,8 +5,8 @@ Python's `re` holds the interpreter's lock for as long as a match takes, and
 nothing can interrupt it: an agent's `.*addEventListener.*setTimeout` on one
 80 KB line of minified JavaScript stopped every session and the UI for 6 s
 (four times that for twice the line), and `(a+)+$` never ends. So a regex is
-matched by a child process (`Apart`: `python -I` on this file, standard
-library only), which can be killed -- the search was paused, or its agent
+compiled (one of 5,000 characters took 6 s) and matched by a child process
+(`Apart`: `python -I` on this file, standard library only), which can be killed -- the search was paused, or its agent
 stopped -- and which the kernel ends once it has worked too long
 (CPU_SECONDS). It gets files' contents over a pipe, runs in / with an empty
 environment, and opens no file. Plain text is matched in TaskGenie's own
@@ -51,6 +51,10 @@ class TooCostlyError(Exception):
     """The search "took too long", or too much memory."""
 
 
+class BadPatternError(Exception):
+    """Not a regex: what's wrong with it."""
+
+
 def find(rx: re.Pattern[str], limit: int, data: bytes) -> Found:
     """The lines of `data` that `rx` matches."""
     total = 0
@@ -79,15 +83,15 @@ def _clip(line: str, m: re.Match[str]) -> str:
 
 
 class Apart:
-    """`find` in a process of its own, started when it's first needed.
-    `check` is called while it works, and may raise to give up."""
+    """A regex, and `find` with it, in a process of its own. `check` is called
+    while it works, and may raise to give up."""
 
     def __init__(
-        self, rx: re.Pattern[str], limit: int, check: Callable[[], None]
+        self, pattern: str, flags: int, limit: int, check: Callable[[], None]
     ) -> None:
         self._ask = {
-            "pattern": rx.pattern,
-            "flags": rx.flags,
+            "pattern": pattern,
+            "flags": flags,
             "limit": limit,
             "seconds": CPU_SECONDS,
         }
@@ -109,50 +113,62 @@ class Apart:
                     pipe.close()
         proc.wait()
 
+    def start(self) -> tuple[list[list[str]], bool]:
+        """Start it and have it compile the regex. Returns what every line it
+        matches has in it (`needed`), and whether it ignores case."""
+        self._proc = subprocess.Popen(
+            [sys.executable, "-I", os.path.abspath(__file__)],
+            cwd="/",
+            env={},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        assert self._proc.stdin is not None
+        with contextlib.suppress(OSError):  # (fewer turns with it)
+            fcntl.fcntl(self._proc.stdin, fcntl.F_SETPIPE_SZ, _PIPE_BYTES)
+        with contextlib.suppress(BrokenPipeError):
+            self._proc.stdin.write(json.dumps(self._ask).encode() + b"\n")
+            self._proc.stdin.flush()
+        said = self._reply()
+        if "bad" in said:
+            raise BadPatternError(said["bad"])
+        return said["needed"], said["ignore_case"]
+
     def find(self, texts: list[bytes]) -> Iterator[Found]:
         """Each text's, as it's found (the one it's stuck in: the next)."""
-        if self._proc is None:
-            self._proc = subprocess.Popen(
-                [sys.executable, "-I", os.path.abspath(__file__)],
-                cwd="/",
-                env={},
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-            )
-            with contextlib.suppress(OSError):  # (fewer turns with it)
-                fcntl.fcntl(self._proc.stdin, fcntl.F_SETPIPE_SZ, _PIPE_BYTES)
-            head = json.dumps(self._ask).encode() + b"\n"
-        else:
-            head = b""
         proc = self._proc
-        assert proc.stdin is not None and proc.stdout is not None
+        assert proc is not None and proc.stdin is not None
         # (It reads them all before it matches, so this doesn't wait for a
         # match. If it has ended, its last words say why.)
         with contextlib.suppress(BrokenPipeError):
             sizes = (len(texts), *map(len, texts))
-            proc.stdin.write(head + b"".join(map(_NUMBER.pack, sizes)))
+            proc.stdin.write(b"".join(map(_NUMBER.pack, sizes)))
             for data in texts:
                 proc.stdin.write(data)
             proc.stdin.flush()
         for _ in texts:
-            reply = self._line(proc.stdout.fileno())
-            if not reply:
-                code = proc.wait()
-                if code == -signal.SIGXCPU:
-                    raise TooCostlyError(
-                        f"took too long (over {self._ask['seconds']} s of matching)"
-                    )
-                if code == -signal.SIGKILL:
-                    raise TooCostlyError("took too much memory")
-                raise RuntimeError(f"the search's process ended early ({code})")
-            found = json.loads(reply)
-            if found is None:
-                raise TooCostlyError(
-                    f"took too much memory (over {MEMORY_BYTES // 1024**2:,} MB)"
-                )
-            total, shown, lines = found
+            total, shown, lines = self._reply()
             yield total, [(n, text) for n, text in shown], lines
+
+    def _reply(self) -> Any:
+        """What it says next; TooCostlyError if it had to give up."""
+        proc = self._proc
+        assert proc is not None and proc.stdout is not None
+        line = self._line(proc.stdout.fileno())
+        if not line:
+            code = proc.wait()
+            if code == -signal.SIGXCPU:
+                raise TooCostlyError(f"took too long (over {self._ask['seconds']} s)")
+            if code == -signal.SIGKILL:
+                raise TooCostlyError("took too much memory")
+            raise RuntimeError(f"the search's process ended early ({code})")
+        said = json.loads(line)
+        if said is None:
+            raise TooCostlyError(
+                f"took too much memory (over {MEMORY_BYTES // 1024**2:,} MB)"
+            )
+        return said
 
     def _line(self, fd: int) -> bytes:
         """Its next line (b"" if it ended instead)."""
@@ -169,8 +185,50 @@ class Apart:
         return line
 
 
+def needed(pattern: str, flags: int) -> list[list[str]]:
+    """What every line `pattern` (a regex) matches has in it: one text of
+    each of these lists ([]: there's no telling)."""
+    # (Their names are made as they're imported, and pylint can't see them.)
+    # pylint: disable=no-member
+    from re import _constants as ops  # type: ignore[attr-defined]
+    from re import _parser  # type: ignore[attr-defined]
+
+    def in_all(items: Any) -> list[list[str]]:
+        options: list[list[str]] = []
+        run = ""
+        for op, value in items:
+            if op is ops.LITERAL:
+                run += chr(value)
+                continue
+            if run:
+                options.append([run])
+                run = ""
+            if op is ops.SUBPATTERN and not value[1] and not value[2]:
+                options += in_all(value[3])
+            elif op is ops.BRANCH:
+                each = [rarest(in_all(branch)) for branch in value[1]]
+                if all(each):
+                    options.append([text for one in each for text in one or []])
+            elif op in (ops.MAX_REPEAT, ops.MIN_REPEAT) and value[0] >= 1:
+                options += in_all(value[2])
+        if run:
+            options.append([run])
+        return options
+
+    try:
+        return in_all(_parser.parse(pattern, flags))
+    except (re.error, RecursionError):
+        return []
+
+
+def rarest(options: list[list[str]]) -> list[str] | None:
+    """Of `needed`'s lists, the one likely to rule out most: the longest."""
+    return max(options, key=lambda o: min(map(len, o)), default=None)
+
+
 def _serve() -> None:
-    """The child: some texts in, a line of JSON out for each."""
+    """The child: the regex in, what it needs out; then some texts in, a line
+    of JSON out for each."""
     stdin = sys.stdin.buffer
     ask: dict[str, Any] = json.loads(stdin.readline())
     seconds = float(ask["seconds"])
@@ -181,12 +239,23 @@ def _serve() -> None:
     # (And if the container is out of memory, this goes, not TaskGenie.)
     with contextlib.suppress(OSError), open("/proc/self/oom_score_adj", "w") as f:
         f.write("1000")
-    rx = re.compile(ask["pattern"], ask["flags"])
+    # (The kernel ends it, whether or not TaskGenie is still there.)
+    resource.setrlimit(resource.RLIMIT_CPU, (int(seconds), most))
+    try:
+        rx = re.compile(ask["pattern"], ask["flags"])
+        fold = rx.flags & re.IGNORECASE
+        said = {"needed": needed(rx.pattern, fold), "ignore_case": bool(fold)}
+    except (re.error, OverflowError) as e:
+        said = {"bad": str(e)}
+    except RecursionError:
+        said = {"bad": "it's nested too deeply"}
+    except MemoryError:
+        said = None
+    print(json.dumps(said), flush=True)
     while head := stdin.read(_NUMBER.size):
         count = _NUMBER.unpack(head)[0]
         sizes = [_NUMBER.unpack(stdin.read(_NUMBER.size))[0] for _ in range(count)]
         seconds += sum(sizes) / BYTES_PER_SECOND
-        # (The kernel ends it, whether or not TaskGenie is still there.)
         resource.setrlimit(resource.RLIMIT_CPU, (int(seconds), most))
         try:
             for data in [stdin.read(size) for size in sizes]:

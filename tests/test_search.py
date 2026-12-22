@@ -118,6 +118,42 @@ async def test_a_regex_that_takes_forever_ends_and_stops_nobody() -> None:
     print("[a_regex_that_takes_forever_ends_and_stops_nobody] OK")
 
 
+async def test_reading_a_regex_stops_nobody_either() -> None:
+    """A regex takes time before it's matched with anything: 5,000 characters
+    of these took 6 s to compile, in TaskGenie's own process. It's compiled
+    where it's matched, with the same limit; what's wrong with one, and what
+    it needs a line to have, comes from there."""
+    saved = matcher.CPU_SECONDS
+    costly = "[\u0100-\U0010ffff]" * 3000
+    try:
+        with _worker() as (dev, ws):
+            (ws / "a.txt").write_text("Fine line\nother\n", encoding="utf-8")
+            matcher.CPU_SECONDS = 1
+            with _longest_stall() as stall:
+                out = await _search(dev, costly, regex=True, ignore_case=True)
+            assert out.startswith("ERROR: just reading this regex took too long"), out
+            assert "regex: false" in out and stall[0] < 0.5, (out, stall)
+            assert not _matchers()
+            for bad, why in (
+                ("(a", "missing )"),
+                ("a{99999999999}", "too large"),
+                ("(" * 5000 + ")" * 5000, "nested"),
+            ):
+                out = await _search(dev, bad, regex=True)
+                assert out.startswith("ERROR: bad regex (") and why in out, (bad, out)
+            for text in ("Fine\nline", "(Fine)\\n(line)"):
+                out = await _search(dev, text, regex="(" in text)
+                assert "has a line break" in out, out
+            # Its own (?i) counts, and plain text is as it's written.
+            assert "a.txt:1: Fine" in await _search(dev, "(?i)fINE", regex=True)
+            assert "No matches for 'fINE'" in await _search(dev, "fINE", regex=True)
+            assert "a.txt:1: Fine" in await _search(dev, "fINE", ignore_case=True)
+            assert "No matches for 'F.ne'." in await _search(dev, "F.ne")
+    finally:
+        matcher.CPU_SECONDS = saved
+    print("[reading_a_regex_stops_nobody_either] OK")
+
+
 async def test_a_pause_ends_a_regex_and_it_has_nothing_of_ours() -> None:
     saved = work._PAUSE_GRACE_SECONDS
     work._PAUSE_GRACE_SECONDS = 0.2
@@ -252,6 +288,7 @@ async def test_a_line_break_cant_be_found() -> None:
 
 async def _async_tests() -> None:
     await test_a_regex_that_takes_forever_ends_and_stops_nobody()
+    await test_reading_a_regex_stops_nobody_either()
     await test_a_pause_ends_a_regex_and_it_has_nothing_of_ours()
     await test_it_says_what_it_didnt_look_into()
     await test_a_big_file_in_pieces()

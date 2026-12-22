@@ -32,7 +32,7 @@ def _never() -> bool:
 
 
 def _find(base: Path, pattern: str, where: str = "", flags: int = 0) -> str:
-    return work._search_io(base, where, re.compile(pattern, flags), 50, _never)
+    return work._search_io(base, where, pattern, flags, 50, _never)
 
 
 def test_a_search_reads_only_what_changed() -> None:
@@ -156,7 +156,7 @@ def test_searches_find_what_line_by_line_matching_does() -> None:
                 for name, text in texts.items()
                 if any(rx.search(line) for line in text.splitlines())
             }
-            out = work._search_io(base, "", rx, 300, _never)
+            out = work._search_io(base, "", pattern, flags, 300, _never)
             got = {line.split(":")[0] for line in out.splitlines()[1:]}
             assert got == want, (pattern, flags, got ^ want)
     print("[searches_find_what_line_by_line_matching_does] OK")
