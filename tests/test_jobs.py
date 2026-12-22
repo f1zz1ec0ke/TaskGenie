@@ -139,11 +139,13 @@ async def test_jobs_end_with_the_agents_run() -> None:
     port = _port()
     llm = ScriptLLM(
         {
-            "Dev": lambda n, _m: reply(
-                tc("a", "start_job", **_server(port)),
-            )
-            if n == 0
-            else reply(tc("b", "complete", report="done")),
+            "Dev": lambda n, _m: (
+                reply(
+                    tc("a", "start_job", **_server(port)),
+                )
+                if n == 0
+                else reply(tc("b", "complete", report="done"))
+            ),
         }
     )
     restore = _install(llm)

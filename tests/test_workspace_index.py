@@ -61,7 +61,9 @@ def test_a_search_reads_only_what_changed() -> None:
         ], out
         reads = wsindex.CONTENTS.reads
         assert reads == 304, reads
-        assert _find(base, "masskg", flags=re.I).startswith("4 matching line(s) in 3")
+        assert _find(base, "masskg", flags=re.IGNORECASE).startswith(
+            "4 matching line(s) in 3"
+        )
         assert "a/x.js:1" in _find(base, "massKg", "a")
         assert "b/deep" not in _find(base, "massKg", "a")
         assert wsindex.CONTENTS.reads == reads, "read again, unchanged"
@@ -147,7 +149,7 @@ def test_searches_find_what_line_by_line_matching_does() -> None:
         "[^z]+lvin", r"\bfob\b", "(?<=f)oo", "(60|61),449", "", "f(o)\\1",
     ]  # fmt: skip
     for pattern in patterns:
-        for flags in (0, re.I):
+        for flags in (0, re.IGNORECASE):
             rx = re.compile(pattern, flags)
             want = {
                 name

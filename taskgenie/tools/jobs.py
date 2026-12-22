@@ -507,7 +507,9 @@ async def _start_job(agent: Any, args: dict[str, Any]) -> str:
         versions = getattr(getattr(agent, "org", None), "versions", None)
         if versions is not None:
             job.code_run = versions.code_started(agent, code)
-        job.proc = subprocess.Popen(  # (the runner's client, as a snippet's)
+        # (The runner's client, as a snippet's. Not in a thread: cancelled while
+        # it started there, nobody would hold the process, to stop it.)
+        job.proc = subprocess.Popen(  # noqa: ASYNC220
             full,
             cwd="/",
             env=env,

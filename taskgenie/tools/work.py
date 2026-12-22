@@ -2443,11 +2443,12 @@ def release_files(base: Path) -> bool:
 
 # Already compressed: stored in a zip as they are (deflating them again is
 # slow -- a release of audio or video is gigabytes -- and saves nothing).
-_STORED_EXTS = frozenset(
-    ".zip .gz .tgz .bz2 .xz .zst .7z .rar .jar .whl .apk .png .jpg .jpeg .gif "
-    ".webp .avif .heic .mp3 .m4a .aac .ogg .opus .flac .mp4 .m4v .mov .mkv "
-    ".webm .avi .woff .woff2 .pdf .docx .xlsx .pptx".split()
-)
+_STORED_EXTS = frozenset({
+    ".zip", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".7z", ".rar", ".jar", ".whl",
+    ".apk", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".heic", ".mp3",
+    ".m4a", ".aac", ".ogg", ".opus", ".flac", ".mp4", ".m4v", ".mov", ".mkv",
+    ".webm", ".avi", ".woff", ".woff2", ".pdf", ".docx", ".xlsx", ".pptx",
+})  # fmt: skip
 
 
 def zip_workspace(
@@ -3271,8 +3272,8 @@ register_builtin_work_tools()
 
 # Background jobs (start_job ...): register themselves; they build on this
 # module, so they're imported last.
-from taskgenie.tools import jobs as _jobs  # noqa: E402,F401
+from taskgenie.tools import jobs as _jobs  # noqa: F401
 
 # The scan and contents search_workspace / list_workspace share (it builds on
 # this module too).
-from taskgenie.tools import wsindex  # noqa: E402
+from taskgenie.tools import wsindex
