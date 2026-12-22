@@ -55,7 +55,7 @@ from taskgenie.live import LIVE
 from taskgenie.llm import LLM
 from taskgenie.narrator import StoryNarrator
 from taskgenie.org import CURRENT_ORG, Org
-from taskgenie.prompts import CEO_ROLE_PROMPT
+from taskgenie.prompts import CEO_ROLE_PROMPT, RESUMED_NOTE
 from taskgenie.result import RunResult
 from taskgenie.session import Session, clean_name, encode_text
 from taskgenie.tools import jobs
@@ -582,9 +582,6 @@ def plan_resume(session: Session) -> ResumePlan:
 
 
 # -- pausing in place -------------------------------------------------------------------
-
-# What an agent that was between turns at the pause is told when it goes on.
-RESUMED_NOTE = "Continue. (The session was paused, and has resumed where you were.)"
 
 
 def paused_runs(org: Org, ceo: Agent) -> dict[str, dict[str, Any]] | None:

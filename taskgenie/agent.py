@@ -21,8 +21,10 @@ from taskgenie.config import CONFIG
 from taskgenie.context import (
     count_tokens,
     dump_large_tool_result,
+    dumped_part_bytes,
     should_compact,
     tool_output_limit_bytes,
+    tool_result_room,
 )
 from taskgenie.events import BUS, Event
 from taskgenie.images import ImageReply
@@ -1107,6 +1109,8 @@ class Agent:
                     in_context=None if force else self._compaction_chat,
                     facts=self._compaction_facts(),
                     outcome=outcome_info,
+                    # Only after an overflow: big recent results go to scratch.
+                    spill_dir=self.scratch_dir if force else None,
                 )
                 end_payload["by"] = outcome_info.get("by", mode)
             except CompactionSkipped as e:
@@ -1140,8 +1144,10 @@ class Agent:
             # enough: a summary as long as what it replaced would burn an
             # LLM call and lose the verbatim originals for no context
             # gained. Keep the original history and treat it as skipped.
+            # (As many messages is fine: big results may only have gone to
+            # scratch, in an agent's first turn.)
             new_tokens = count_tokens(new_messages)
-            if len(new_messages) >= before or new_tokens >= before_tokens:
+            if new_tokens >= before_tokens:
                 self._compaction_floor = len(self.messages)
                 end_payload.update(
                     success=False,
@@ -2854,15 +2860,12 @@ class Agent:
     ) -> None:
         """A tool's result into the history as its call's reply (a big one
         dumped to scratch, with a pointer), and on the bus."""
+        picture = None
         if isinstance(result, ImageReply):
-            # A picture (view_image): the reply's own content, so the model
-            # sees it as the call's result. Only its text goes on the bus
-            # (never the picture).
-            self.messages.append(
-                {"role": "tool", "tool_call_id": call_id, "content": result.content()}
-            )
-            self._emit("tool_result", tool=name, result=result.text)
-            return
+            # A picture (view_image, an MCP tool): in the reply's own content,
+            # so the model sees it as the call's result. Only its text goes on
+            # the bus (never the picture), and to scratch if it's long.
+            picture, result = result.url, result.text
         result_str = (
             result
             if isinstance(result, str)
@@ -2871,22 +2874,32 @@ class Agent:
             else json.dumps(result, ensure_ascii=False, default=str)
         )
         self._note_file_written(name, args, result_str)
-        # If the result is bigger than the dump threshold, persist it to
+        # If the result is bigger than the dump threshold, or than the room
+        # left in the window (after this turn's earlier results), persist it to
         # scratch and replace the in-memory message with a pointer. Stops a
         # single fat read_workspace/exec_code output from dominating the
         # context window. The full text remains retrievable via read_file.
         # In a thread when it writes files: a big result is split into many,
         # which would stall the session's loop.
-        limit = tool_output_limit_bytes()
+        limit = min(
+            tool_output_limit_bytes(),
+            tool_result_room(self.messages, self.tools, self._known_prompt_tokens()),
+        )
         dump_args = (result_str, self.scratch_dir, turn, call_id, name, limit)
         if len(result_str) > limit:
             stored_content, dumped_paths = await asyncio.to_thread(
-                dump_large_tool_result, *dump_args
+                dump_large_tool_result, *dump_args, part_bytes=dumped_part_bytes()
             )
         else:
             stored_content, dumped_paths = dump_large_tool_result(*dump_args)
         self.messages.append(
-            {"role": "tool", "tool_call_id": call_id, "content": stored_content}
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": stored_content
+                if picture is None
+                else ImageReply(stored_content, picture).content(),
+            }
         )
         if dumped_paths:
             self._emit(

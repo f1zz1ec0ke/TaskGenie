@@ -117,15 +117,58 @@ def should_compact(
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
+# A result this long always stays inline: a pointer to it is hardly shorter,
+# and reading a dumped part back must not be dumped again.
+INLINE_BYTES = 2048
+
+# How full of the window a tool's result may leave the history (0..1): the
+# rest is for the reply, and for what the estimate misses.
+_RESULTS_FILL = 0.95
+
+
 def tool_output_limit_bytes() -> int:
     """Tool results longer than this are saved to scratch instead of kept
-    inline (dump_large_tool_result): TASKGENIE_DUMP_OVER_BYTES, but never
+    inline (dump_large_tool_result): TASKGENIE_DUMP_OVER_BYTES (at least
+    INLINE_BYTES; 0: no limit of its own), but never
     more than about a quarter of the context window. Servers often split
     their context across parallel slots, and one 60 KB file read in an
     8k-token conversation is an overflow compaction can't fix (the result
     sits in the recent messages it keeps whole)."""
-    window_share = int(CONFIG.ctx_window_tokens * 0.25 * CHARS_PER_TOKEN)
-    return min(CONFIG.dump_tool_output_above_bytes, max(8192, window_share))
+    window_share = max(8192, int(CONFIG.ctx_window_tokens * 0.25 * CHARS_PER_TOKEN))
+    if CONFIG.dump_tool_output_above_bytes == 0:
+        return window_share
+    return min(max(CONFIG.dump_tool_output_above_bytes, INLINE_BYTES), window_share)
+
+
+def tool_result_room(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+    known_tokens: int = 0,
+) -> int:
+    """How long a tool's result may be to still fit in the window with the
+    history as it is now (counted as `should_compact` counts it). A quarter
+    of the window each, six files read in one turn were half as much again
+    as the window: refused, and nothing could be compacted -- they were all
+    in the recent messages kept whole.
+
+    A turn's first result may go past the mark agents compact at. Those after
+    it stop one dumped part short of the mark: a batch stays among the recent
+    messages, which can't be compacted, for the next two turns, and a part of
+    what went to scratch must fit in each (`dumped_part_bytes`)."""
+    used = max(count_tokens(messages) + count_tool_tokens(tools), known_tokens)
+    room = (int(CONFIG.ctx_window_tokens * _RESULTS_FILL) - used) * CHARS_PER_TOKEN
+    if CONFIG.compact_at_pct and messages and messages[-1].get("role") == "tool":
+        mark = int(CONFIG.ctx_window_tokens * CONFIG.compact_at_pct)
+        room = min(room, (mark - used) * CHARS_PER_TOKEN - dumped_part_bytes())
+    return max(INLINE_BYTES, room)
+
+
+def dumped_part_bytes(window: int | None = None) -> int:
+    """How big the parts of a dumped result are: what fits between the mark
+    an agent compacts at and _RESULTS_FILL, so that a part read back always
+    fits (past the mark, it compacts first)."""
+    gap = (_RESULTS_FILL - CONFIG.compact_at_pct) * (window or CONFIG.ctx_window_tokens)
+    return min(tool_output_limit_bytes(), max(INLINE_BYTES, int(gap * CHARS_PER_TOKEN)))
 
 
 def dump_large_tool_result(
@@ -136,7 +179,11 @@ def dump_large_tool_result(
     tool_name: str,
     threshold_bytes: int,
     chunk_margin: int = 4096,
+    part_bytes: int | None = None,
 ) -> tuple[str, list[str] | None]:
+    """A result over `threshold_bytes`, saved to files of at most
+    `part_bytes` (default: the threshold) less a margin: what the history
+    gets instead, and the files. A shorter one as it is, and None."""
     if not result_str or len(result_str) <= threshold_bytes:
         return result_str, None
 
@@ -149,7 +196,8 @@ def dump_large_tool_result(
 
     # (The margin scaled to a small threshold: 4,096 left 1-byte parts --
     # 20,000 files for 20 KB.)
-    chunk_size = max(1024, threshold_bytes - min(chunk_margin, threshold_bytes // 4))
+    part = part_bytes or threshold_bytes
+    chunk_size = max(1024, part - min(chunk_margin, part // 4))
     chunks = [
         result_str[i : i + chunk_size] for i in range(0, len(result_str), chunk_size)
     ]

@@ -30,6 +30,8 @@ Lifecycle:
      would land in the about-to-be-summarised middle), and the most
      recent instruction (a later task assignment, user follow-up,
      answer, or unblock) if it would otherwise fall in the middle.
+     (After an overflow, the biggest tool results among the recent
+     messages may go to scratch: `_spill_recent`.)
   2. Ask for a summary (the agent, or the Archivist -- above). Length
      and format are the model's call (it's told the history's size and
      the window); the harness only rejects a summary that doesn't
@@ -46,16 +48,28 @@ messages unchanged. Caller is responsible for not retrying forever
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from taskgenie.config import CONFIG
-from taskgenie.context import count_tokens
+from taskgenie.context import (
+    INLINE_BYTES,
+    count_tokens,
+    dump_large_tool_result,
+    dumped_part_bytes,
+)
 from taskgenie.images import part_text
 from taskgenie.llm import LLM, is_context_length_error
-from taskgenie.prompts import HARNESS_NUDGES, MAIL_PREFIXES, UNFINISHED_PREFIX
+from taskgenie.prompts import (
+    HARNESS_NUDGES,
+    MAIL_PREFIXES,
+    RESUMED_NOTE,
+    UNFINISHED_PREFIX,
+)
 
 # Per-message cap used ONLY when the full transcript overflows the
 # archivist's context window (see compact_messages).
@@ -179,8 +193,8 @@ def _is_instruction(msg: dict[str, Any]) -> bool:
     """True for `user` messages that carry an instruction for the agent:
     task assignments, USER FOLLOW-UP / ANSWER / UNBLOCK, /reset notices.
 
-    Excludes the harness's own `user`-role filler: the no-tool-call nudge
-    and earlier archived summaries.
+    Excludes the harness's own `user`-role filler: the no-tool-call nudge,
+    the note after a pause and earlier archived summaries.
     """
     if msg.get("role") != "user":
         return False
@@ -190,7 +204,7 @@ def _is_instruction(msg: dict[str, Any]) -> bool:
     if content.startswith(ARCHIVED_SUMMARY_PREFIX):
         return False
     # Mail ("how's it going?") is conversation, not the task to keep.
-    if content.startswith((*MAIL_PREFIXES, UNFINISHED_PREFIX)):
+    if content.startswith((*MAIL_PREFIXES, UNFINISHED_PREFIX, RESUMED_NOTE)):
         return False
     return content not in HARNESS_NUDGES
 
@@ -455,6 +469,8 @@ async def _summary_in_context(
         # history -- the Archivist writes it instead.)
         if response.get("finish_reason") == "length":
             raise _NoSummary("the summary was cut off at the reply limit")
+        if response.get("cut_short"):
+            raise CompactionTransientFailure("the summary's stream was cut off")
         if summary and not response.get("tool_calls"):
             return summary
     raise _NoSummary("the agent called a tool or replied empty, twice")
@@ -543,7 +559,57 @@ async def _summary_by_archivist(
     if response.get("finish_reason") == "length":
         # Half a summary replacing the history loses the rest for good.
         raise CompactionTransientFailure("the Archivist's summary was cut off")
+    if response.get("cut_short"):
+        raise CompactionTransientFailure("the Archivist's stream was cut off")
     return summary
+
+
+def _spill_recent(
+    messages: list[dict[str, Any]], keep_recent: int, spill_dir: str
+) -> list[dict[str, Any]] | None:
+    """A copy of the history with the biggest tool results among its recent
+    messages in files in `spill_dir` instead (as dump_large_tool_result does
+    when a result arrives), until those messages take a third of the window
+    at most. None if there was nothing to do.
+
+    For an overflow: the recent messages are kept whole, so results that fill
+    the window by themselves left an agent nothing to compact, for good."""
+    start = max(1, len(messages) - _safe_recent_keep(messages, keep_recent))
+    # (The history that was refused may be under the configured window: the
+    # server's own can be smaller.)
+    window = min(CONFIG.ctx_window_tokens, count_tokens(messages))
+    names = {
+        tc.get("id"): str(tc.get("function", {}).get("name", ""))
+        for msg in messages[start:]
+        for tc in msg.get("tool_calls") or []
+    }
+    big = [
+        i
+        for i in range(start, len(messages))
+        if messages[i].get("role") == "tool"
+        and isinstance(messages[i].get("content"), str)
+        and len(messages[i]["content"]) > INLINE_BYTES
+    ]
+    out = list(messages)
+    spilled = False
+    for i in sorted(big, key=lambda i: -len(messages[i]["content"])):
+        if count_tokens(out[start:]) <= window // 3:
+            break
+        content, call_id = messages[i]["content"], str(messages[i].get("tool_call_id"))
+        # (Some servers' call ids start over each turn: a name of its own.)
+        digest = hashlib.sha1(content.encode("utf-8", "replace")).hexdigest()[:8]
+        pointer, _paths = dump_large_tool_result(
+            content,
+            spill_dir,
+            i,
+            f"{call_id}-{digest}",
+            names.get(call_id, "tool"),
+            INLINE_BYTES,
+            part_bytes=dumped_part_bytes(window),
+        )
+        out[i] = {**messages[i], "content": pointer}
+        spilled = True
+    return out if spilled else None
 
 
 async def compact_messages(
@@ -555,6 +621,7 @@ async def compact_messages(
     in_context: InContextChat | None = None,
     facts: str = "",
     outcome: dict[str, Any] | None = None,
+    spill_dir: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return a compacted copy of `messages`.
 
@@ -576,30 +643,48 @@ async def compact_messages(
     can route activity to the right target agent's display.
 
     `agent_id` only labels the Archivist's place in the model queue.
+
+    `spill_dir` (after an overflow) lets the biggest of the recent tool
+    results, otherwise kept whole, go to files there: see `_spill_recent`.
+    With nothing older to summarise, or no summary to be had, that's the
+    whole compaction (`outcome["by"]` is then "spill").
     """
     if keep_recent is None:
         keep_recent = CONFIG.compact_keep_recent
-    plan = _plan(messages, keep_recent)
-    by = "archivist"
-    summary: str | None = None
-    if in_context is not None:
-        try:
-            summary = await _summary_in_context(in_context, messages, plan)
-            by = "self"
-        except (_Overflow, _NoSummary):
-            # Too big for a request of its own, or it won't summarise:
-            # the Archivist writes it.
-            summary = None
-    if summary is None:
-        calls: list[dict[str, Any]] = []
-        if outcome is not None:
-            # The Archivist's calls, for the caller to count: they were in
-            # no stats, token count or budget (and each reads up to a whole
-            # window, uncached).
-            outcome["archivist_calls"] = calls
-        summary = await _summary_by_archivist(
-            target_name, messages, plan, agent_id, calls
+    spilled = None
+    if spill_dir is not None:
+        spilled = await asyncio.to_thread(
+            _spill_recent, messages, keep_recent, spill_dir
         )
+        messages = spilled or messages
+    try:
+        plan = _plan(messages, keep_recent)
+        by = "archivist"
+        summary: str | None = None
+        if in_context is not None:
+            try:
+                summary = await _summary_in_context(in_context, messages, plan)
+                by = "self"
+            except (_Overflow, _NoSummary):
+                # Too big for a request of its own, or it won't summarise:
+                # the Archivist writes it.
+                summary = None
+        if summary is None:
+            calls: list[dict[str, Any]] = []
+            if outcome is not None:
+                # The Archivist's calls, for the caller to count: they were in
+                # no stats, token count or budget (and each reads up to a whole
+                # window, uncached).
+                outcome["archivist_calls"] = calls
+            summary = await _summary_by_archivist(
+                target_name, messages, plan, agent_id, calls
+            )
+    except (CompactionSkipped, CompactionTransientFailure):
+        if spilled is None:
+            raise
+        by, compacted = "spill", spilled
+    else:
+        compacted = _splice(plan, summary, by=by, facts=facts)
     if outcome is not None:
         outcome["by"] = by
-    return _splice(plan, summary, by=by, facts=facts)
+    return compacted

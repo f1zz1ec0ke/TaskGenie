@@ -358,8 +358,8 @@ full list with comments. Key vars:
 | `TASKGENIE_PUBLIC_URL` | (none) | Where your phone reaches TaskGenie (comma-separated), for the pairing QR code: the address you published the port on (README: On your phone) |
 | `TASKGENIE_WEB_CERT` / `_KEY` | (none) | Serve over HTTPS |
 | `TASKGENIE_TEMPERATURE` | `0.1` | Sampling temperature for every model call (dropped for a model that refuses one) |
-| `TASKGENIE_COMPACT_KEEP_RECENT` | `3` | How many of an agent's latest turns a compaction keeps word for word |
-| `TASKGENIE_DUMP_OVER_BYTES` | `131072` | A tool's reply bigger than this goes to the agent's scratch, with a pointer in its history |
+| `TASKGENIE_COMPACT_KEEP_RECENT` | `3` | How many of an agent's latest messages a compaction keeps word for word (a tool's reply always with the turn that called it) |
+| `TASKGENIE_DUMP_OVER_BYTES` | `131072` | A tool's reply bigger than this goes to the agent's scratch, in parts, with a pointer in its history (at least 2048; `0` = no limit of its own). Whatever this says, so does one over a quarter of `TASKGENIE_CTX_WINDOW`, or over what's left of it |
 | `TASKGENIE_MCP_CONFIG` | `./mcp.json` | The MCP servers' configuration (compose mounts it at `/config/mcp.json`) |
 | `TASKGENIE_MCP_CALL_TIMEOUT` | `60` | Seconds an MCP tool call may take |
 | `TASKGENIE_TOKEN_COST_PER_MILLION` | `0` | Price per million tokens, for the cost line in `--stats` (0: not shown) |

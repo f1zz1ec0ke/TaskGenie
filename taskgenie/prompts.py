@@ -245,6 +245,11 @@ UNFINISHED_PREFIX = (
 # instruction (compaction keeps the latest instruction pinned).
 HARNESS_NUDGES = frozenset({NO_TOOL_CALL_NUDGE, CUT_OFF_NUDGE})
 
+# What an agent that was between turns at a pause is told when it goes on
+# after a restart (what changed in its tools may follow). Not an instruction
+# either: pinned as one, it took the real one's place.
+RESUMED_NOTE = "Continue. (The session was paused, and has resumed where you were.)"
+
 # Added when snippets can run a real browser (TASKGENIE_EXEC_BROWSER).
 WORKER_BROWSER_NOTE = """
 REAL BROWSER: Python Playwright with headless Chromium is installed. Test web \

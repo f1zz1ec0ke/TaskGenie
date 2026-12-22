@@ -31,7 +31,7 @@ from taskgenie.context import count_tokens
 from taskgenie.events import BUS
 from taskgenie.llm import _StreamAccumulator
 from taskgenie.org import current_org
-from taskgenie.prompts import worker_prompt
+from taskgenie.prompts import RESUMED_NOTE, worker_prompt
 from taskgenie.result import RunResult
 from tests.test_review_rt4 import _install
 
@@ -391,6 +391,35 @@ async def test_a_run_keeps_its_reasoning() -> None:
     print("[a_run_keeps_its_reasoning] OK")
 
 
+async def test_the_note_after_a_pause_isnt_the_instruction() -> None:
+    """An agent resumed after a pause and a restart is told "Continue": the
+    next compaction kept that word for word as its latest instruction, and
+    dropped the follow-up it was working on -- one an earlier compaction had
+    kept too."""
+    follow_up = "USER FOLLOW-UP: port it to Rust, and keep the Python tests."
+    tool_diff = "Your tools changed since: + workspace_diff"
+
+    async def itself(_messages: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"content": "(summary)", "tool_calls": []}
+
+    async def compacted(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return await archivist_module.compact_messages(
+            "W", messages, 3, in_context=itself
+        )
+
+    for note in (RESUMED_NOTE, f"{RESUMED_NOTE}\n\n{tool_diff}"):
+        resumed = {"role": "user", "content": note}
+        steps = _worker(6).messages
+        asked = [*steps, {"role": "user", "content": follow_up}, *steps[2:]]
+        once = await compacted([*asked, resumed, *steps[2:]])
+        assert once[2]["content"].endswith(PINNED_INSTRUCTION_MARKER + follow_up), once[
+            2
+        ]
+        again = await compacted([*once, resumed, *steps[2:]])
+        assert again[2]["content"].endswith(PINNED_INSTRUCTION_MARKER + follow_up)
+    print("[the_note_after_a_pause_isnt_the_instruction] OK")
+
+
 def _drain(queue: asyncio.Queue) -> list[Any]:
     out = []
     while not queue.empty():
@@ -407,6 +436,7 @@ async def _async_tests() -> None:
     await test_the_fact_sheet()
     await test_files_written_are_recorded()
     await test_a_run_keeps_its_reasoning()
+    await test_the_note_after_a_pause_isnt_the_instruction()
 
 
 def main() -> int:
