@@ -14,7 +14,7 @@ import sys
 from typing import Any
 
 from taskgenie.agent import Agent, _fit_args, _load_arguments, _object_arguments
-from taskgenie.archivist import _is_instruction
+from taskgenie.archivist import is_instruction
 from taskgenie.check import classify
 from taskgenie.events import BUS
 from taskgenie.org import Org, current_org
@@ -81,7 +81,7 @@ async def test_ending_in_prose_reads_the_mail_first() -> None:
             told, mail = messages[-2]["content"], messages[-1]["content"]
             assert "New messages arrived" in told and "CEO" in told, told
             # (Not the task a compaction keeps word for word.)
-            assert not _is_instruction(messages[-2])
+            assert not is_instruction(messages[-2])
             assert "Also rename the folder" in mail
             return reply(tc("c", "complete", report="Renamed too."))
         raise AssertionError("one turn too many")

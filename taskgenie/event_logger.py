@@ -25,9 +25,8 @@ logger = logging.getLogger(__name__)
 # scratch by `dump_large_tool_result`, but `tool_call.args` (the original
 # arguments -- a DICT) and very long narrations would otherwise blow the
 # file size up to MBs per session, especially now that max_turns_per_agent
-# defaults to 1000. Round-three confirmed the previous shallow truncator
-# missed the largest realistic offender (write_workspace's content arg
-# nested inside the args dict).
+# defaults to 1000. Nested values count too: the largest is write_workspace's
+# content, inside the args.
 _MAX_EVENT_FIELD_CHARS = 16 * 1024
 # The CEO's report is the deliverable, and replays (and a resumed session's
 # web view) show it from this log: keep it whole, within reason. One per

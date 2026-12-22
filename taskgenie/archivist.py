@@ -211,7 +211,7 @@ def _safe_recent_keep(messages: list[dict[str, Any]], keep_recent: int) -> int:
     return keep_recent
 
 
-def _is_instruction(msg: dict[str, Any]) -> bool:
+def is_instruction(msg: dict[str, Any]) -> bool:
     """True for `user` messages that carry an instruction for the agent:
     task assignments, USER FOLLOW-UP / ANSWER / UNBLOCK, /reset notices.
 
@@ -242,7 +242,7 @@ def _latest_instruction(middle: list[dict[str, Any]]) -> str | None:
     would summarise away what the first one preserved.
     """
     for msg in reversed(middle):
-        if _is_instruction(msg):
+        if is_instruction(msg):
             return str(msg["content"])
         content = msg.get("content")
         if (
@@ -353,7 +353,7 @@ def _plan(messages: list[dict[str, Any]], keep_recent: int) -> _Plan:
     # user's actual request. Pin it verbatim alongside the summary. (A
     # user message carries no tool_call_ids, so moving it is safe.)
     pinned_text = (
-        None if any(_is_instruction(m) for m in recent) else _latest_instruction(middle)
+        None if any(is_instruction(m) for m in recent) else _latest_instruction(middle)
     )
     return _Plan(
         system_msg,

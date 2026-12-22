@@ -708,7 +708,6 @@ class SessionRunner:
         # The session's stats, fed the log's new rows each turn (_stats).
         self._stats_acc: stats_module.StatsAccumulator | None = None
         self.options = options
-        self.last_report = ""
         # Where its log was when this run began (_ceo_replies).
         self._log_start = 0
         # Ending (see _close). What its cancelling leaves isn't where a
@@ -1099,7 +1098,6 @@ class SessionRunner:
         """Record a finished turn. Returns an exit code when the run should
         end here (headless / --json), else None to continue to follow-ups."""
         report = result.report or ""
-        self.last_report = report
         self.session.mark_done(report)
         readme: Path | None = None
         try:
@@ -2048,6 +2046,9 @@ class SessionManager:
             # (A Stop ends the watch: what it cancels isn't "settled".)
             return not org.holding or active._cancel_requested or active.closing
 
+        # (Those that just left the model's line hold in a moment: counted
+        # before, hundreds were "finishing a reply", and for 2 s.)
+        await asyncio.sleep(0.05)
         while not over():
             busy = [a for a in list(org.agents.values()) if not a.settled()]
             finishing = sum(1 for a in busy if a.at_model)

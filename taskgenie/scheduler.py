@@ -150,9 +150,6 @@ class SlotScheduler:
         # The model server not answering ({since, error, failures}), set by
         # the LLM client; shown with the queue.
         self.outage: dict[str, Any] | None = None
-        # Lifetime totals, for the stats panel and tests.
-        self.granted_total = 0
-        self.wait_seconds_total = 0.0
 
     # -- state -------------------------------------------------------------
 
@@ -311,8 +308,6 @@ class SlotScheduler:
         )
         ticket.granted_at = time.perf_counter()
         self._running.add(ticket)
-        self.granted_total += 1
-        self.wait_seconds_total += ticket.granted_at - ticket.enqueued_at
 
     def release(self, ticket: Ticket) -> None:
         with self._lock:

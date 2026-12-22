@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from taskgenie.agent import Agent
-from taskgenie.archivist import _is_instruction
+from taskgenie.archivist import is_instruction
 from taskgenie.events import BUS, Event
 from taskgenie.interaction import PromptBroker
 from taskgenie.org import current_org
@@ -417,11 +417,11 @@ async def test_firing_stops_a_reply_and_wakes_run_downhill() -> None:
 
 
 def test_mail_is_not_pinned_as_the_task() -> None:
-    assert _is_instruction({"role": "user", "content": "Build a game"})
-    assert not _is_instruction(
+    assert is_instruction({"role": "user", "content": "Build a game"})
+    assert not is_instruction(
         {"role": "user", "content": "[Message from the user, ...]: hi"}
     )
-    assert not _is_instruction(
+    assert not is_instruction(
         {"role": "user", "content": "[Reply from Eng (id x)]: done"}
     )
     print("[mail_is_not_pinned_as_the_task] OK")

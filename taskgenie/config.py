@@ -340,7 +340,7 @@ class Config:
 
     @property
     def scratch_dir(self) -> Path:
-        # Kept for backward-compat with the older work tools that took a raw path.
+        # (Where an agent outside any session has its scratch: work.scratch_for.)
         return self.work_dir / "scratch"
 
     @property

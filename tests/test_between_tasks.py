@@ -284,7 +284,7 @@ async def test_agents_know_the_day() -> None:
         await w.run("Task three.")
         assert w.messages.count(note) == 1, "told again the same day"
         # Not what it was asked to do, to a compaction.
-        assert not archivist._is_instruction(note)
+        assert not archivist.is_instruction(note)
         # Saved with it; a session from before is told once.
         saved_as = w.to_dict()
         assert saved_as["told_date"] == "Friday, 1 January 2027"

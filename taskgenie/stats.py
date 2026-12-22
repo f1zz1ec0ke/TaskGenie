@@ -239,9 +239,7 @@ class StatsAccumulator:
             return
 
         if kind == "spawn" and aid:
-            # Even with the `replay` filter above catching round-3 sessions,
-            # keep this first-spawn-wins guard for older event logs that
-            # don't tag replays.
+            # (The first spawn wins: older logs don't tag a resume's.)
             if aid not in self.agents:
                 self.agents[aid] = AgentSummary(
                     name=ev.get("agent_name") or aid,

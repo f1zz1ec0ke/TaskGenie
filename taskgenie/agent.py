@@ -17,6 +17,7 @@ from taskgenie.archivist import (
     CompactionSkipped,
     CompactionTransientFailure,
     compact_messages,
+    is_instruction,
 )
 from taskgenie.config import CONFIG
 from taskgenie.context import (
@@ -624,19 +625,13 @@ class Agent:
         # write_workspace; everyone can read it.
         self.workspace_dir = org.workspace_root
         org.agents[self.id] = self
-        BUS.publish(
-            Event(
-                "spawn",
-                self.id,
-                self.name,
-                data={
-                    "role_type": role_type,
-                    "parent_id": parent.id if parent else None,
-                    "parent_name": parent.name if parent else None,
-                    "depth": depth,
-                    "system_prompt": system_prompt,
-                },
-            )
+        self._publish(
+            "spawn",
+            role_type=role_type,
+            parent_id=parent.id if parent else None,
+            parent_name=parent.name if parent else None,
+            depth=depth,
+            system_prompt=system_prompt,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -738,7 +733,7 @@ class Agent:
         if seal_unanswered_tool_calls(agent.messages):
             agent.changed_on_load = True
         agent.task_assignments = {}
-        # Pre-round-four snapshots don't persist handles or unread results.
+        # (Older sessions didn't save handles or unread results.)
         agent.task_targets = dict(d.get("task_targets", {}) or {})
         agent._restored_results = dict(d.get("pending_results", {}) or {})
         agent._delivered_handles = set()
@@ -761,11 +756,8 @@ class Agent:
             "follow_ups_delivered", len(agent.follow_ups)
         )
         agent.read_workspace_paths = set(d.get("read_workspace_paths", []) or [])
-        # Persisted across save/resume so the R9 repeat-compact guard
-        # isn't silently reset every resume. Pre-round-three snapshots
-        # don't have this field; fall back to len(messages) so resumed
-        # sessions don't immediately re-compact on the first turn after
-        # restart.
+        # (An older session has none: from its whole history on, or it would
+        # compact again at its first turn.)
         agent._compaction_floor = d.get("compaction_floor", len(agent.messages))
         # (None, a session from before: told at its next turn.)
         agent._told_date = d.get("told_date")
@@ -828,44 +820,25 @@ class Agent:
             agent.children = [
                 registry[cid] for cid in d.get("child_ids", []) if cid in registry
             ]
-            BUS.publish(
-                Event(
-                    "spawn",
-                    agent.id,
-                    agent.name,
-                    data={
-                        "role_type": agent.role_type,
-                        "parent_id": agent.parent.id if agent.parent else None,
-                        "parent_name": agent.parent.name if agent.parent else None,
-                        "depth": agent.depth,
-                        "system_prompt": agent.system_prompt,
-                        "replay": True,
-                    },
-                )
+            agent._publish(
+                "spawn",
+                role_type=agent.role_type,
+                parent_id=agent.parent.id if agent.parent else None,
+                parent_name=agent.parent.name if agent.parent else None,
+                depth=agent.depth,
+                system_prompt=agent.system_prompt,
+                replay=True,
             )
-            BUS.publish(
-                Event(
-                    "state",
-                    agent.id,
-                    agent.name,
-                    data={"status": agent.status, "replay": True},
-                )
-            )
+            agent._publish("state", status=agent.status, replay=True)
             # (With no reason it's the CEO at a question: the session's
             # prompt says so.)
             if agent.status == "blocked" and agent.blocker_reason:
-                BUS.publish(
-                    Event(
-                        "blocked",
-                        agent.id,
-                        agent.name,
-                        data={
-                            "reason": agent.blocker_reason,
-                            "needs": agent.blocker_needs,
-                            "partial_progress": "",
-                            "replay": True,
-                        },
-                    )
+                agent._publish(
+                    "blocked",
+                    reason=agent.blocker_reason,
+                    needs=agent.blocker_needs,
+                    partial_progress="",
+                    replay=True,
                 )
 
     @property
@@ -879,7 +852,14 @@ class Agent:
 
     def _emit(self, kind: str, **data: Any) -> None:
         self._revision += 1
-        BUS.publish(Event(kind, self.id, self.name, data=data))  # type: ignore[arg-type]
+        self._publish(kind, **data)
+
+    def _publish(self, kind: str, **data: Any) -> None:
+        """An event of this agent's, in its session's name: whoever caused
+        it (the UI's thread, say), it's never left untagged and dropped."""
+        event = Event(kind, self.id, self.name, data=data)  # type: ignore[arg-type]
+        event.session_id = self.org.session_id or event.session_id
+        BUS.publish(event)
 
     def save_fingerprint(self) -> tuple[Any, ...]:
         """Changes whenever this agent's saved state (`to_dict`) may have:
@@ -1042,9 +1022,19 @@ class Agent:
         now = today()
         if now != self._told_date:
             self._told_date = now
-            self.messages.append(
-                {"role": "user", "content": f"{DATE_NOTE_PREFIX}{now}.]"}
+            self._add_note(f"{DATE_NOTE_PREFIX}{now}.]")
+
+    def _add_note(self, text: str) -> None:
+        """Say something of the harness's own to the agent, as a message. A
+        compaction keeps the latest instruction word for word, so a note must
+        not look like one: `archivist.is_instruction` knows its opening."""
+        note = {"role": "user", "content": text}
+        if is_instruction(note):
+            raise ValueError(
+                f"a compaction would take this note for the agent's task: {text[:80]!r} "
+                "(give archivist.is_instruction its opening)"
             )
+        self.messages.append(note)
 
     def _long_history_before(self, task_at: int | None) -> bool:
         """Whether an agent just given a new task (at `task_at` in its
@@ -1340,6 +1330,7 @@ class Agent:
         """`_run_turns`, and when a worker's run ends (however), a commit of
         the workspace's history (versions.py): what it changed, under its
         name."""
+        self._one_run()
         try:
             return await self._run_turns(task, answering=answering)
         finally:
@@ -1404,6 +1395,7 @@ class Agent:
         `wait_for_messages` calls it was in, run again; or none (it was
         between turns), and `note` tells it to carry on. Its history is
         already as it was at the pause (`restore_paused_history`)."""
+        self._one_run()
         try:
             task = _as_text(task)
             self.current_task = task
@@ -1412,7 +1404,7 @@ class Agent:
             # (Not after its task: held before its first call, it has
             # nothing to carry on from.)
             if note and self.messages and self.messages[-1].get("role") != "user":
-                self.messages.append({"role": "user", "content": note})
+                self._add_note(note)
             self._set_status("working", task=task, restored=True)
             return await self._run_body(waits=waits)
         finally:
@@ -1726,11 +1718,17 @@ class Agent:
     # agent is woken just to answer it: a short run whose `complete` report
     # goes back to the sender as a reply.
 
-    def post_user_message(self, text: str, *, notice: bool = False) -> str:
-        """Queue a message from the user. Returns when it'll be read.
-        `notice`: written by the harness on the user's behalf (a fire's
-        explanation) -- never taken for something the user typed, such as
+    def post_user_message(self, text: str) -> str:
+        """Queue a message the user typed. Returns when it'll be read."""
+        return self._post(text)
+
+    def post_notice(self, text: str) -> str:
+        """Queue what the harness says on the user's behalf (a fire's
+        explanation): never taken for something the user typed, such as
         their next follow-up (SessionRunner._take_parked_messages)."""
+        return self._post(text, notice=True)
+
+    def _post(self, text: str, *, notice: bool = False) -> str:
         self._emit("user_message", text=text, delivered=False, notice=notice)
         entry: dict[str, Any] = {
             "text": text,
@@ -1814,6 +1812,13 @@ class Agent:
 
     def _child_finished(self, _task: asyncio.Task[Any]) -> None:
         self._news += 1
+
+    def _one_run(self) -> None:
+        """Refuse a run while another is going (or about to: `_own_run`). Two
+        would interleave their messages and leave tool calls unanswered."""
+        running = self._run_task
+        if running not in (None, asyncio.current_task()) and not running.done():
+            raise RuntimeError(f"{self.name} is already running (check _busy() first)")
 
     def _own_run(self, task: asyncio.Task[Any], *, answering: bool = False) -> None:
         """Make `task` this agent's run (see `_run_task`)."""
@@ -2475,6 +2480,11 @@ class Agent:
         """The turn boundary: hold here while this agent, or its whole
         session, is paused (the turn it was in has finished: its reply, its
         tool calls), then deliver the mail that came meanwhile."""
+        # A call without a reply makes the server refuse every request from
+        # here on (400). Whatever ended a turn early should have answered its
+        # calls (_seal_tool_batch): this one didn't, and it's a bug.
+        if missed := seal_unanswered_tool_calls(self.messages):
+            logger.error("%s: %d tool call(s) left unanswered", self.name, missed)
         await self._hold()
         self._deliver_mail()
 
@@ -2520,11 +2530,10 @@ class Agent:
         why = reason.strip() or "no reason given"
         result = parent._tool_fire(self.id, f"fired by the user: {why}")
         self._emit("control", action="fire", reason=why)
-        parent.post_user_message(
+        parent.post_notice(
             f"I fired your subordinate {self.name} (id {self.id}). Reason: {why}. "
             "Any task handle you hold for them now reports status 'cancelled'; "
-            "hire a replacement if their work is still needed.",
-            notice=True,
+            "hire a replacement if their work is still needed."
         )
         return result
 
@@ -2717,12 +2726,8 @@ class Agent:
                     # Taken as its report below, that would end its task over
                     # mail it hasn't read or work still going on, as a
                     # `complete` would: told the same.
-                    self.messages.append(
-                        {
-                            "role": "user",
-                            "content": UNFINISHED_PREFIX
-                            + unfinished.removeprefix("[error] "),
-                        }
+                    self._add_note(
+                        UNFINISHED_PREFIX + unfinished.removeprefix("[error] ")
                     )
                     empty_turn_count = 0
                     continue
@@ -2748,12 +2753,7 @@ class Agent:
                     self._set_status("error", error=err)
                     self._emit("error", message=err)
                     return self._result(kind="error", error=err)
-                self.messages.append(
-                    {
-                        "role": "user",
-                        "content": CUT_OFF_NUDGE if cut_off else NO_TOOL_CALL_NUDGE,
-                    }
-                )
+                self._add_note(CUT_OFF_NUDGE if cut_off else NO_TOOL_CALL_NUDGE)
                 cut_off_last = cut_off
                 continue
             empty_turn_count = 0
@@ -2924,8 +2924,7 @@ class Agent:
                 # full, _emit failing on a BUS subscriber) we still emit
                 # a `tool` reply for this tool_call_id and seal any
                 # trailing tool_calls in the batch -- otherwise the next
-                # API call 400s with a dangling tool_call_id (same class
-                # as the bug PR A1 fixed, shifted one layer down).
+                # API call 400s with a dangling tool_call_id.
                 try:
                     try:
                         result = await self._execute_tool(name, args)

@@ -547,13 +547,6 @@ class Session:
         return loaded
 
     @classmethod
-    def load_latest(cls) -> Session | None:
-        sessions = cls.list_all()
-        if not sessions:
-            return None
-        return cls.load(sessions[0]["session_id"])
-
-    @classmethod
     def list_all(cls) -> list[dict[str, Any]]:
         root = CONFIG.sessions_dir
         if not root.exists():
@@ -1072,7 +1065,7 @@ class Session:
         Returns a short human-readable summary, or None if nothing changed.
 
         A bucket key that was NEVER recorded in tool_signature (None, not {})
-        is treated as "no signature available; skip" -- otherwise pre-round-2
+        is treated as "no signature available; skip" -- otherwise older
         sessions (which had no `ceo` bucket) would spuriously report every
         current CEO tool as new on resume.
         """
@@ -1151,12 +1144,6 @@ def read_text_shared(path: Path) -> str:
 
 
 _read_text = read_text_shared
-
-
-def _atomic_write_json(path: Path, obj: Any, *, indent: int | None) -> None:
-    """Write JSON to `path` atomically. `default=str` keeps a stray
-    non-JSON value (a Path, a set) from raising."""
-    _atomic_write_text(path, json.dumps(obj, indent=indent, default=str))
 
 
 def encode_text(text: str) -> bytes:

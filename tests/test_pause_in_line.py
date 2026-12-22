@@ -136,9 +136,19 @@ async def test_a_pause_empties_the_line(tmp_path: Path) -> None:
         line = client.scheduler.busy_snapshot
         await _wait_for(lambda: len(company.workers()) == 1 and line() == (1, 3))
         first = company.workers()[0]
+        told: list[int] = []
+        tell = manager._notify
+
+        def notify(what: str, about: Any) -> None:
+            if what == "hold":
+                told.append(about.finishing)
+            tell(what, about)
+
+        manager._notify = notify  # type: ignore[method-assign]
         await manager.pause(active.session_id)
         await _wait_for(lambda: line() == (1, 0), 2)
-        await _wait_for(lambda: (active.hold, active.finishing) == ("pausing", 1), 2)
+        await _wait_for(lambda: (active.hold, active.finishing) == ("pausing", 1))
+        assert max(told) == 1, f"counted those that had left the line: {told}"
         await asyncio.sleep(0.6)
         assert active.hold == "pausing", "paused with a reply being written"
 

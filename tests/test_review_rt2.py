@@ -1,6 +1,6 @@
 """Tests for the round-two review fixes.
 
-One test per non-trivial round-two finding (R1-R35 in REVIEW_NOTES.md).
+One test per non-trivial round-two finding.
 Run with: python -m tests.test_review_rt2
 """
 

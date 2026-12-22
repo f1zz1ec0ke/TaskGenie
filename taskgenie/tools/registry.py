@@ -49,11 +49,8 @@ class ToolRegistry:
         # request, and strict APIs reject unknown fields.
         self._api: dict[str, dict[str, Any]] = {}
         self._kinds: dict[str, set[str]] = {}
+        # (None for what an agent's run loop does itself: complete, hire, ...)
         self._dispatchers: dict[str, Dispatcher] = {}
-        # Tools whose name an agent's run loop intercepts directly (complete,
-        # report_blocker, hire, assign, ...). The registry still tracks them
-        # for schema/version/diff purposes, but no dispatcher is needed.
-        self._intercepted: set[str] = set()
 
     def register(
         self,
@@ -62,7 +59,6 @@ class ToolRegistry:
         version: str = "1.0",
         source: str = "builtin",
         dispatcher: Dispatcher | None = None,
-        intercepted: bool = False,
     ) -> None:
         annotated = _annotate(schema, version=version, source=source)
         name = annotated["function"]["name"]
@@ -80,15 +76,12 @@ class ToolRegistry:
         self._kinds[name] = kinds
         if dispatcher is not None:
             self._dispatchers[name] = dispatcher
-        if intercepted:
-            self._intercepted.add(name)
 
     def unregister(self, name: str) -> None:
         self._tools.pop(name, None)
         self._api.pop(name, None)
         self._kinds.pop(name, None)
         self._dispatchers.pop(name, None)
-        self._intercepted.discard(name)
 
     def management_tools(self) -> list[dict[str, Any]]:
         return [t for n, t in self._api.items() if "management" in self._kinds[n]]
@@ -109,9 +102,6 @@ class ToolRegistry:
     def dispatcher(self, name: str) -> Dispatcher | None:
         return self._dispatchers.get(name)
 
-    def is_intercepted(self, name: str) -> bool:
-        return name in self._intercepted
-
     def signature(self, kind: Literal["management", "work", "ceo"]) -> dict[str, str]:
         """A {name: schema_hash} mapping used for resume-time diffs."""
         wanted = {"management": "management", "work": "work"}.get(kind, "ceo")
@@ -120,13 +110,6 @@ class ToolRegistry:
             for n, t in self._tools.items()
             if wanted in self._kinds[n]
         }
-
-    def describe_tool(self, name: str) -> str:
-        t = self._tools.get(name)
-        if not t:
-            return f"{name} (unknown)"
-        fn = t["function"]
-        return f"{fn['name']} v{fn.get('version', '?')} [{fn.get('source', '?')}]"
 
 
 REGISTRY = ToolRegistry()

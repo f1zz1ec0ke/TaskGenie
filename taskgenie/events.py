@@ -168,11 +168,6 @@ class EventBus:
 
     # -- diagnostics ---------------------------------------------------------
 
-    @property
-    def subscriber_count(self) -> int:
-        """Number of active subscribers."""
-        return len(self._subscribers)
-
     def dropped_count(self, q: asyncio.Queue[Event]) -> int:
         """Return the number of events dropped for *q* due to overflow.
 
