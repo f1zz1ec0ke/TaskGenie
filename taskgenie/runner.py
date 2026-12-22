@@ -2049,6 +2049,11 @@ class SessionManager:
                     await asyncio.sleep(HOLD_SAVE_RETRY_SECONDS)
                     continue
                 if active.hold != "paused":
+                    if runner.session.has_unsaved_agents(org.agents):
+                        # One moved on while the save ran (a wait that had just
+                        # got its result, a message): not on disk yet.
+                        await asyncio.sleep(0.05)
+                        continue
                     active.hold, active.finishing = "paused", 0
                     runner.notice(
                         "Paused: every agent has finished its turn and is holding. "

@@ -834,11 +834,11 @@ class ViewModel:
             view.compaction_count += 1
             view.compaction_messages_compacted += max(0, before - after)
             view.compaction_tokens_saved += max(0, before_tok - after_tok)
-            who = (
-                "compacted itself"
-                if data.get("by") == "self"
-                else "archivist compacted"
-            )
+            who = {
+                "self": "compacted itself",
+                # (No summary: after an overflow, big results went to files.)
+                "spill": "moved big results out of its context",
+            }.get(str(data.get("by")), "archivist compacted")
             text = (
                 f"{who}: {before}→{after} messages "
                 f"({before_tok:,}→{after_tok:,} tokens, {secs:.1f}s)"

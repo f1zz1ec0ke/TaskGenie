@@ -18,7 +18,7 @@ from taskgenie.replay import VIEW_STATE_VERSION
 from taskgenie.viewmodel import ViewModel
 
 # (VIEW_STATE_VERSION, digest of the view `_EVENTS` give with it)
-RECORDED = (7, "b12d42df489725ec")
+RECORDED = (7, "8e61c5c9da9aeae3")
 
 _CEO, _LEAD, _DEV = "ceo-1", "lead-1", "dev-1"
 
@@ -80,6 +80,17 @@ def _events() -> list[dict[str, Any]]:
         before_tokens=9000,
         after_tokens=700,
         duration_ms=1500,
+    )
+    add(
+        "compaction_end",
+        _DEV,
+        success=True,
+        by="spill",
+        before_messages=9,
+        after_messages=9,
+        before_tokens=9000,
+        after_tokens=3000,
+        duration_ms=200,
     )
     add("compaction_end", _DEV, success=False, reason="transient: busy")
     add("follow_up_suggested", _DEV, what="add sound", rationale="fun", who="user")

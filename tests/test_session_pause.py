@@ -140,6 +140,65 @@ async def test_a_paused_session_stops_without_losing_anything(tmp_path: Path) ->
     print("[a_paused_session_stops_without_losing_anything] OK")
 
 
+async def test_what_changes_during_the_save_is_saved_too(tmp_path: Path) -> None:
+    """An agent that changes while the pause's save runs (its wait had just
+    got its result; here, a message comes in) isn't on disk yet: "paused" was
+    said all the same."""
+    from taskgenie import agent as agent_module
+    from taskgenie import runner as runner_module
+    from taskgenie.interaction import PromptBroker
+    from taskgenie.runner import RunOptions, SessionManager
+    from tests.helpers import quiet_console
+    from tests.test_sessions import _TeamLLM, _wait_for
+    from tests.test_web_ui import isolated
+
+    saved_narrator = CONFIG.narrator
+    object.__setattr__(CONFIG, "narrator", False)
+    saved_llm, real_save = agent_module.LLM, runner_module.save_snapshot
+    during: list[str] = []
+    unsaved: list[bool] = []
+
+    def paused(what: str, active: Any) -> None:
+        # (On the session's own loop, the moment it says so.)
+        if what == "hold" and active.hold == "paused":
+            unsaved.append(active.session.has_unsaved_agents(active.org.agents))
+        tell(what, active)
+
+    async def save(session: Any, ceo: Any) -> None:
+        await real_save(session, ceo)
+        if ceo.org.holding and all(a.settled() for a in ceo.org.agents.values()):
+            if not during:
+                ceo.post_user_message("one more thing")
+            during.append("saved")
+
+    with isolated(tmp_path):
+        llm = _TeamLLM()
+        llm.release.set()
+        agent_module.LLM = llm  # type: ignore[assignment]
+        manager = SessionManager(
+            broker=PromptBroker(),
+            console=quiet_console(),
+            options=RunOptions(),
+            max_sessions=1,
+        )
+        try:
+            active = manager.start_new("pause me")
+            await _wait_for(lambda: active.org is not None and active.org.agents)
+            runner_module.save_snapshot = save
+            tell = manager._notify
+            manager._notify = paused  # type: ignore[method-assign]
+            await manager.pause(active.session_id)
+            await _wait_for(lambda: bool(unsaved))
+            assert during, "no save while it was pausing"
+            assert unsaved == [False], "paused before it was saved"
+        finally:
+            runner_module.save_snapshot = real_save
+            await manager.shutdown()
+            agent_module.LLM = saved_llm
+            object.__setattr__(CONFIG, "narrator", saved_narrator)
+    print("[what_changes_during_the_save_is_saved_too] OK")
+
+
 class _TreeLLM:
     """CEO -> Lead (a manager) -> Dev (a worker). Each lead hires, assigns
     and awaits, then completes; Dev writes a file -- its reply waits for
@@ -508,6 +567,7 @@ async def _async_tests(root: Path) -> None:
     await test_an_agent_holds_while_its_session_is_paused()
     await test_a_paused_session_finishes_its_turns_then_goes_on(root / "resume")
     await test_a_paused_session_stops_without_losing_anything(root / "stop")
+    await test_what_changes_during_the_save_is_saved_too(root / "during")
     await test_a_paused_session_resumes_in_place_after_a_restart(root / "in-place")
     await test_an_answer_given_while_paused_survives_a_stop(root / "answer")
     await test_a_pause_is_paused_only_once_its_on_disk(root / "full")
