@@ -238,6 +238,9 @@ class SessionData:
     readme_digest: str | None = None
     # Who narrates this session's story (voice ids; two for a duo).
     narrator_voices: list[str] | None = None
+    # Whether the narrator talks in this session (the Story tab's switch);
+    # None: never switched, TASKGENIE_NARRATOR says.
+    narrator_on: bool | None = None
     # Tokens spent by agents /reset dropped from the org: still the
     # session's, for TASKGENIE_MAX_SESSION_TOKENS.
     retired_tokens: int = 0

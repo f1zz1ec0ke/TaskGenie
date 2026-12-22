@@ -61,10 +61,20 @@ export function fmtDuration(seconds) {
   return `${h}h${String(m % 60).padStart(2, "0")}m`;
 }
 
+/** A short time, with the tenths that matter in one: "0.4s", "12s", "2m10s". */
+export function fmtShort(seconds) {
+  return seconds < 10 ? `${(seconds || 0).toFixed(1)}s` : fmtDuration(seconds);
+}
+
 export function fmtTime(ts) {
   if (!ts) return "";
   const d = new Date(ts * 1000);
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+/** Hours and minutes (a chat's times). */
+export function fmtClock(ts) {
+  return ts ? new Date(ts * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
 }
 
 export function fmtDateTime(iso) {

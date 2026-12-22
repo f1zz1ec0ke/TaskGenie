@@ -128,8 +128,13 @@ def _slug(name: str) -> str:
     return slug or "agent"
 
 
-def _norm_rel(path: str) -> str:
-    return posixpath.normpath(path.replace("\\", "/")).lstrip("/")
+def _norm_rel(path: str, root: str | None = None) -> str:
+    """`path` relative to `root`, however an agent wrote it (`./a`, `/a`, or
+    absolute: `<root>/a`)."""
+    path = posixpath.normpath(path.replace("\\", "/"))
+    if root:
+        path = path.removeprefix(f"{Path(root).as_posix()}/")
+    return path.lstrip("/")
 
 
 def _whole_text(text: str) -> str:
@@ -2926,9 +2931,11 @@ class Agent:
         where, key = spec
         path = args.get(key)
         if isinstance(path, str) and path:
-            self.files_touched[_norm_rel(path)] = where
-            if where == "workspace":
-                self._run_files.add(_norm_rel(path))
+            shared = where == "workspace"
+            rel = _norm_rel(path, self.workspace_dir if shared else self.scratch_dir)
+            self.files_touched[rel] = where
+            if shared:
+                self._run_files.add(rel)
 
     def _build_assistant_message(
         self,

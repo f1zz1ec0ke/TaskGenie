@@ -139,6 +139,7 @@ class StatsAccumulator:
         self.follow_ups_total = 0
         self.first_ts: datetime | None = None
         self.last_ts: datetime | None = None
+        self.phase = ""
         # Time the session was running: the gaps between its events, but not
         # one longer than an idle stretch (a resume the next day isn't a day
         # of work) -- as the web UI counts it.
@@ -201,8 +202,12 @@ class StatsAccumulator:
                 gap = (ts - self.last_ts).total_seconds()
                 if gap <= _IDLE_GAP_SECONDS:
                     self.active_seconds += gap
+                elif self.phase == "running":  # one long step: so much of it
+                    self.active_seconds += _IDLE_GAP_SECONDS
             if self.last_ts is None or ts > self.last_ts:
                 self.last_ts = ts
+        if kind == "session" and data.get("phase"):
+            self.phase = data["phase"]
 
         # bulk_load re-emits spawn/state/blocked events tagged with
         # `replay=True` on resume so live views can rebuild their tree.

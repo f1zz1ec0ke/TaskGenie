@@ -45,6 +45,7 @@ _WRITE_TOOLS = {
     "write_workspace": "path",
     "edit_workspace": "path",
     "copy_to_workspace": "workspace_path",
+    "restore_workspace": "path",
 }
 # A tool reply starting with one of these means the call failed.
 _FAILURE_PREFIXES = (
@@ -263,6 +264,7 @@ class ViewModel:
         self.story: list[dict[str, Any]] = []
         # Who narrates (voice ids; two for a duo): from `narrator` events.
         self.narrator_voices: list[str] = []
+        self.narrator_on = False
         # The conversation: what the user said, the CEO's replies and
         # questions, its exchanges with the team, reports, session notes.
         self.chat: deque[dict[str, Any]] = deque(maxlen=CHAT_CAP)
@@ -337,6 +339,10 @@ class ViewModel:
             gap = event.ts - self.last_event_ts
             if 0 < gap <= IDLE_GAP_SECONDS:
                 self.active_seconds += gap
+            elif gap > 0 and self.phase == "running":
+                # One long step (a slow model's reply). The browser's clock
+                # counted this much of it, and mustn't jump back.
+                self.active_seconds += IDLE_GAP_SECONDS
         if self.last_event_ts is None or event.ts > self.last_event_ts:
             self.last_event_ts = event.ts
         handler = getattr(self, f"_on_{event.kind}", None)
@@ -578,7 +584,9 @@ class ViewModel:
             arg = _WRITE_TOOLS.get(tool)
             path = (pending[1] or {}).get(arg) if arg else None
             if isinstance(path, str) and path:
-                writes = self.files.setdefault(_norm_path(path), [])
+                writes = self.files.setdefault(
+                    _norm_path(path, str(self.info.get("project_dir") or "")), []
+                )
                 writes.append(
                     {
                         "agent_id": view.id,
@@ -673,8 +681,22 @@ class ViewModel:
         view = self._view(event)
         if view is None:
             return
-        self._activity(view, "rehire", "rehired with a new charter", event.ts)
-        self._log(event, "rehire", f"{view.name} rehired with a new charter", "warn")
+        # (The event is the manager's; who was rehired is in its data.)
+        who = self.agents.get(data.get("agent_id") or "")
+        name = data.get("agent_name") or (who.name if who else "an agent")
+        self._activity(
+            view,
+            "rehire",
+            f"rehired {name} with a new charter",
+            event.ts,
+            target_id=data.get("agent_id"),
+        )
+        if who is not None and who is not view:
+            text = f"rehired by {view.name} with a new charter"
+            self._activity(who, "rehire", text, event.ts)
+        self._log(
+            event, "rehire", f"{view.name} rehired {name} with a new charter", "warn"
+        )
 
     def _on_complete(self, event: Event, data: dict[str, Any]) -> None:
         view = self._view(event)
@@ -911,6 +933,7 @@ class ViewModel:
 
     def _on_narrator(self, event: Event, data: dict[str, Any]) -> None:
         self.narrator_voices = [str(v) for v in data.get("voices") or []]
+        self.narrator_on = bool(data.get("on", True))  # (older logs: only on)
         self._session_dirty = True
 
     def _on_story(self, event: Event, data: dict[str, Any]) -> None:
@@ -1048,6 +1071,7 @@ class ViewModel:
             "report": self.report,
             "story": list(self.story),
             "narrator_voices": list(self.narrator_voices),
+            "narrator_on": self.narrator_on,
         }
 
     def snapshot(self, log_tail: int = 300) -> dict[str, Any]:
@@ -1100,7 +1124,9 @@ class ViewModel:
         return out
 
 
-def _norm_path(path: str) -> str:
-    """`./src//game.py` and `src\\game.py` -> `src/game.py` (workspace
-    paths are relative; normpath drops a leading `./`)."""
-    return posixpath.normpath(path.replace("\\", "/"))
+def _norm_path(path: str, project_dir: str = "") -> str:
+    """`./src//game.py`, `src\\game.py` and `<project_dir>/src/game.py` ->
+    `src/game.py`: a file's path in the workspace, however an agent wrote it."""
+    path = posixpath.normpath(path.replace("\\", "/"))
+    root = posixpath.normpath(project_dir.replace("\\", "/")) if project_dir else ""
+    return path.removeprefix(f"{root}/") if root else path

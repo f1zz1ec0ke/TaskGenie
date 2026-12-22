@@ -4,7 +4,8 @@ A background asyncio task that, every NARRATE_INTERVAL seconds, feeds the
 events since the last entry to the LLM and gets back a narration in the
 session's voice (taskgenie/voices.py) -- published as `story` events that
 the web UI shows on its Story panel. A `narrator` event says which voices
-are on.
+are on, and whether the narrator talks at all: it can be switched off and on
+while the session runs (`set_on`), and then calls no model.
 
 Each voice keeps a conversation of its own (append-only, so the server's
 cache serves it): it remembers what it said. A commentary duo takes turns,
@@ -218,7 +219,8 @@ def _format_events(events: list[Event]) -> str:
             verdict = "approved" if d.get("accepted") else "rejected"
             detail = f"{verdict} work"
         elif e.kind == "rehire":
-            detail = "got a second chance"
+            who = d.get("agent_name") or "someone"
+            detail = f"gave {who} a second chance, with a new charter"
         elif e.kind == "chat":
             # The user's messages and the CEO's replies to them.
             detail = f'said: "{str(d.get("text", ""))[:200]}"'
@@ -249,8 +251,13 @@ class StoryNarrator:
         session_id: str | None = None,
         voices: list[str] | None = None,
         on_voices: Callable[[list[str]], None] | None = None,
+        on: bool = True,
+        on_switch: Callable[[bool], None] | None = None,
     ) -> None:
         self.session_id = session_id
+        self.on = on
+        # Told when it's switched on or off (the session saves it).
+        self.on_switch = on_switch
         # One voice, or two for a commentary duo (taskgenie/voices.py).
         self.voices = voices_module.usable(voices)
         # Told when the voices change (the session saves them).
@@ -273,8 +280,28 @@ class StoryNarrator:
 
     async def start(self) -> None:
         self._stop.clear()
-        self._announce()
-        self._task = asyncio.create_task(self._loop(), name="story-narrator")
+        self._announce()  # (off too: the log may say it was on, before a resume)
+        if self.on:
+            self._task = asyncio.create_task(self._loop(), name="story-narrator")
+
+    def set_on(self, on: bool) -> bool:
+        """Switch the narrator on or off (on the session's loop). Off, it
+        stops at once, mid-sentence if need be, and what happens isn't kept:
+        on again, it goes on from there."""
+        if on != self.on:
+            self.on = on
+            if self._task is not None:
+                self._task.cancel()  # (its loop leaves the bus itself)
+                self._task = None
+            self._queue = None
+            self._buf, self._new, self._closing = [], 0, False
+            if on:
+                self._last = 0.0
+                self._task = asyncio.create_task(self._loop(), name="story-narrator")
+            self._announce()
+            if self.on_switch is not None:
+                self.on_switch(on)
+        return self.on
 
     def set_voices(self, choice: str | list[str]) -> list[str]:
         """Change who narrates, from the next entry on (on the session's
@@ -289,7 +316,10 @@ class StoryNarrator:
     def _announce(self) -> None:
         BUS.publish(
             Event(
-                "narrator", "narrator", "Narrator", data={"voices": list(self.voices)}
+                "narrator",
+                "narrator",
+                "Narrator",
+                data={"voices": list(self.voices), "on": self.on},
             )
         )
 
@@ -298,6 +328,8 @@ class StoryNarrator:
         happened since the latest (at most FINAL_SECONDS; not when the
         session is being cancelled: nobody should wait on the model then)."""
         self._stop.set()
+        if not self.on:
+            return
         if self._task and not self._task.done():
             self._task.cancel()
             try:

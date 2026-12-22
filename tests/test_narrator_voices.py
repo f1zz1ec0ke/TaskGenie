@@ -662,12 +662,124 @@ def test_the_session_keeps_its_voices(tmp_path: Path) -> None:
     print("[the_session_keeps_its_voices] OK")
 
 
+async def test_switched_off_the_narrator_is_silent() -> None:
+    """Off (the Story tab's switch): the call it's making stops, no more are
+    made, not even a closing one -- on again, it tells what happens from
+    then on, not what it missed."""
+    prompts: list[str] = []
+    asked, answer = asyncio.Event(), asyncio.Event()
+
+    class _Model:
+        async def chat(self, messages: list, **_kwargs: Any) -> dict[str, Any]:
+            prompts.append(messages[-1]["content"])
+            asked.set()
+            await answer.wait()
+            return {"content": "It goes on."}
+
+    def happens(*tools: str) -> None:
+        for tool in tools:
+            BUS.publish(Event("tool_call", "e1", "Engineer", data={"tool": tool}))
+
+    async def until_asked() -> None:
+        await asyncio.wait_for(asked.wait(), 10)
+        asked.clear()
+
+    saved = narrator_module.LLM
+    narrator_module.LLM = _Model()  # type: ignore[assignment]
+    token = SESSION_ID.set("s-switch")
+    seen = BUS.subscribe()
+    kept: list[bool] = []
+    n = narrator_module.StoryNarrator(
+        session_id="s-switch", voices=["cynic"], on_switch=kept.append
+    )
+    try:
+        await n.start()
+        await asyncio.sleep(0)  # (its loop subscribes)
+        happens("hire", "assign", "await_results")
+        await until_asked()  # it's talking...
+        assert n.set_on(False) is False and n.set_on(False) is False
+        answer.set()
+        happens("read_file", "write_file", "exec_code")
+        await asyncio.sleep(1.3)  # (its loop looks once a second)
+        assert len(prompts) == 1, "it went on narrating"
+
+        n.set_on(True)
+        await asyncio.sleep(0)
+        happens("write_workspace", "review", "complete")
+        await until_asked()
+        assert "write_workspace" in prompts[1] and "exec_code" not in prompts[1]
+        n.set_on(False)
+        happens("fire", "fire", "fire")
+        await n.stop(final=True)
+        assert len(prompts) == 2, "a closing entry from a narrator that's off"
+        assert kept == [False, True, False]
+        said = []
+        while not seen.empty():
+            e = seen.get_nowait()
+            if e.session_id == "s-switch" and e.kind in ("story", "narrator"):
+                said.append(e.data.get("on", e.kind))
+        assert said in ([True, False, True, "story", False], [True, False, True, False])
+    finally:
+        n.set_on(False)
+        narrator_module.LLM = saved
+        BUS.unsubscribe(seen)
+        SESSION_ID.reset(token)
+    print("[switched_off_the_narrator_is_silent] OK")
+
+
+async def test_the_story_tab_switches_the_narrator(tmp_path: Path) -> None:
+    """The switch, from the browser's command to the session's file: what was
+    chosen holds for the session's next run, whatever TASKGENIE_NARRATOR says."""
+    n = narrator_module.StoryNarrator(session_id="s1", voices=["cynic"], on=False)
+    await n.start()  # off: it starts nothing
+    assert n._task is None
+    with isolated(tmp_path):
+        manager = _FakeManager()
+        manager.add_running("s1").narrator = n  # type: ignore[attr-defined]
+        hub = WebHub(manager, PromptBroker(), mode="serve", server_info={})
+        conn = Connection(None)  # type: ignore[arg-type]
+        conn.session_id = "s1"
+        try:
+            assert await hub.handle(conn, {"t": "narrator_on", "on": True}) == {
+                "on": True
+            }
+            assert n.on and n._task is not None
+            assert await hub.handle(conn, {"t": "narrator_on", "on": False}) == {
+                "on": False
+            }
+            assert not n.on and n._task is None
+            try:
+                await hub.handle(conn, {"t": "narrator_on", "on": "yes"})
+                raise AssertionError("took 'yes' for on")
+            except CommandError as e:
+                assert "on or off" in str(e), e
+        finally:
+            n.set_on(False)
+        session = Session.create("switch")
+        assert session.data.narrator_on is None  # never switched: the setting's
+        session.data.narrator_on = False
+        session.save()
+        assert Session.load(session.session_id).data.narrator_on is False
+
+    vm = ViewModel("s1")
+    assert vm.session_json()["narrator_on"] is False
+    for on in (True, False):
+        event = Event("narrator", "narrator", "Narrator")
+        event.data = {"voices": ["cynic"], "on": on}
+        vm.apply(event, force=True)
+        assert vm.session_json()["narrator_on"] is on
+    print("[the_story_tab_switches_the_narrator] OK")
+
+
 async def _async_tests(root: Path) -> None:
     await test_a_duo_takes_turns_in_their_own_conversations()
     await test_the_server_count_triggers_condensing()
     await test_a_refused_context_condenses_and_retries()
     (root / "hub").mkdir()
     await test_the_story_tab_changes_the_voices(root / "hub")
+    await test_switched_off_the_narrator_is_silent()
+    (root / "switch").mkdir()
+    await test_the_story_tab_switches_the_narrator(root / "switch")
 
 
 def main() -> int:

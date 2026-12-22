@@ -1361,7 +1361,7 @@ class ActiveSession:
     task: asyncio.Task[int | None] | None = None  # on the session's loop
     org: Org | None = None  # set once the session's task has started
     ceo: Agent | None = None
-    # Story Mode's narrator, while the session runs with it on.
+    # Story Mode's narrator, while the session runs (it may be switched off).
     narrator: StoryNarrator | None = None
     loop: asyncio.AbstractEventLoop | None = None
     # The session's context (its id, its org), for calls made into it.
@@ -1686,15 +1686,23 @@ class SessionManager:
             try:
                 ceo, message, plan = await open_session(org)
                 active.ceo = ceo
-                if not self.options.headless and CONFIG.narrator:
+                if not self.options.headless:
                     voices = usable_voices(session.data.narrator_voices)
                     session.data.narrator_voices = voices
 
                     def keep(chosen: list[str]) -> None:
                         session.data.narrator_voices = chosen  # saved with the session
 
+                    def switched(on: bool) -> None:
+                        session.data.narrator_on = on
+
+                    on = session.data.narrator_on
                     narrator = StoryNarrator(
-                        session_id=session.session_id, voices=voices, on_voices=keep
+                        session_id=session.session_id,
+                        voices=voices,
+                        on_voices=keep,
+                        on=CONFIG.narrator if on is None else on,
+                        on_switch=switched,
                     )
                     active.narrator = narrator
                     await narrator.start()

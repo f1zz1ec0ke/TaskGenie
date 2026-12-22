@@ -694,8 +694,8 @@ class WebHub:
             return await self._agent_command(conn, kind, msg)
         if kind == "chat_send":
             return await self._chat_send(conn, msg)
-        if kind == "narrator_voices":
-            return await self._narrator_voices(conn, msg)
+        if kind in ("narrator_voices", "narrator_on"):
+            return await self._narrator(conn, msg)
         if kind == "start_session":
             self._require_serve()
             task = _text(msg.get("task"), "Describe the task first.")
@@ -805,28 +805,30 @@ class WebHub:
         self._show(conn, active.session_id)
         return {"routed": "started", "session_id": active.session_id}
 
-    async def _narrator_voices(
-        self, conn: Connection, msg: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Change who narrates the running session shown: one voice, or two
-        for a commentary duo. From its next entry on."""
+    async def _narrator(self, conn: Connection, msg: dict[str, Any]) -> dict[str, Any]:
+        """The narrator of the running session shown, from its next entry on:
+        who it is (`voices`: one, or two for a commentary duo), or whether it
+        talks at all (`on`)."""
         active = self.manager.get(conn.session_id)
         narrator = getattr(active, "narrator", None) if active is not None else None
         if active is None or not active.running or narrator is None:
-            raise CommandError(
-                "The narrator only talks while a session runs (with Story Mode on)."
-            )
-        raw = msg.get("voices")
-        if (
-            not isinstance(raw, list)
-            or not 1 <= len(raw) <= 2
-            or not all(isinstance(v, str) for v in raw)
+            raise CommandError("The narrator only talks while a session runs.")
+        voices, on = msg.get("voices"), msg.get("on")
+        if msg.get("t") == "narrator_on":
+            if not isinstance(on, bool):
+                raise CommandError("Say whether the narrator is on or off.")
+        elif (
+            not isinstance(voices, list)
+            or not 1 <= len(voices) <= 2
+            or not all(isinstance(v, str) for v in voices)
         ):
             raise CommandError("Pick one narrator, or two for a commentary duo.")
 
         def run() -> dict[str, Any]:
             try:
-                return {"voices": narrator.set_voices(raw)}
+                if msg.get("t") == "narrator_on":
+                    return {"on": narrator.set_on(on)}
+                return {"voices": narrator.set_voices(voices)}
             except ValueError as e:
                 raise CommandError(str(e)) from e
 

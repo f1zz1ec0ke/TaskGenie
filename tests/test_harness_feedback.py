@@ -231,9 +231,9 @@ def test_claimed_paths_are_paths() -> None:
     (base / "harness-test" / "reports" / "02-worker-tools.md").write_text("x")
     (scratch / "reports").mkdir()
     (scratch / "reports" / "task-71f8d7-CompleteProbe.md").write_text("x")
-    report = "\n".join(
-        [
-            # The motorbike run.
+    lines = [
+        # The motorbike run.
+        (
             "deps at s 595.70/592.90/592.94; v1.0.16/v1.0.17 landed; sweep "
             "1.0/0.94/0.88; files (audio.js/AudioBus.js); wallSec 12.354/12.535; "
             "main.js/crashSystem.js; render.js/main.js caveat; "
@@ -241,27 +241,34 @@ def test_claimed_paths_are_paths() -> None:
             "CrowdArea/CrowdAreas.js; src/audio/CrowdArea/CrowdAreas.js; "
             "pkg/x.js; src/gone.js; .github/ci.yml; detectOffCourse 2.0 s/1.5 s; "
             "240 s/22.5-min caveat; 10 m/s.; audio/engine.mp3; "
-            "Crowd/Crowds.js (the class / its file)",
-            "Wrote harness-test/reports/03-communication.md.",
-            # The harness meta-analysis.
+            "Crowd/Crowds.js (the class / its file)"
+        ),
+        "Wrote harness-test/reports/03-communication.md.",
+        # The harness meta-analysis.
+        (
             "`wrote (created) 14,701 bytes, sha256 c68821a4da52851d to "
-            "workspace/harness-test/reports/02-worker-tools.md`",
+            "workspace/harness-test/reports/02-worker-tools.md`"
+        ),
+        (
             "`copied 12840 bytes from scratch/probe.png to workspace/harness-test/"
-            "reports/02-worker-tools.md`",
-            "delivery to lead scratch (`reports/task-71f8d7-CompleteProbe.md`)",
-            "`ERROR: workspace/.../fresh.txt already exists.`",
+            "reports/02-worker-tools.md`"
+        ),
+        "delivery to lead scratch (`reports/task-71f8d7-CompleteProbe.md`)",
+        "`ERROR: workspace/.../fresh.txt already exists.`",
+        (
             "`ERROR: file does not exist in workspace: "
-            "harness-test/worker-artifacts/no-such-file-42.txt`",
-            "file_info on nonexistent `harness-test/nope/missing.txt` (probe)",
-            "`harness-test/forensics/does-not-exist.txt: no such file or folder`",
-            "untested: compaction/compaction.count, manager-level report_blocker",
-            "read_workspace on `harness-test/worker-artifacts/no-such-file-42.txt`:",
-            "```",
-            "ERROR: file does not exist in workspace: (the path again)",
-            "```",
-            "(`reports/task-a26971-SacrificialWorker.md`, the lead's saved report)",
-        ]
-    )
+            "harness-test/worker-artifacts/no-such-file-42.txt`"
+        ),
+        "file_info on nonexistent `harness-test/nope/missing.txt` (probe)",
+        "`harness-test/forensics/does-not-exist.txt: no such file or folder`",
+        "untested: compaction/compaction.count, manager-level report_blocker",
+        "read_workspace on `harness-test/worker-artifacts/no-such-file-42.txt`:",
+        "```",
+        "ERROR: file does not exist in workspace: (the path again)",
+        "```",
+        "(`reports/task-a26971-SacrificialWorker.md`, the lead's saved report)",
+    ]
+    report = "\n".join(lines)
     missing = [c for c in _claimed_paths(report) if not _in_workspace(base, c, scratch)]
     # Found under game/ (two and three folders down); node_modules isn't searched.
     assert missing == [

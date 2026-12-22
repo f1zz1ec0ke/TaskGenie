@@ -142,7 +142,8 @@ Prompts can be answered in the browser **or** typed in the terminal.
   whole team), **Files** (every file with the agent that wrote it, a
   preview of text and of the pictures agents save, download, and a zip button: "Download release" when the project has a
   `release/` folder, else "Download all"),
-  **Story**,
+  **Story** (running commentary; switch the narrator off or on and pick its
+  voice there, for the session),
   **Stats** (including time each agent spent generating vs. waiting for a
   slot), **Report**, **Sessions** (start / pause / resume / stop / replay
   with a timeline scrubber). Pause (also under the chat) lets every agent
@@ -340,7 +341,7 @@ full list with comments. Key vars:
 | `TASKGENIE_MAX_CONCURRENT_SYSTEM_LLM` | `1` | Most Archivist compactions at once (the Archivist only runs when an agent's context overflowed; agents normally compact themselves, in their own lane) |
 | `TASKGENIE_MAX_SESSIONS` | `3` | Sessions `--serve` runs at once (they share the model queue) |
 | `TASKGENIE_STREAM` | `true` | Stream replies (powers the live view); turn off if your server's streaming is broken |
-| `TASKGENIE_NARRATOR` | `true` | Story Mode narration (an extra LLM call about every 30s that never takes a worker's place: a free slot nobody is waiting for, or an idle reserved one) |
+| `TASKGENIE_NARRATOR` | `true` | Story Mode narration (an extra LLM call about every 30s that never takes a worker's place: a free slot nobody is waiting for, or an idle reserved one). The Story tab switches it off or on for one session |
 | `TASKGENIE_NARRATOR_STYLE` | `cynic` | Who narrates new sessions: `cynic`, `zoomer`, `nature`, `noir`, `sports`, `linkedin`, `bard`, `mission`, `haiku`, `coach`, `surprise` (one at random), or two joined with `+` for a commentary duo that takes turns, each answering the other (`sports+nature`). The Story tab changes it while a session runs |
 | `TASKGENIE_NARRATOR_CONTEXT` | `262144` | Tokens each narrator voice's conversation may use (at most the window). At 80% (or sooner, so the reply still fits) its older turns condense to the lines said in them: it keeps the whole story, only the details go. A server that says it's too long anyway gets it condensed further and asked again |
 | `TASKGENIE_NARRATOR_VOICES` | (none) | A JSON file of your own voices: `{"pirate": {"name": "Pirate", "blurb": "Arr", "style": "A pirate captain who..."}}` |

@@ -49,12 +49,12 @@ from taskgenie.runner import ActiveSession
 from taskgenie.session import Session
 from taskgenie.tools.work import (
     _UNLISTED_DIRS,
+    RELEASE_DIR,
     _safe_open,
     _safe_path,
     _shown_name,
-    walk_files,
-    RELEASE_DIR,
     release_files,
+    walk_files,
     zip_workspace,
 )
 from taskgenie.viewmodel import ViewModel
@@ -632,7 +632,7 @@ class WebApp:
 
         try:
             await asyncio.to_thread(build)
-        except Exception as e:  # (the browser went, a disk error ...)
+        except Exception as e:  # noqa: BLE001 -- the browser went, a disk error ...: the download ends here
             logger.info("export of %s stopped: %s", base.name, e)
             if request.transport is not None:
                 request.transport.close()

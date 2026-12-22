@@ -16,9 +16,11 @@ import {
   ago,
   clip,
   fmtBytes,
+  fmtClock,
   fmtCount,
   fmtDateTime,
   fmtDuration,
+  fmtShort,
   fmtTime,
   isTyping,
   prettyArgs,
@@ -122,6 +124,20 @@ function Icon({ name }) {
 
 function Empty({ title, children }) {
   return html`<div class="empty"><div class="empty-title">${title}</div>${children ? html`<div class="empty-body">${children}</div>` : null}</div>`;
+}
+
+// A text box as tall as its text (up to `max` pixels), and short again once
+// that's sent.
+function GrowingText({ value, max = 180, boxRef, ...rest }) {
+  const own = useRef();
+  const ref = boxRef || own;
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    if (value) el.style.height = `${Math.min(el.scrollHeight + 2, max)}px`;
+  }, [value]);
+  return html`<textarea ref=${ref} value=${value} ...${rest}></textarea>`;
 }
 
 // -- dialogs & toasts ----------------------------------------------------------------
@@ -605,10 +621,11 @@ function Inspector() {
         <div class="row gap wrap"><h2>${agent.name}</h2><${RoleBadge} role=${agent.role} /><${StatusChip} status=${agent.status} />
           ${agent.paused && html`<span class="chip warn">Paused</span>`}
           ${live && html`<span class="chip live-chip">Generating</span>`}</div>
-        <div class="small muted">
-          ${parent ? html`reports to <a href="#" onClick=${(e) => { e.preventDefault(); selectAgent(parent.id); }}>${parent.name}</a> · ` : ""}
-          ${agent.children?.length ? `${agent.children.length} direct reports · ` : ""}
-          active ${ago(agent.last_activity, now)} · ${fmtCount(agent.prompt_tokens + agent.completion_tokens)} tokens
+        <div class="small muted facts">
+          ${parent && html`<span>reports to <a href="#" onClick=${(e) => { e.preventDefault(); selectAgent(parent.id); }}>${parent.name}</a></span>`}
+          ${agent.children?.length > 0 && html`<span>${agent.children.length} direct ${agent.children.length === 1 ? "report" : "reports"}</span>`}
+          <span>active ${ago(agent.last_activity, now)}</span>
+          <span>${fmtCount(agent.prompt_tokens + agent.completion_tokens)} tokens</span>
         </div>
         <${WaitLinks} agent=${agent} agents=${v.agents} />
       </div>
@@ -625,7 +642,7 @@ function Inspector() {
       ${tab === "details" && html`<${DetailsPane} agent=${agent} />`}
     </div>
     ${canControl && agent.role === "ceo" && s.session?.prompt
-      ? html`<div class="composer-hint small muted">The CEO is waiting on you: answer in the card on the left.</div>`
+      ? html`<div class="composer-hint small muted">The CEO is waiting for you: <a href="#" onClick=${(e) => { e.preventDefault(); setView("chat"); }}>answer in the chat</a>.</div>`
       : canControl && html`<${Composer} key=${agent.id} agent=${agent} />`}
   </aside>`;
 }
@@ -637,9 +654,10 @@ function WaitLinks({ agent, agents }) {
   const by = [...agents.values()].filter((a) => a.waiting_on?.includes(agent.id) && a.status === "working");
   if (!on.length && !by.length) return null;
   const link = (a) => html`<a href="#" class="wait-link" onClick=${(e) => { e.preventDefault(); selectAgent(a.id); }}>${a.name}</a>`;
+  const names = (who) => html`${who.slice(0, 5).map((a, i) => html`${i ? ", " : ""}${link(a)}`)}${who.length > 5 ? ` and ${who.length - 5} more` : ""}`;
   return html`<div class="small wait-links">
-    ${on.length > 0 && html`<div>Waiting on ${on.map((a, i) => html`${i ? ", " : ""}${link(a)}`)}</div>`}
-    ${by.length > 0 && html`<div>Holding up ${by.map((a, i) => html`${i ? ", " : ""}${link(a)}`)}</div>`}
+    ${on.length > 0 && html`<div>Waiting on ${names(on)}</div>`}
+    ${by.length > 0 && html`<div>Holding up ${names(by)}</div>`}
   </div>`;
 }
 
@@ -654,10 +672,13 @@ function Controls({ agent }) {
       return null;
     }
   };
-  const pause = async (subtree) => {
-    const r = await act(agent.paused ? "agent_resume" : "agent_pause", { subtree });
-    if (r) toast(`${agent.paused ? "Resumed" : "Pausing at its next turn:"} ${subtree ? `${agent.name} and team (${r.count})` : agent.name}`);
+  const pause = async (resume, subtree) => {
+    const r = await act(resume ? "agent_resume" : "agent_pause", { subtree });
+    if (r) toast(`${resume ? "Resumed" : "Pausing at its next turn:"} ${subtree ? `${agent.name} and team (${r.count})` : agent.name}`);
   };
+  // Someone in the team may still be paused with the lead itself resumed.
+  const pausedBelow = (id) => (view().agents.get(id)?.children || []).some((c) => view().agents.get(c)?.paused || pausedBelow(c));
+  const teamPaused = team && (agent.paused || pausedBelow(agent.id));
   const fire = async () => {
     const reason = await confirmDialog({
       title: `Fire ${agent.name}?`,
@@ -674,8 +695,8 @@ function Controls({ agent }) {
   // already paused).
   const pausable = agent.paused || agent.status === "working";
   return html`<div class="controls">
-    ${pausable && html`<button class="btn small" onClick=${() => pause(false)}><${Icon} name=${agent.paused ? "play" : "pause"} />${agent.paused ? "Resume" : "Pause"}</button>`}
-    ${pausable && team && html`<button class="btn small" onClick=${() => pause(true)}>${agent.paused ? "Resume team" : "Pause team"}</button>`}
+    ${pausable && html`<button class="btn small" onClick=${() => pause(agent.paused, false)}><${Icon} name=${agent.paused ? "play" : "pause"} />${agent.paused ? "Resume" : "Pause"}</button>`}
+    ${team && (pausable || teamPaused) && html`<button class="btn small" onClick=${() => pause(teamPaused, true)}>${teamPaused ? "Resume team" : "Pause team"}</button>`}
     ${team && html`<button class="btn small" onClick=${() => toggleTeam(agent.id)}>${store.collapsed.has(agent.id) ? "Expand team" : "Collapse team"}</button>`}
     ${agent.role !== "ceo" && html`<button class="btn small danger-ghost" onClick=${fire}><${Icon} name="fire" />Fire</button>`}
   </div>`;
@@ -705,21 +726,27 @@ function Composer({ agent }) {
     const t = text.trim();
     if (!t || busy) return;
     setBusy(true);
+    // The box is free at once: what's typed while this one is on its way is
+    // the next message.
+    setText("");
     try {
       const r = await socket.request({ t: "agent_message", agent_id: agent.id, text: t });
-      setText("");
       toast(`Sent to ${agent.name}; delivered ${r.delivery}.`);
     } catch (e) {
       toast(e.message, "error");
+      // Back in the box, before anything typed since. (The box may show
+      // another agent by now: then it's in this one's draft.)
+      const since = agentDrafts.get(agent.id);
+      setText(since ? `${t}\n${since}` : t);
     } finally {
       setBusy(false);
     }
   };
   return html`<div class="composer">
-    <textarea id="composer" rows="2" placeholder=${`Message ${agent.name}… (delivered at its next turn)`} value=${text}
+    <${GrowingText} id="composer" rows="1" max=${160} placeholder=${`Message ${agent.name} (read at its next turn)`} value=${text}
       onFocus=${stopFollowing}
       onInput=${(e) => setText(e.target.value)}
-      onKeyDown=${(e) => e.key === "Enter" && !e.shiftKey && !e.isComposing && (e.preventDefault(), send())}></textarea>
+      onKeyDown=${(e) => e.key === "Enter" && !e.shiftKey && !e.isComposing && (e.preventDefault(), send())} />
     <button class="btn primary" disabled=${busy || !text.trim()} onClick=${send} aria-label="Send"><${Icon} name="send" /></button>
   </div>`;
 }
@@ -932,7 +959,7 @@ function DetailsPane({ agent }) {
       <tr><td>Tool calls</td><td>${agent.tool_calls}</td></tr>
       <tr><td>Errors</td><td>${agent.errors}</td></tr>
       <tr><td>Memory compactions</td><td>${c.count || 0} done${c.skipped ? `, ${c.skipped} skipped` : ""}${c.failed ? `, ${c.failed} failed` : ""}${c.tokens_saved ? ` · saved ${fmtCount(c.tokens_saved)} tokens` : ""}</td></tr>
-      ${agent.inbox_pending > 0 && html`<tr><td>Your messages waiting</td><td>${agent.inbox_pending}</td></tr>`}
+      ${agent.inbox_pending > 0 && html`<tr><td>Messages waiting for it</td><td>${agent.inbox_pending}</td></tr>`}
       <tr><td>Joined</td><td>${fmtTime(agent.spawn_ts)}</td></tr>
       <tr><td>Agent id</td><td class="mono small">${agent.id}</td></tr>
     </table>
@@ -977,7 +1004,7 @@ function AgentLink({ id, name }) {
 }
 
 function ChatEntry({ e, openQuestion, onOption, busy }) {
-  const time = html`<span class="chat-time">${fmtTime(e.ts)}</span>`;
+  const time = html`<span class="chat-time" title=${fmtTime(e.ts)}>${fmtClock(e.ts)}</span>`;
   switch (e.kind) {
     case "user":
       return html`<div class="chat-row me">
@@ -1008,9 +1035,28 @@ function ChatEntry({ e, openQuestion, onOption, busy }) {
     case "mail":
       return html`<div class="chat-mail" title=${e.text}>
         <${AgentLink} id=${e.from_id} name=${e.from_name} />${` ${e.reply ? "replied to" : "→"} `}<${AgentLink} id=${e.to_id} name=${e.to_name} />${": "}<span class="mail-text">${clip(e.text, 280)}</span>${" "}${time}</div>`;
+    case "hires":
+      return html`<div class="chat-system">${e.boss} hired ${e.names.length > 8 ? `${e.names.slice(0, 7).join(", ")} and ${e.names.length - 7} more` : listed(e.names)} ${time}</div>`;
     default:
       return html`<div class=${`chat-system ${e.level === "warn" ? "warn" : ""}`}>${e.text} ${time}</div>`;
   }
+}
+
+function listed(names) {
+  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+// The CEO hiring a dozen managers in a row is one line, not twelve.
+function tidyChat(chat) {
+  const out = [];
+  for (const e of chat) {
+    const m = e.kind === "system" && /^(.+?) hired (.+) as (manager|worker)$/.exec(e.text || "");
+    const last = out[out.length - 1];
+    if (!m) out.push(e);
+    else if (last?.kind === "hires" && last.boss === m[1] && e.ts - last.ts < 120) out[out.length - 1] = { ...last, ts: e.ts, names: [...last.names, m[2]] };
+    else out.push({ id: e.id, ts: e.ts, kind: "hires", boss: m[1], names: [m[2]] });
+  }
+  return out;
 }
 
 // Pause a running session (every agent finishes the turn it's in, then
@@ -1105,15 +1151,23 @@ function ChatView() {
   const send = async () => {
     const t = text.trim();
     if (!t || sending) return;
+    // With the session the text was typed for: if the tab has switched
+    // since, the server refuses rather than send it to another CEO.
+    const to = draftSid.current;
     setSending(true);
+    // The box is free at once: what's typed while this one is on its way is
+    // the next message.
+    setText("");
+    setStick(true);
     try {
-      // With the session the text was typed for: if the tab has switched
-      // since, the server refuses rather than send it to another CEO.
-      await socket.request({ t: "chat_send", text: t, session_id: draftSid.current });
-      setText("");
-      setStick(true);
+      await socket.request({ t: "chat_send", text: t, session_id: to });
     } catch (e) {
       toast(e.message, "error");
+      // Back in that session's box, before anything typed since.
+      const since = chatDrafts.get(to);
+      const back = since ? `${t}\n${since}` : t;
+      chatDrafts.set(to, back);
+      if (draftSid.current === to) setTextState(back);
     } finally {
       setSending(false);
       input.current?.focus();
@@ -1162,8 +1216,10 @@ function ChatView() {
       ${!sess && html`<${Empty} title="Tell the CEO what you need">${serve
         ? "Describe the task below. The CEO hires a team, and you can talk to it here the whole time: ask how it's going, change the plan, answer its questions."
         : "Starting…"}</${Empty}>`}
-      ${chat.map((e) => html`<${ChatEntry} key=${e.id} e=${e} busy=${answering || sending} onOption=${answerOption}
+      ${tidyChat(chat).map((e) => html`<${ChatEntry} key=${e.id} e=${e} busy=${answering || sending} onOption=${answerOption}
         openQuestion=${prompt?.kind === "question" && e === lastQuestion} />`)}
+      ${prompt?.kind === "followup" && prompt.error && html`<div class="callout error chat-callout"><b>The run ended with an error:</b> ${prompt.error}</div>`}
+      ${prompt?.kind === "followup" && prompt.notice && html`<div class="chat-system">${prompt.notice}</div>`}
       <${ChatStatus} ceo=${ceo} prompt=${prompt} />
     </div>
     ${!stick && html`<button class="jump" onClick=${() => setStick(true)}>Latest ↓</button>`}
@@ -1178,25 +1234,40 @@ function ChatView() {
         <button class="btn small danger-ghost" onClick=${abandon}>Abandon the task</button></div>`}
       ${ended && serve && html`<div class="row gap chat-actions"><button class="btn small" onClick=${() => setView("sessions")}>Sessions</button></div>`}
       <div class="chat-input">
-        <textarea ref=${input} rows="1" value=${text} disabled=${!canType} placeholder=${placeholder}
-          onInput=${(e) => { setText(e.target.value); e.target.style.height = "auto"; e.target.style.height = `${Math.min(e.target.scrollHeight, 180)}px`; }}
-          onKeyDown=${onKey}></textarea>
+        <${GrowingText} boxRef=${input} rows="1" value=${text} disabled=${!canType} placeholder=${placeholder}
+          onInput=${(e) => setText(e.target.value)} onKeyDown=${onKey} />
         <button class="btn primary send" aria-label="Send" disabled=${!canType || sending || !text.trim()} onClick=${() => send()}><${Icon} name="send" /></button>
       </div>
     </div>
   </div>`;
 }
 
+// What's typed in the card, per prompt: the card goes away on the Chat tab.
+const promptDrafts = new Map();
+
+// Finished work asks nothing of you: a bar that opens when you want it. What
+// the CEO needs from you (or what went wrong) shows at once.
+const opensItself = (p) => !!p && (p.kind !== "followup" || !!p.error || !!p.notice);
+
 function PromptCard() {
   const s = useStore();
   const p = !s.replay ? s.session?.prompt : null;
-  const [text, setText] = useState("");
+  const [text, setTextState] = useState(() => promptDrafts.get(p?.id) || "");
   const [busy, setBusy] = useState(false);
-  const [min, setMin] = useState(false);
+  const [min, setMin] = useState(() => !opensItself(p) && !text);
   const ref = useRef();
+  const shown = useRef(p?.id);
+  const setText = (t) => {
+    if (t) promptDrafts.set(p?.id, t);
+    else promptDrafts.delete(p?.id);
+    setTextState(t);
+  };
   useEffect(() => {
-    setText("");
-    setMin(false);
+    if (shown.current === p?.id) return;
+    shown.current = p?.id;
+    promptDrafts.clear(); // (the last prompt is over)
+    setTextState("");
+    setMin(!opensItself(p));
   }, [p?.id]);
   // A card floating over the org chart changes the room the chart has:
   // re-fit when it appears, is minimized or goes away.
@@ -1229,9 +1300,18 @@ function PromptCard() {
   const abandon = async () => {
     if (await confirmDialog({ title: "Abandon this task?", body: "The session is saved; you can resume it later.", confirm: "Abandon", danger: true })) send(null, "abandon");
   };
-  if (min) {
-    return html`<button class="prompt-pill" onClick=${() => setMin(false)}>● ${p.kind === "followup" ? "Your turn" : "The CEO needs you"}</button>`;
+  const open = () => {
+    setMin(false);
+    setTimeout(() => ref.current?.focus(), 50);
+  };
+  if (min && p.kind === "followup") {
+    return html`<div class="prompt-bar">
+      <span class="prompt-bar-title"><${StatusDot} status=${p.error ? "error" : "done"} /> ${p.title || "Your turn"}</span>
+      ${(s.session?.report || p.report) && s.view !== "report" && html`<button class="btn small" onClick=${() => setView("report")}>Read the report</button>`}
+      <button class="btn small primary" onClick=${open}>Follow up</button>
+    </div>`;
   }
+  if (min) return html`<button class="prompt-pill" onClick=${open}>● The CEO needs you</button>`;
   const runMode = s.server?.mode === "run";
   const submit = (e) => e.key === "Enter" && (e.ctrlKey || e.metaKey) && text.trim() && send(text.trim());
   // Header and action row stay put; only the middle scrolls, so the
@@ -1268,9 +1348,34 @@ function PromptCard() {
 
 // -- log ---------------------------------------------------------------------------------
 
+// A line starts with whose it is (it's also printed in a terminal); here
+// that has a column of its own.
+function logText(e) {
+  if (e.kind === "session" && e.text?.startsWith("session ")) {
+    const phase = e.text.slice(8);
+    return PHASE[phase]?.label || phase;
+  }
+  const text = String(e.text || "");
+  if (!e.agent_name || !text.startsWith(e.agent_name)) return text;
+  return text.slice(e.agent_name.length).replace(/^[:\s]+/, "");
+}
+
+// A stable key per log entry (they have no id): new lines push old ones out
+// without the rest being drawn again.
+const logKeys = new WeakMap();
+let nextLogKey = 0;
+function logKey(e) {
+  if (!logKeys.has(e)) logKeys.set(e, ++nextLogKey);
+  return logKeys.get(e);
+}
+
+// Lines drawn at once; the rest on request.
+const LOG_PAGE = 300;
+
 function LogView() {
   const s = useStore();
   const v = view();
+  const [pages, setPages] = useState(1);
   const [q, setQ] = useState("");
   const [level, setLevel] = useState("all");
   // Whose lines: everyone, the selected agent, or the selected agent's
@@ -1298,12 +1403,18 @@ function LogView() {
     return v.log.filter((e) =>
       (level === "all" || (level === "problems" ? e.level === "error" || e.level === "warn" : e.level === level)) &&
       (!ids || ids.has(e.agent_id)) &&
-      (!needle || `${e.agent_name} ${e.text}`.toLowerCase().includes(needle))).slice(-800);
+      (!needle || `${e.agent_name} ${e.text}`.toLowerCase().includes(needle)));
   }, [v.log, v.logSeq, q, level, scope, s.selected, v.agents]);
   const selected = s.selected ? v.agents.get(s.selected) : null;
   useEffect(() => {
     if (stick && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
   });
+  // Drawn again only when they change, not on every update of the page.
+  const lines = useMemo(() => items.slice(-LOG_PAGE * pages).map((e) => html`<div key=${logKey(e)} class=${`logline lv-${e.level}`}>
+    <span class="lt">${fmtTime(e.ts)}</span>
+    <a href="#" class="la" title=${e.agent_name} onClick=${(ev) => { ev.preventDefault(); if (view().agents.has(e.agent_id)) selectAgent(e.agent_id); }}>${e.agent_name || "Session"}</a>
+    <span class="lx">${logText(e)}</span></div>`), [items, pages]);
+  const older = items.length - lines.length;
   return html`<div class="logview">
     <div class="filters">
       <input id="log-search" type="search" placeholder="Search the log (/)" value=${q} onInput=${(e) => setQ(e.target.value)} />
@@ -1313,10 +1424,8 @@ function LogView() {
     </div>
     <div class="log" ref=${scroller} onScroll=${(e) => { const el = e.target; setStick(el.scrollHeight - el.scrollTop - el.clientHeight < 40); }}>
       ${items.length === 0 && html`<${Empty} title="Nothing here yet" />`}
-      ${items.map((e) => html`<div class=${`logline lv-${e.level}`}>
-        <span class="lt">${fmtTime(e.ts)}</span>
-        <a href="#" class="la" onClick=${(ev) => { ev.preventDefault(); if (v.agents.has(e.agent_id)) selectAgent(e.agent_id); }}>${e.agent_name}</a>
-        <span class="lx">${e.text}</span></div>`)}
+      ${older > 0 && html`<button class="link small" onClick=${() => { setStick(false); setPages(pages + 1); }}>Show earlier lines (${older})</button>`}
+      ${lines}
     </div>
     ${!stick && html`<button class="jump" onClick=${() => setStick(true)}>Jump to latest ↓</button>`}
   </div>`;
@@ -1381,6 +1490,54 @@ function FileImage({ src, kind, size }) {
   </div>`;
 }
 
+// Files by folder: [[folder, files], ...], those at the top first.
+function byFolder(files) {
+  const folders = new Map();
+  for (const f of files) {
+    const cut = f.path.lastIndexOf("/") + 1;
+    const dir = f.path.slice(0, cut);
+    if (!folders.has(dir)) folders.set(dir, []);
+    folders.get(dir).push(f);
+  }
+  return [...folders].sort(([a], [b]) => (a === "" ? -1 : b === "" ? 1 : a < b ? -1 : 1));
+}
+
+// With more files than this, folders start closed.
+const FILES_OPEN = 80;
+
+function FileList({ files, sel, onPick }) {
+  const [find, setFind] = useState("");
+  const [flipped, setFlipped] = useState(() => new Set()); // folders you opened or closed
+  const needle = find.trim().toLowerCase();
+  const found = useMemo(() => byFolder(needle
+    ? files.filter((f) => f.path.toLowerCase().includes(needle) || f.writes?.some((w) => w.agent_name.toLowerCase().includes(needle)))
+    : files), [files, needle]);
+  const shown = found.reduce((n, [, list]) => n + list.length, 0);
+  const openAll = shown <= FILES_OPEN;
+  const flip = (dir) => {
+    const next = new Set(flipped);
+    if (!next.delete(dir)) next.add(dir);
+    setFlipped(next);
+  };
+  return html`${files.length > 12 && html`<div class="find"><${Icon} name="search" />
+      <input type="search" placeholder=${`Find in ${files.length} files`} aria-label="Find a file by path or writer" value=${find} onInput=${(e) => setFind(e.target.value)} />
+      ${needle && html`<span class="find-n">${shown}</span>`}</div>`}
+    ${found.map(([dir, list]) => {
+      const open = !dir || flipped.has(dir) !== openAll;
+      return html`<div key=${dir} class="folder">
+        ${dir && html`<button class="folder-name mono" aria-expanded=${open} onClick=${() => flip(dir)}><span class=${`twist ${open ? "open" : ""}`}>›</span>${dir}<span class="muted">${list.length}</span></button>`}
+        ${open && list.map((f) => {
+          const last = f.writes?.[f.writes.length - 1];
+          return html`<button key=${f.path} class=${`file ${sel === f.path ? "on" : ""}`} title=${f.path} onClick=${() => onPick(f.path)}>
+            <span class="fpath mono">${f.path.slice(dir.length)}</span>
+            <span class="fmeta small muted">${fmtBytes(f.size)}${last ? html` · <span class="writer">${last.agent_name}</span>` : f.symlink ? " · symlink" : f.hardlink ? " · hardlink (not shown or downloaded)" : ""}</span>
+          </button>`;
+        })}
+      </div>`;
+    })}
+    ${needle && !shown && html`<p class="small muted pane">No file matches.</p>`}`;
+}
+
 function FilesView() {
   const s = useStore();
   const [data, setData] = useState(null);
@@ -1430,13 +1587,7 @@ function FilesView() {
         <${DownloadLink} href=${`/api/export?scope=${hasRelease ? "release" : "all"}&${q}`}
           title=${hasRelease ? "A zip of the release/ folder: what the CEO delivered" : "A zip of the whole project"}><${Icon} name="download" />${hasRelease ? "Download release" : "Download all"}</${DownloadLink}></div>
       ${data.files.length === 0 && html`<${Empty} title="No files yet">Workers write deliverables here with write_workspace.</${Empty}>`}
-      ${data.files.map((f) => {
-        const last = f.writes?.[f.writes.length - 1];
-        return html`<button class=${`file ${sel === f.path ? "on" : ""}`} onClick=${() => setSel(f.path)}>
-          <span class="fpath mono">${f.path}</span>
-          <span class="fmeta small muted">${fmtBytes(f.size)}${last ? html` · <span class="writer">${last.agent_name}</span>` : f.symlink ? " · symlink" : f.hardlink ? " · hardlink (not shown or downloaded)" : ""}</span>
-        </button>`;
-      })}
+      <${FileList} files=${data.files} sel=${sel} onPick=${setSel} />
       ${data.truncated && html`<p class="small muted">Showing the first ${data.files.length} files.</p>`}
       ${data.skipped_dirs?.length > 0 && html`<p class="small muted">Not listed (dependencies, caches): ${data.skipped_dirs.join(", ")}</p>`}
     </div>
@@ -1483,7 +1634,8 @@ function StoryView() {
   useEffect(() => {
     if (stick && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
   });
-  if (!s.server?.narrator && !story.length) return html`<${Empty} title="Story Mode is off">Set TASKGENIE_NARRATOR=true to get running commentary.</${Empty}>`;
+  const on = !!v.session?.narrator_on;
+  const live = sessionRunning();
   const voices = s.server?.narrator_voices || [];
   const nameOf = (id) => voices.find((x) => x.id === id)?.name || id || "Narrator";
   const onScroll = (e) => {
@@ -1494,9 +1646,12 @@ function StoryView() {
   };
   return html`<div class="storyview">
     <div class="story" ref=${scroller} onScroll=${onScroll}>
-      ${s.server?.narrator && html`<${VoicePicker} current=${current} live=${sessionRunning()} />`}
+      ${!v.replay && html`<${VoicePicker} current=${current} live=${live} on=${on} />`}
       ${!story.length
-        ? html`<${Empty} title="The narrator is warming up…">Running commentary on the run appears here every minute or so.</${Empty}>`
+        ? html`<${Empty} title=${!live ? "No story" : on ? "The narrator is warming up…" : "The narrator is off"}>${
+          !live ? "A narrator can comment on a session while it runs."
+            : on ? "Commentary on the run appears here every half minute or so."
+            : "Switched on, it comments on the run every half minute or so (each time is one more call to the model)."}</${Empty}>`
         : story.map((e) => html`<${StoryEntry} entry=${e} nameOf=${nameOf} />`)}
     </div>
     ${!stick && story.length > 0 && html`<button class="jump" onClick=${() => { setStick(true); storyScroll.set(sid, { top: 0, atBottom: true }); }}>Latest ↓</button>`}
@@ -1518,7 +1673,7 @@ function StoryEntry({ entry, nameOf }) {
 }
 
 // Who narrates the running session: a voice, plus a co-host for a duo.
-function VoicePicker({ current, live }) {
+function VoicePicker({ current, live, on }) {
   const voices = useStore().server?.narrator_voices || [];
   const [a, b] = [current[0] || "", current[1] || ""];
   const choose = async (first, second) => {
@@ -1531,26 +1686,41 @@ function VoicePicker({ current, live }) {
       toast(e.message, "error");
     }
   };
+  const toggle = async (e) => {
+    const want = e.target.checked;
+    try {
+      await socket.request({ t: "narrator_on", on: want });
+    } catch (err) {
+      e.target.checked = on; // (nothing changed: neither does the box)
+      toast(err.message, "error");
+    }
+  };
   const options = (selected) => [
     ...voices.map((x) => html`<option value=${x.id} selected=${x.id === selected} title=${x.blurb}>${x.name}</option>`),
     html`<option value="surprise">Surprise me</option>`,
   ];
   const blurb = (id) => voices.find((x) => x.id === id)?.blurb || "";
   return html`<div class="story-bar">
-    <label class="row gap small">Narrator
+    <label class="switch small"><input type="checkbox" role="switch" checked=${live && on} disabled=${!live} onChange=${toggle} />Narrator</label>
+    <label class="row gap small">Voice
       <select disabled=${!live} onChange=${(e) => choose(e.target.value, b)}>${options(a)}</select></label>
     <label class="row gap small">Co-host
       <select disabled=${!live} onChange=${(e) => choose(a, e.target.value)}>
         <option value="" selected=${!b}>None</option>${options(b)}</select></label>
-    <span class="muted small">${live ? [blurb(a), blurb(b)].filter(Boolean).join(" · ") : "Change the voices while a session runs."}</span>
+    <span class="muted small">${!live ? "The narrator can be changed while a session runs." : on ? [blurb(a), blurb(b)].filter(Boolean).join(" · ") : "Off for this session: no calls to the model."}</span>
   </div>`;
 }
+
+// Agents in the table at first: over a thousand rows take seconds to draw.
+const ROWS = 100;
+const NUMBERS = new Set(["llm_calls", "model_seconds", "queued_seconds", "tokens", "tools", "follow_ups_raised"]);
 
 function StatsView() {
   const s = useStore();
   const [stats, setStats] = useState(null);
   const [err, setErr] = useState(null);
   const [sort, setSort] = useState(["tokens", -1]);
+  const [all, setAll] = useState(false); // every agent's row, not just the first
   const sid = s.replay?.sid || s.session?.session_id;
   usePoll(async (stopped) => {
     if (!sid) return;
@@ -1572,45 +1742,54 @@ function StatsView() {
   for (const r of rows) for (const [t, n] of Object.entries(r.tool_calls)) toolTotals[t] = (toolTotals[t] || 0) + n;
   const tools = Object.entries(toolTotals).sort((a, b) => b[1] - a[1]);
   const maxTool = tools[0]?.[1] || 1;
-  const th = (k, label) => html`<th class=${key === k ? "sorted" : ""} onClick=${() => setSort([k, key === k ? -dir : -1])}>${label}${key === k ? (dir < 0 ? " ↓" : " ↑") : ""}</th>`;
+  const th = (k, label) => html`<th class=${`${key === k ? "sorted" : ""} ${NUMBERS.has(k) ? "num" : ""}`} aria-sort=${key === k ? (dir < 0 ? "descending" : "ascending") : undefined} onClick=${() => setSort([k, key === k ? -dir : -1])}>${label}${key === k ? (dir < 0 ? " ↓" : " ↑") : ""}</th>`;
+  // Agents work and wait side by side, so their times add up to more than the
+  // session's own: said per call and as how many at once, the sum only small.
+  const seconds = Math.max(1, stats.duration_seconds || 0);
+  const calls = Math.max(1, stats.llm_calls_total);
+  const model = stats.model_seconds_total || 0;
+  const queued = stats.queued_seconds_total || 0;
+  const atOnce = (total) => (total / seconds >= 10 ? Math.round(total / seconds) : (total / seconds).toFixed(1));
   const cards = [
-    ["Duration", stats.duration_seconds != null ? fmtDuration(stats.duration_seconds) : "–"],
-    ["LLM calls", fmtCount(stats.llm_calls_total)],
-    ["Model time", fmtDuration(stats.model_seconds_total || 0)],
-    ["Waiting for a slot", fmtDuration(stats.queued_seconds_total || 0)],
-    ["Tokens in", fmtCount(stats.prompt_tokens_total)],
-    ...(stats.cached_tokens_total
-      ? [["From the server's cache", `${Math.round((100 * stats.cached_tokens_total) / Math.max(1, stats.prompt_tokens_total))}%`]]
-      : []),
+    ["Time working", stats.duration_seconds != null ? fmtDuration(stats.duration_seconds) : "–", "not counting waits for you"],
+    ["Model calls", fmtCount(stats.llm_calls_total), `${fmtShort(model / calls)} each on average`],
+    ["Replies at once", atOnce(model), `on average; ${fmtDuration(model)} added up`],
+    ["Wait for a slot", fmtShort(queued / calls), "a call, on average"],
+    ["Agents in line", atOnce(queued), `on average; ${fmtDuration(queued)} added up`],
+    ["Tokens in", fmtCount(stats.prompt_tokens_total),
+      stats.cached_tokens_total ? `${Math.round((100 * stats.cached_tokens_total) / Math.max(1, stats.prompt_tokens_total))}% from the server's cache` : null],
     ["Tokens out", fmtCount(stats.completion_tokens_total)],
     ["Tool calls", fmtCount(stats.tool_call_total)],
-    ["Hires / fires", `${stats.hires} / ${stats.fires}`],
-    ["Reviews ✓ / ✗", `${stats.reviews_accepted} / ${stats.reviews_rejected}`],
-    ["Blockers", `${stats.blockers_total} (${stats.blockers_escalated_to_user} to you)`],
+    ["Hired", stats.hires, `${stats.fires} fired`],
+    ["Reviews passed", stats.reviews_accepted, `${stats.reviews_rejected} sent back`],
+    ["Blockers", stats.blockers_total, `${stats.blockers_escalated_to_user} reached you`],
     ["Questions to you", stats.questions_asked],
     ["Follow-ups raised", stats.follow_ups_total],
   ];
   if (stats.estimated_cost) cards.push(["Est. cost", `$${stats.estimated_cost.toFixed(2)}`]);
+  const narrator = [];
   if (stats.narrator_calls) {
     // Story Mode's own calls (in the totals too): long cached conversations
     // growing a turn at a time -- the server deep into context.
     const cachedPct = Math.round((100 * stats.narrator_cached_tokens) / Math.max(1, stats.narrator_prompt_tokens));
-    cards.push(
-      ["Narrator calls", `${fmtCount(stats.narrator_calls)} · ${cachedPct}% cached`],
-      ["Narrator's deepest prompt", `${fmtCount(stats.narrator_deepest_prompt)} tok`],
-      ["Narrator speed", `${Math.round(stats.narrator_completion_tokens / Math.max(0.1, stats.narrator_model_seconds))} tok/s`],
-      ["Narrator condenses", stats.narrator_condenses],
+    narrator.push(
+      `${fmtCount(stats.narrator_calls)} calls, ${cachedPct}% cached`,
+      `deepest prompt ${fmtCount(stats.narrator_deepest_prompt)} tokens`,
+      `${Math.round(stats.narrator_completion_tokens / Math.max(0.1, stats.narrator_model_seconds))} tokens a second`,
+      `${stats.narrator_condenses} condensed`,
     );
   }
   return html`<div class="stats">
-    <div class="cards">${cards.map(([k, v]) => html`<div class="card"><div class="card-k">${k}</div><div class="card-v">${v}</div></div>`)}</div>
+    <div class="cards">${cards.map(([k, v, more]) => html`<div class="card"><div class="card-k">${k}</div><div class="card-v">${v}</div>${more && html`<div class="card-more">${more}</div>`}</div>`)}</div>
+    ${narrator.length > 0 && html`<p class="small muted">The narrator: ${narrator.join(" · ")}.</p>`}
     <div class="stats-grid">
       <div class="tablewrap"><table class="table">
         <thead><tr>${th("name", "Agent")}${th("role_type", "Role")}${th("status", "Status")}${th("llm_calls", "Calls")}${th("model_seconds", "Model")}${th("queued_seconds", "Queued")}${th("tokens", "Tokens")}${th("tools", "Tools")}${th("follow_ups_raised", "Follow-ups")}</tr></thead>
-        <tbody>${rows.map((r) => html`<tr onClick=${() => view().agents.has(r.id) && selectAgent(r.id)}>
+        <tbody>${rows.slice(0, all ? undefined : ROWS).map((r) => html`<tr key=${r.id} onClick=${() => view().agents.has(r.id) && selectAgent(r.id)}>
           <td>${r.name}</td><td><${RoleBadge} role=${r.role_type} /></td><td><${StatusChip} status=${r.status} /></td>
-          <td>${r.llm_calls}</td><td>${fmtDuration(r.model_seconds || 0)}</td><td>${fmtDuration(r.queued_seconds || 0)}</td><td title=${`${r.prompt_tokens} in / ${r.completion_tokens} out`}>${fmtCount(r.tokens)}</td><td>${r.tools}</td><td>${r.follow_ups_raised}</td></tr>`)}</tbody>
-      </table></div>
+          <td class="num">${r.llm_calls}</td><td class="num">${fmtDuration(r.model_seconds || 0)}</td><td class="num">${fmtDuration(r.queued_seconds || 0)}</td><td class="num" title=${`${r.prompt_tokens} in / ${r.completion_tokens} out`}>${fmtCount(r.tokens)}</td><td class="num">${r.tools}</td><td class="num">${r.follow_ups_raised}</td></tr>`)}</tbody>
+      </table>
+      ${rows.length > ROWS && html`<button class="link small table-more" onClick=${() => setAll(!all)}>${all ? `Show the first ${ROWS}` : `Show all ${rows.length} agents`}</button>`}</div>
       <div class="toolbars"><h3>Tools used</h3>${tools.map(([t, n]) => html`<div class="bar"><span class="mono small">${t}</span><span class="bar-track"><span class="bar-fill" style=${`width:${(100 * n) / maxTool}%`}></span></span><span class="small">${n}</span></div>`)}</div>
     </div>
   </div>`;
