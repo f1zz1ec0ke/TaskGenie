@@ -22,7 +22,7 @@ from taskgenie.config import CONFIG
 from taskgenie.interaction import PromptBroker
 from taskgenie.org import current_org
 from taskgenie.prompts import CEO_ROLE_PROMPT
-from taskgenie.runner import RunOptions, SessionRunner, reset_team
+from taskgenie.runner import RunOptions, SessionRunner, plan_resume, reset_team
 from taskgenie.session import PROJECTS_ROOT_ENV, Session
 from tests.helpers import auto_answer, quiet_console
 from tests.test_loop import ScriptedLLM, tc
@@ -173,6 +173,64 @@ async def test_retry_without_previous_followup_keeps_prompt_open(
     print("[retry_without_previous_followup_keeps_prompt_open] OK")
 
 
+class _OneReportLLM(ScriptedLLM):
+    """Completes every turn; keeps the messages that started them."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asked: list[str] = []
+
+    def _respond(self, who, turn, messages):
+        self.asked.append(messages[-1]["content"])
+        return {"content": "", "tool_calls": [tc(f"c{turn}", "complete", report="r")]}
+
+
+async def test_retry_finds_a_followup_given_before_a_resume(tmp_path: Path) -> None:
+    """/retry knew only the follow-ups given since the process started, and
+    not the first one a resumed session was given either."""
+    original_data_dir = CONFIG.data_dir
+    try:
+        session = _setup_session(tmp_path)
+        agent_module.LLM = _OneReportLLM()  # type: ignore[assignment]
+        ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
+        broker = PromptBroker()
+        auto_answer(broker, ["add tests", "/done"])
+        assert await _runner(session, ceo, broker).run(session.data.task) == 0
+
+        # (The session as a resume finds it: a runner that knows nothing.)
+        broker = PromptBroker()
+        prompts = auto_answer(broker, ["/retry", "/done"])
+        assert await _runner(session, ceo, broker).run(plan=plan_resume(session)) == 0
+
+        followups = [h["text"] for h in session.data.history if h["kind"] == "followup"]
+        assert followups == ["add tests", "add tests"], followups
+        assert not any("No previous" in p.data["notice"] for p in prompts)
+    finally:
+        object.__setattr__(CONFIG, "data_dir", original_data_dir)
+    print("[retry_finds_a_followup_given_before_a_resume] OK")
+
+
+async def test_a_followup_can_start_with_a_path(tmp_path: Path) -> None:
+    """ "/workspace/game.py crashes" was refused as an unknown command."""
+    path = "/workspace/game.py crashes on start, fix it"
+    original_data_dir = CONFIG.data_dir
+    try:
+        session = _setup_session(tmp_path)
+        llm = _OneReportLLM()
+        agent_module.LLM = llm  # type: ignore[assignment]
+        ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
+        broker = PromptBroker()
+        prompts = auto_answer(broker, [path, "/undo", "/done"])
+        assert await _runner(session, ceo, broker).run(session.data.task) == 0
+        assert path in llm.asked[1], llm.asked
+        # A command that isn't one still is.
+        assert "Unknown command /undo" in prompts[2].data["notice"]
+        assert len(llm.asked) == 2, llm.asked
+    finally:
+        object.__setattr__(CONFIG, "data_dir", original_data_dir)
+    print("[a_followup_can_start_with_a_path] OK")
+
+
 async def test_reset_fires_team_but_keeps_ceo(tmp_path: Path) -> None:
     """/reset fires every subordinate, records history, keeps CEO + workspace."""
     original_data_dir = CONFIG.data_dir
@@ -219,6 +277,10 @@ async def main() -> int:
         await test_retry_replays_last_followup(Path(d))
     with tempfile.TemporaryDirectory() as d:
         await test_retry_without_previous_followup_keeps_prompt_open(Path(d))
+    with tempfile.TemporaryDirectory() as d:
+        await test_retry_finds_a_followup_given_before_a_resume(Path(d))
+    with tempfile.TemporaryDirectory() as d:
+        await test_a_followup_can_start_with_a_path(Path(d))
     with tempfile.TemporaryDirectory() as d:
         await test_reset_fires_team_but_keeps_ceo(Path(d))
     print("\nAll follow-up loop tests passed.")

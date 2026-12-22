@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -830,7 +831,6 @@ class SessionRunner:
                     logger.warning("final session save failed", exc_info=True)
 
     async def _run(self, message: str | None, plan: ResumePlan | None) -> int:
-        last_followup: str | None = None
         in_place: dict[str, Any] | None = None
         if plan is not None and self.session.data.paused_runs:
             # Paused, then stopped (an update): everyone where they were.
@@ -875,14 +875,12 @@ class SessionRunner:
                 if code is not None:
                     return code
                 nxt = await self._followup_loop(
-                    {"report": result.report or "", "title": "Done: your turn"},
-                    last_followup,
+                    {"report": result.report or "", "title": "Done: your turn"}
                 )
                 if nxt is None:
                     self.phase("ended", outcome="done")
                     self._resume_hint()
                     return 0
-                last_followup = nxt
                 self.session.mark_followup(nxt)
                 message = build_followup_message(nxt)
                 self._stage_turn(message)
@@ -895,12 +893,11 @@ class SessionRunner:
                 await self._save()
                 if self.options.headless:
                     return 0
-                nxt = await self._followup_loop({"title": "Your turn"}, last_followup)
+                nxt = await self._followup_loop({"title": "Your turn"})
                 if nxt is None:
                     self.phase("ended", outcome="done")
                     self._resume_hint()
                     return 0
-                last_followup = nxt
                 self.session.mark_followup(nxt)
                 message = build_followup_message(nxt)
                 self._stage_turn(message)
@@ -991,14 +988,12 @@ class SessionRunner:
             )
             nxt = await self._followup_loop(
                 {"error": error, "title": f"Run ended: {result.kind}"},
-                last_followup,
                 phase="error",
             )
             if nxt is None:
                 self.phase("ended", outcome="error")
                 self._resume_hint()
                 return 1
-            last_followup = nxt
             self.session.mark_followup(nxt)
             message = build_followup_message(nxt)
             self._stage_turn(message)
@@ -1154,7 +1149,6 @@ class SessionRunner:
     async def _followup_loop(
         self,
         data: dict[str, Any],
-        last_followup: str | None,
         phase: str = "awaiting_followup",
     ) -> str | None:
         """Ask for the next follow-up, handling session commands in place.
@@ -1175,12 +1169,21 @@ class SessionRunner:
             if text == "/done":
                 return None
             if text == "/retry":
-                if last_followup is None:
+                # From the session's record: also one given before a resume.
+                last = next(
+                    (
+                        str(h.get("text") or "")
+                        for h in reversed(self.session.data.history)
+                        if h["kind"] == "followup"
+                    ),
+                    None,
+                )
+                if last is None:
                     notice = "No previous follow-up to retry."
                     self.notice(notice, "warn")
                     continue
-                self.notice(f"/retry -- replaying: {last_followup}")
-                return last_followup
+                self.notice(f"/retry -- replaying: {last}")
+                return last
             if text == "/reset":
                 fired = await reset_team(self.session, self.ceo)
                 await self._save()
@@ -1202,7 +1205,8 @@ class SessionRunner:
                 terminal.print_status_tree(self.console, self.ceo)
                 await self._print_stats()
                 continue
-            if text.startswith("/"):
+            # (One word: "/workspace/app.py crashes, fix it" is a follow-up.)
+            if re.fullmatch(r"/[A-Za-z]+", text):
                 notice = f"Unknown command {text}. Try {', '.join(FOLLOWUP_COMMANDS)}."
                 self.notice(notice, "warn")
                 continue
@@ -1273,7 +1277,6 @@ class SessionRunner:
         elif plan.kind == "followup":
             followup = await self._followup_loop(
                 plan.data,
-                None,
                 phase="error" if plan.data.get("error") else "awaiting_followup",
             )
             if followup is None:
