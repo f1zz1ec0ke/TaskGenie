@@ -271,6 +271,192 @@ async def test_a_paused_session_resumes_in_place_after_a_restart(
     print("[a_paused_session_resumes_in_place_after_a_restart] OK")
 
 
+class _AskLLM:
+    """A CEO that asks, then completes with what it was last told."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def model_name(self) -> str:
+        return "ask"
+
+    async def chat(self, messages, tools=None, **_kwargs):
+        from tests.test_sessions import _tc
+
+        self.calls += 1
+        if self.calls == 1:
+            turn = _tc("q", "ask_user", question="Red or blue?")
+        else:
+            turn = _tc("c", "complete", report=str(messages[-1]["content"]))
+        return {"content": "", "tool_calls": [turn]}
+
+
+async def test_an_answer_given_while_paused_survives_a_stop(tmp_path: Path) -> None:
+    """Paused with the CEO's question open, answered, then stopped: where the
+    CEO held with the answer wasn't recorded ("paused" had been saved once
+    already), so the resume asked the user for guidance instead."""
+    from taskgenie.interaction import PromptBroker
+    from taskgenie.runner import RunOptions, SessionManager
+    from tests.helpers import auto_answer, quiet_console
+    from tests.test_sessions import _wait_for
+    from tests.test_web_ui import isolated
+
+    with isolated(tmp_path):
+        llm = _AskLLM()
+        agent_module.LLM = llm  # type: ignore[assignment]
+        broker = PromptBroker()
+        first = SessionManager(
+            broker=broker, console=quiet_console(), options=RunOptions()
+        )
+        try:
+            active = first.start_new("paint it")
+            sid = active.session_id
+            await _wait_for(lambda: broker.pending_for(sid) is not None)
+            await first.pause(sid)
+            await _wait_for(lambda: active.hold == "paused")
+            assert active.session.data.paused_runs == {}, "nobody was running"
+            broker.reply(broker.pending_for(sid).id, "blue")  # type: ignore[union-attr]
+            await _wait_for(
+                lambda: bool(Session.load(sid, agents=False).data.paused_runs)
+            )
+            assert active.hold == "paused" and llm.calls == 1
+        finally:
+            await first.shutdown()
+        broker = PromptBroker()
+        prompts = auto_answer(broker, [None])
+        second = SessionManager(
+            broker=broker, console=quiet_console(), options=RunOptions()
+        )
+        try:
+            await asyncio.wait_for(second.resume(sid).wait(), 10)
+        finally:
+            await second.shutdown()
+    assert [p.kind for p in prompts] == ["followup"], [p.data for p in prompts]
+    assert "blue" in prompts[0].data["report"], prompts[0].data
+    print("[an_answer_given_while_paused_survives_a_stop] OK")
+
+
+async def test_a_pause_is_paused_only_once_its_on_disk(tmp_path: Path) -> None:
+    """A pause whose save failed (a full disk) said "Paused ... nothing is
+    lost" over an old save. It stays "pausing" and saves again."""
+    from taskgenie import runner as runner_module
+    from taskgenie import session as session_module
+    from taskgenie.interaction import PromptBroker
+    from taskgenie.runner import RunOptions, SessionManager
+    from tests.helpers import quiet_console
+    from tests.test_sessions import _TeamLLM, _wait_for
+    from tests.test_web_ui import isolated
+
+    write = session_module._atomic_write_text
+    retry = runner_module.HOLD_SAVE_RETRY_SECONDS
+    failed: list[Path] = []
+
+    def full_disk(path: Path, text: str) -> None:
+        failed.append(path)
+        raise OSError(28, "No space left on device")
+
+    with isolated(tmp_path):
+        llm = _TeamLLM()
+        agent_module.LLM = llm  # type: ignore[assignment]
+        manager = SessionManager(
+            broker=PromptBroker(), console=quiet_console(), options=RunOptions()
+        )
+        runner_module.HOLD_SAVE_RETRY_SECONDS = 0.1
+        try:
+            active = manager.start_new("pause me")
+            await _wait_for(lambda: sum(llm.turns.values()) == 4)
+            session_module._atomic_write_text = full_disk
+            await manager.pause(active.session_id)
+            llm.release.set()
+            await _wait_for(lambda: len(failed) >= 3)  # (it tries again)
+            assert active.hold == "pausing" and active.finishing == 0, active.hold
+            session_module._atomic_write_text = write
+            await _wait_for(lambda: active.hold == "paused")
+            saved = Session.load(active.session_id)
+            assert saved.data.paused_runs, "paused, but where isn't on disk"
+        finally:
+            session_module._atomic_write_text = write
+            runner_module.HOLD_SAVE_RETRY_SECONDS = retry
+            llm.release.set()
+            await manager.shutdown()
+    print("[a_pause_is_paused_only_once_its_on_disk] OK")
+
+
+class _BlockedLeadLLM(_TreeLLM):
+    """`_TreeLLM`, but Lead reports a blocker with Dev at work, and the CEO
+    asks the user about it."""
+
+    async def chat(self, messages, tools=None, **_kwargs):
+        from tests.test_sessions import _tc
+
+        system = messages[0]["content"]
+        who = "Lead" if "ROLE:Lead" in system else "CEO"
+        if "ROLE:Dev" not in system:
+            n = len(self.requests.get(who, []))
+            if (who, n) in (("Lead", 2), ("CEO", 3)):
+                self.requests[who].append([dict(m) for m in messages])
+                call = (
+                    _tc("b", "report_blocker", reason="no key", needs="an API key")
+                    if who == "Lead"
+                    else _tc("q", "ask_user", question="API key?")
+                )
+                return {"content": "", "tool_calls": [call]}
+        return await super().chat(messages, tools)
+
+
+async def test_a_blocked_managers_workers_resume_in_place(tmp_path: Path) -> None:
+    """A blocked manager isn't running, but its workers are: at the pause
+    Dev was between turns, and the resume left it "interrupted" (its manager
+    hadn't "come back")."""
+    from taskgenie.interaction import PromptBroker
+    from taskgenie.runner import RESUMED_NOTE, RunOptions, SessionManager
+    from tests.helpers import quiet_console
+    from tests.test_sessions import _wait_for
+    from tests.test_web_ui import isolated
+
+    with isolated(tmp_path):
+        llm = _BlockedLeadLLM()
+        agent_module.LLM = llm  # type: ignore[assignment]
+        broker = PromptBroker()
+        first = SessionManager(
+            broker=broker, console=quiet_console(), options=RunOptions()
+        )
+        try:
+            active = first.start_new("build the tree")
+            sid = active.session_id
+            await _wait_for(lambda: broker.pending_for(sid) is not None)
+            await _wait_for(lambda: len(llm.requests.get("Dev", [])) == 1)
+            await first.pause(sid)
+            llm.release.set()
+            await _wait_for(lambda: active.hold == "paused")
+        finally:
+            await first.shutdown()
+
+        broker = PromptBroker()
+        second = SessionManager(
+            broker=broker, console=quiet_console(), options=RunOptions()
+        )
+        try:
+            again = second.resume(sid)
+            await _wait_for(lambda: broker.pending_for(sid) is not None)
+            await _wait_for(lambda: len(llm.requests["Dev"]) == 2, timeout=4)
+            org = again.org
+            assert org is not None
+
+            def status() -> dict[str, str]:
+                return {a.name: a.status for a in list(org.agents.values())}
+
+            await _wait_for(lambda: status()["Dev"] == "done")
+            assert status()["Lead"] == "blocked", status()
+            lead = next(a for a in org.agents.values() if a.name == "Lead")
+            unread = await again.call(lead._undelivered_results)
+        finally:
+            await second.shutdown()
+    assert llm.requests["Dev"][1][-1] == {"role": "user", "content": RESUMED_NOTE}
+    assert [r["report"] for r in unread.values()] == ["built"], unread
+    print("[a_blocked_managers_workers_resume_in_place] OK")
+
+
 def test_only_a_history_as_it_was_at_the_pause_resumes_in_place() -> None:
     """`restore_paused_history`: the waits it was in come back (their
     "interrupted" replies from the Stop dropped); between turns, nothing to
@@ -323,6 +509,9 @@ async def _async_tests(root: Path) -> None:
     await test_a_paused_session_finishes_its_turns_then_goes_on(root / "resume")
     await test_a_paused_session_stops_without_losing_anything(root / "stop")
     await test_a_paused_session_resumes_in_place_after_a_restart(root / "in-place")
+    await test_an_answer_given_while_paused_survives_a_stop(root / "answer")
+    await test_a_pause_is_paused_only_once_its_on_disk(root / "full")
+    await test_a_blocked_managers_workers_resume_in_place(root / "blocked")
 
 
 def main() -> int:

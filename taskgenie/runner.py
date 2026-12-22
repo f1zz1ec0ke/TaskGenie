@@ -635,7 +635,9 @@ def reattach_paused_runs(
     task handle -- one that was waiting waits again, one between turns is
     told to continue. Returns the CEO's (its turn is the runner's), or None
     if it wasn't running. An agent whose history doesn't match, or whose
-    manager didn't come back, stays interrupted (resumed the usual way)."""
+    manager was running and didn't come back, stays interrupted (resumed the
+    usual way). (A manager that wasn't running -- blocked, its workers still
+    at it -- has its workers back as it had them.)"""
     runs = session.data.paused_runs or {}
     session.data.paused_runs = None
     org = ceo.org
@@ -653,7 +655,7 @@ def reattach_paused_runs(
         parent = agent.parent
         if agent is not ceo and (
             parent is None
-            or (parent is not ceo and parent.id not in back)
+            or (parent is not ceo and parent.id in runs and parent.id not in back)
             or parent.task_targets.get(handle) != agent.id
         ):
             continue
@@ -752,15 +754,18 @@ class SessionRunner:
         reported, not fatal: nothing is marked saved, so the next save
         writes it all again. Returns whether it was saved."""
         org = self.ceo.org
+        data = self.session.data
+        before = data.paused_runs
         if not org.holding:
-            self.session.data.paused_runs = None
+            data.paused_runs = None
         elif not self._stopping:
             runs = paused_runs(org, self.ceo)
             if runs is not None:
-                self.session.data.paused_runs = runs
+                data.paused_runs = runs
         try:
             await save_snapshot(self.session, self.ceo)
         except OSError as e:
+            data.paused_runs = before  # (what _watch_hold compares with)
             logger.warning("saving %s failed", self.session.session_id, exc_info=True)
             self.notice(
                 f"Couldn't save the session ({e}); will retry at the next save.", "warn"
@@ -1358,6 +1363,9 @@ class _ExitCode(Exception):
 
 _T = TypeVar("_T")
 
+# How long a pause waits to save again after a save failed (a full disk).
+HOLD_SAVE_RETRY_SECONDS = 10.0
+
 # What someone who sends an ended session something is told.
 _ENDED = "This session has ended. Resume it to go on."
 
@@ -1920,24 +1928,42 @@ class SessionManager:
     ) -> None:
         """While the session is paused: how many agents are still finishing
         their turn, told to the UI (at most every 2 s); when none, a save,
-        and "paused". Watches on: one can start again (an answer to a
-        question starts the CEO's turn, which holds at once)."""
+        and "paused" once it's on disk. Watches on: one can start again (an
+        answer to a question starts the CEO's turn, which holds at once),
+        and where it holds is saved too."""
         told_at = 0.0
-        # (A Stop ends the watch: what it cancels isn't "settled".)
-        while org.holding and not active._cancel_requested:
+        data = runner.session.data
+
+        def over() -> bool:
+            # (A Stop ends the watch: what it cancels isn't "settled".)
+            return not org.holding or active._cancel_requested or active.closing
+
+        while not over():
             finishing = sum(1 for a in list(org.agents.values()) if not a.settled())
-            if finishing == 0 and active.hold != "paused":
+            if finishing == 0 and (
+                active.hold != "paused"
+                or paused_runs(org, runner.ceo) != data.paused_runs
+            ):
                 # Saved before it says so: a Stop or a restart from here on
                 # has every agent's history up to its last turn.
-                await runner._save()
-                if not org.holding or active._cancel_requested:
+                saved = await runner._save()
+                if over():
                     return
-                active.hold, active.finishing = "paused", 0
-                runner.notice(
-                    "Paused: every agent has finished its turn and is holding. "
-                    "Resume to go on, or stop the session: nothing is lost."
-                )
-                self._notify("hold", active)
+                if not saved:
+                    # (_save said why.) Not "paused": a Stop now could lose
+                    # what isn't on disk.
+                    if active.hold == "paused" or active.finishing:
+                        active.hold, active.finishing = "pausing", 0
+                        self._notify("hold", active)
+                    await asyncio.sleep(HOLD_SAVE_RETRY_SECONDS)
+                    continue
+                if active.hold != "paused":
+                    active.hold, active.finishing = "paused", 0
+                    runner.notice(
+                        "Paused: every agent has finished its turn and is holding. "
+                        "Resume to go on, or stop the session: nothing is lost."
+                    )
+                    self._notify("hold", active)
             elif finishing and (
                 active.hold == "paused"
                 or (finishing != active.finishing and time.monotonic() - told_at >= 2)
