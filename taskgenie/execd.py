@@ -58,6 +58,7 @@ its timeout and the concurrency cap.)
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import errno
 import json
@@ -779,7 +780,10 @@ def _replies(sock: socket.socket) -> Any:
         while b"\n" in buf:
             line, buf = buf.split(b"\n", 1)
             yield json.loads(line)
-        more = sock.recv(1 << 16)
+        try:
+            more = sock.recv(1 << 16)
+        except ConnectionResetError:  # (it went before it read the request)
+            return
         if not more:
             return
         buf += more
@@ -831,7 +835,8 @@ def run(path: str, cwd: str, argv: list[str], home: str | None = None) -> int:
         )
         return 125
     with sock:
-        _send(sock, request, [0, 1, 2])
+        with contextlib.suppress(ConnectionError):  # (gone already: no reply)
+            _send(sock, request, [0, 1, 2])
         for reply in _replies(sock):
             if "error" in reply:
                 print(f"[taskgenie runner: {reply['error']}]", file=sys.stderr)

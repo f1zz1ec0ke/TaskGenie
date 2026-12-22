@@ -12,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import select
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -699,14 +701,15 @@ def test_a_restart_isnt_out_of_memory() -> None:
                 "--cwd",
                 "/tmp",
                 "--",
-                "sleep",
-                "30",
+                "sh",
+                "-c",
+                "echo up; exec sleep 30",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
-        time.sleep(1)
+        assert client.stdout is not None and client.stdout.readline() == "up\n"
         daemon.send_signal(_signal.SIGTERM)
         _out, err = client.communicate(timeout=30)
         assert "the runner was stopped or restarted" in err, err
@@ -715,6 +718,29 @@ def test_a_restart_isnt_out_of_memory() -> None:
         daemon.kill()
         daemon.wait()
     print("[a_restart_isnt_out_of_memory] OK")
+
+
+def test_a_runner_gone_before_it_read_the_request() -> None:
+    """The client's connection is reset then, not closed: a snippet's output
+    was the client's traceback."""
+    folder = Path(tempfile.mkdtemp())
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(str(folder / "exec.sock"))
+        server.listen()
+        client = subprocess.Popen(
+            [sys.executable, "-I", execd.__file__, "run"]
+            + ["--socket", str(folder / "exec.sock"), "--cwd", "/tmp", "--", "true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        conn, _ = server.accept()
+        select.select([conn], [], [], 30)  # (it's there, and nobody reads it)
+        conn.close()
+        _out, err = client.communicate(timeout=30)
+    assert err == "[taskgenie: the runner stopped mid-run]\n", err
+    assert client.returncode == 125, client.returncode
+    print("[a_runner_gone_before_it_read_the_request] OK")
 
 
 def test_runs_get_the_images_node_commands() -> None:
@@ -831,6 +857,7 @@ def main() -> int:
     test_a_run_cant_stop_its_supervisor()
     test_a_run_starts_clean()
     test_a_restart_isnt_out_of_memory()
+    test_a_runner_gone_before_it_read_the_request()
     test_runs_get_the_images_node_commands()
     test_kills_never_hit_a_reused_pid()
     test_a_restart_after_it_finished_isnt_an_interruption()
