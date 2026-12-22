@@ -794,7 +794,6 @@ async def test_copy_to_workspace_create_mode(tmp_path: Path) -> None:
         scratch_dir = str(scratch)
         workspace_dir = str(ws)
         messages: ClassVar[list] = []
-        read_workspace_paths: ClassVar[set] = set()
 
     result = await _copy_to_workspace(
         _A(), {"scratch_path": "out.bin", "workspace_path": "deliv.bin"}
@@ -818,7 +817,6 @@ async def test_copy_to_workspace_create_refuses_existing(tmp_path: Path) -> None
         scratch_dir = str(scratch)
         workspace_dir = str(ws)
         messages: ClassVar[list] = []
-        read_workspace_paths: ClassVar[set] = set()
 
     result = await _copy_to_workspace(
         _A(),
@@ -848,7 +846,6 @@ async def test_copy_to_workspace_overwrite_warns_after_read(tmp_path: Path) -> N
         scratch_dir = str(scratch)
         workspace_dir = str(ws)
         messages: ClassVar[list] = []
-        read_workspace_paths: ClassVar[set] = {"draft.md"}
         workspace_stamps: ClassVar[dict] = {}
 
     args = {
@@ -882,7 +879,6 @@ async def test_copy_to_workspace_missing_source(tmp_path: Path) -> None:
         scratch_dir = str(scratch)
         workspace_dir = str(ws)
         messages: ClassVar[list] = []
-        read_workspace_paths: ClassVar[set] = set()
 
     result = await _copy_to_workspace(
         _A(), {"scratch_path": "nope.txt", "workspace_path": "out.txt"}
@@ -904,7 +900,7 @@ async def test_copy_from_workspace_basic(tmp_path: Path) -> None:
         scratch_dir = str(scratch)
         workspace_dir = str(ws)
         messages: ClassVar[list] = []
-        read_workspace_paths: ClassVar[set] = set()
+        workspace_stamps: ClassVar[dict] = {}
 
     a = _A()
     result = await _copy_from_workspace(
@@ -912,9 +908,9 @@ async def test_copy_from_workspace_basic(tmp_path: Path) -> None:
     )
     assert "copied" in result, result
     assert (scratch / "local.bin").read_bytes() == b"\x80\x81binary\x00data"
-    # The copy records the workspace path in read_workspace_paths so a
-    # later copy_to_workspace(mode='overwrite') back to it warns.
-    assert "input.bin" in a.read_workspace_paths
+    # The copy is a version it has seen: copy_to_workspace(mode='overwrite')
+    # may go back over it.
+    assert "input.bin" in a.workspace_stamps
     print("[copy_from_workspace_basic] OK")
 
 
@@ -930,7 +926,6 @@ async def test_copy_from_workspace_missing_source(tmp_path: Path) -> None:
         scratch_dir = str(scratch)
         workspace_dir = str(ws)
         messages: ClassVar[list] = []
-        read_workspace_paths: ClassVar[set] = set()
 
     result = await _copy_from_workspace(
         _A(), {"workspace_path": "missing.md", "scratch_path": "local.md"}

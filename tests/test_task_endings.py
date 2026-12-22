@@ -152,14 +152,12 @@ async def test_rehire_starts_afresh() -> None:
         await wait_until_settled(lambda: wkr.status == "working")
         mgr.workspace_stamps["a.txt"] = (1, 2)
         mgr.files_touched["a.txt"] = "workspace"
-        mgr.read_workspace_paths.add("a.txt")
         events = BUS.subscribe()
         out = ceo._tool_rehire(mgr.id, "Owns the docs now.")
         rehired = [e for e in _drained(events) if e.kind == "rehire"]
         assert out.startswith("Rehired Eng") and "1 task(s)" in out, out
         assert rehired[0].data["agent_name"] == "Eng"
-        assert not (mgr.workspace_stamps or mgr.files_touched)
-        assert not (mgr.read_workspace_paths or mgr.blocker_reason)
+        assert not (mgr.workspace_stamps or mgr.files_touched or mgr.blocker_reason)
         assert len(mgr.messages) == 1 and "docs" in mgr.messages[0]["content"]
         await wait_until_settled(lambda: wkr.status == "interrupted")
     finally:

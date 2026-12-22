@@ -427,7 +427,6 @@ def test_file_safety() -> None:
 
     a = _agent_with_folders()
     ws = Path(a.workspace_dir)
-    a.read_workspace_paths = set()
     a.files_touched = {}
 
     # An edit: mode kept.

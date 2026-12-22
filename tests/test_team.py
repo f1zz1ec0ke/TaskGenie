@@ -210,14 +210,14 @@ async def test_rehire_refuses_running_child_and_resets_state() -> None:
 
         kid._set_status("done")
         kid._compaction_floor = 50
-        kid.read_workspace_paths = {"game.py"}
+        kid.workspace_stamps = {"game.py": (1, 2)}
         kid._usage_anchor = (10, 999)
         while not q.empty():
             q.get_nowait()
         assert "Rehired" in boss._tool_rehire(kid.id, "new charter")
         assert kid.status == "idle"
         assert kid._compaction_floor == 0
-        assert kid.read_workspace_paths == set()
+        assert kid.workspace_stamps == {}
         assert kid._usage_anchor is None
         events = [q.get_nowait() for _ in range(q.qsize())]
         assert any(

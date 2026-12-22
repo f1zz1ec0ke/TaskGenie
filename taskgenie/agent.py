@@ -579,10 +579,6 @@ class Agent:
         self.blocker_reason: str = ""
         self.blocker_needs: str = ""
         self.follow_ups: list[dict[str, Any]] = []
-        # Paths this agent has called read_workspace on. Persistent across
-        # turns so the lost-update warning in _write_workspace still fires
-        # after the Archivist has compacted the original tool_call away.
-        self.read_workspace_paths: set[str] = set()
         # path -> "workspace" / "scratch": files this agent wrote, for the
         # fact sheet a compaction adds (the history it came from is gone).
         self.files_touched: dict[str, str] = {}
@@ -676,7 +672,6 @@ class Agent:
             "blocker_needs": self.blocker_needs,
             "follow_ups": self.follow_ups,
             "follow_ups_delivered": self._follow_ups_delivered,
-            "read_workspace_paths": sorted(self.read_workspace_paths),
             "compaction_floor": self._compaction_floor,
             "told_date": self._told_date,
             "compaction_stats": dict(self.compaction_stats),
@@ -778,7 +773,6 @@ class Agent:
         agent._follow_ups_delivered = d.get(
             "follow_ups_delivered", len(agent.follow_ups)
         )
-        agent.read_workspace_paths = set(d.get("read_workspace_paths", []) or [])
         # (An older session has none: from its whole history on, or it would
         # compact again at its first turn.)
         agent._compaction_floor = d.get("compaction_floor", len(agent.messages))
@@ -786,7 +780,7 @@ class Agent:
         agent._told_date = d.get("told_date")
         # Restore compaction telemetry from the snapshot; default to a
         # zeroed-out shape so resumed sessions still track activity from
-        # the new run (cumulative across resumes, like read_workspace_paths).
+        # the new run (cumulative across resumes).
         saved_stats = d.get("compaction_stats") or {}
         agent.compaction_stats = {
             "count": int(saved_stats.get("count", 0)),
@@ -3801,7 +3795,6 @@ class Agent:
         # Files the old charter read or wrote: kept, the new one could
         # overwrite a version it has never seen, and its fact sheet named
         # files as its own work.
-        self.read_workspace_paths = set()
         self.workspace_stamps = {}
         self.files_touched = {}
         self._items_changed(self.deliverables.end(f"{self.name} got a new charter"))

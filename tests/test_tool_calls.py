@@ -536,7 +536,6 @@ async def test_the_live_runs_tool_slips() -> None:
         name="Dev",
         scratch_dir=work.scratch_for("Dev-r6", str(CONFIG.work_dir / "r6" / "scratch")),
         workspace_dir=tempfile.mkdtemp(),
-        read_workspace_paths=set(),
         workspace_stamps={},
     )
     out = await work._exec_code(agent, {"code": "print(6 * 7)"})

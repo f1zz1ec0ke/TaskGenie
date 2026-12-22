@@ -348,7 +348,6 @@ async def test_append_mode_atomic_for_small_payloads(tmp_path: Path) -> None:
         workspace_dir = str(ws)
         scratch_dir = str(ws)
         messages: ClassVar[list] = []
-        read_workspace_paths: ClassVar[set] = set()
 
     payload_a = "A" * 1024 + "\n"
     payload_b = "B" * 1024 + "\n"
@@ -420,23 +419,6 @@ async def test_scratch_files_can_be_edited() -> None:
 # -- only a version it has seen is overwritten --------------------------------------
 
 
-async def test_read_workspace_records_path_in_persistent_set(tmp_path: Path) -> None:
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    (ws / "doc.md").write_text("v1", encoding="utf-8")
-
-    class _FakeAgent:
-        workspace_dir = str(ws)
-        scratch_dir = str(ws)
-        messages: ClassVar[list] = []
-        read_workspace_paths: ClassVar[set] = set()
-
-    a = _FakeAgent()
-    await _read_workspace(a, {"path": "doc.md"})
-    assert "doc.md" in a.read_workspace_paths, a.read_workspace_paths
-    print("[read_workspace_records_path_in_persistent_set] OK")
-
-
 # What an agent has read is kept apart from its messages, so the check
 # survives a compaction that wipes the original read_workspace tool_call.
 async def test_lost_update_warning_survives_compaction(tmp_path: Path) -> None:
@@ -444,7 +426,6 @@ async def test_lost_update_warning_survives_compaction(tmp_path: Path) -> None:
     (simulating compaction). What it saw survives outside the history: an
     overwrite of that version goes through, one of a version changed since
     is refused."""
-    from taskgenie.tools.work import _read_workspace
 
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -454,7 +435,6 @@ async def test_lost_update_warning_survives_compaction(tmp_path: Path) -> None:
         workspace_dir = str(ws)
         scratch_dir = str(ws)
         messages: ClassVar[list] = []
-        read_workspace_paths: ClassVar[set] = set()
         workspace_stamps: ClassVar[dict] = {}
 
     agent = _FakeAgent()
@@ -477,13 +457,10 @@ async def test_lost_update_warning_survives_path_form_drift(tmp_path: Path) -> N
     ws.mkdir()
     (ws / "game.py").write_text("v1", encoding="utf-8")
 
-    from taskgenie.tools.work import _read_workspace
-
     class _FakeAgent:
         workspace_dir = str(ws)
         scratch_dir = str(ws)
         messages: ClassVar[list] = []
-        read_workspace_paths: ClassVar[set] = set()
         workspace_stamps: ClassVar[dict] = {}
 
     # Read under one form, overwrite under another: the same file, seen.
@@ -516,7 +493,6 @@ async def test_a_failed_read_isnt_seeing_the_file(tmp_path: Path) -> None:
         workspace_dir = str(ws)
         scratch_dir = str(ws)
         messages: ClassVar[list] = []
-        read_workspace_paths: ClassVar[set] = set()
         workspace_stamps: ClassVar[dict] = {}
 
     agent = _FakeAgent()
@@ -551,7 +527,7 @@ async def test_copy_from_workspace_records_on_the_loop() -> None:
         out = await work._copy_from_workspace(
             dev, {"workspace_path": "data.csv", "scratch_path": "d.csv"}
         )
-        assert out.startswith("copied") and "data.csv" in dev.read_workspace_paths
+        assert out.startswith("copied") and "data.csv" in dev.workspace_stamps
     finally:
         restore()
     print("[copy_from_workspace_records_on_the_loop] OK")
@@ -712,7 +688,6 @@ async def test_files_snippets_and_names_pass3(tmp_path: Path) -> None:
         name="Dev",
         scratch_dir=work.scratch_for("Dev-p3", str(CONFIG.work_dir / "p3" / "scratch")),
         workspace_dir=str(ws),
-        read_workspace_paths=set(),
         workspace_stamps={},
     )
     (ws / "doc.md").write_text("v1", encoding="utf-8")
@@ -769,9 +744,6 @@ async def _async_tests(root: Path) -> None:
     await test_concurrent_edits_both_land()
     await test_append_mode_atomic_for_small_payloads(root / "append-mode-atomic")
     await test_scratch_files_can_be_edited()
-    await test_read_workspace_records_path_in_persistent_set(
-        root / "read-workspace-records"
-    )
     await test_lost_update_warning_survives_compaction(root / "lost-update-warning")
     await test_lost_update_warning_survives_path_form_drift(
         root / "lost-update-warning-survives"
@@ -793,7 +765,6 @@ def main() -> int:
         "edit-workspace-writes",
         "edit-workspace-happy",
         "append-mode-atomic",
-        "read-workspace-records",
         "lost-update-warning",
         "lost-update-warning-survives",
         "failed-read-does",

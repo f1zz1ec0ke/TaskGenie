@@ -179,7 +179,6 @@ async def test_write_workspace_refuses_to_follow_planted_symlink(
         workspace_dir = str(base)
         scratch_dir = str(base)
         messages: ClassVar[list] = []
-        read_workspace_paths: ClassVar[set] = set()
 
     # _safe_path resolves through the existing symlink, target lands
     # outside base, ValueError is the surface. The dispatcher wraps that
@@ -316,7 +315,6 @@ async def test_hardlink_write_through_refused(tmp_path: Path) -> None:
         workspace_dir = str(base)
         scratch_dir = str(base)
         messages: ClassVar[list] = []
-        read_workspace_paths: ClassVar[set] = set()
 
     # mode='overwrite' is the dangerous path (mode='create' would EEXIST).
     result = await _write_workspace(
@@ -348,7 +346,6 @@ async def test_hardlink_read_disclosure_refused(tmp_path: Path) -> None:
         workspace_dir = str(base)
         scratch_dir = str(base)
         messages: ClassVar[list] = []
-        read_workspace_paths: ClassVar[set] = set()
 
     result = await _read_workspace(_FakeAgent(), {"path": "info.md"})
     assert "ERROR" in result and "hardlink" in result.lower(), result

@@ -1196,7 +1196,7 @@ def _workspace_or_error(agent: Any) -> Path | str:
 
 def _normalize_workspace_path(p: str) -> str:
     """Canonicalise a workspace-relative path so `./game.py`, `game.py`,
-    and `dir/../game.py` all hash to the same key in `read_workspace_paths`."""
+    and `dir/../game.py` are the same key in `workspace_stamps`."""
     return os.path.normpath(p)
 
 
@@ -1212,14 +1212,8 @@ async def _read_workspace(agent: Any, args: dict[str, Any]) -> str:
         _under_file_lock, read_and_stamp, agent, args, args.get("path")
     )
     if read:
-        # Record so write_workspace(mode='overwrite') can warn the agent
-        # about read-then-overwrite (lost-update anti-pattern) even after a
-        # compaction took the original tool_call out of agent.messages.
-        # Normalised so `./foo` and `foo` are the same lookup key. Here, on
-        # the agent's loop: its saves read this set.
-        paths = getattr(agent, "read_workspace_paths", None)
-        if paths is not None:
-            paths.add(_normalize_workspace_path(args["path"]))
+        # Kept apart from its messages: a compaction may take this call, and
+        # the version it read is still one it may replace.
         _record_seen(agent, args["path"], stamp)
     return text
 
@@ -2617,9 +2611,6 @@ async def _copy_from_workspace(agent: Any, args: dict[str, Any]) -> str:
         # Recorded as _read_workspace does (here, on the agent's loop): the
         # copy can go back over the version it was made from.
         _record_seen(agent, args["workspace_path"], stamp)
-        paths = getattr(agent, "read_workspace_paths", None)
-        if paths is not None:
-            paths.add(_normalize_workspace_path(args["workspace_path"]))
     return result
 
 
