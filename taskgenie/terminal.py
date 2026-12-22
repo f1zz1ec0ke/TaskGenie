@@ -12,6 +12,7 @@ markup, so an agent can't restyle (or garble) the terminal.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import stat
 import sys
@@ -30,6 +31,8 @@ from rich.tree import Tree
 from taskgenie.config import CONFIG
 from taskgenie.events import BUS, Event
 from taskgenie.interaction import Prompt
+
+logger = logging.getLogger(__name__)
 
 _EVENT_KINDS = frozenset(
     {
@@ -132,7 +135,12 @@ class EventPrinter:
     async def _run(self) -> None:
         assert self._queue is not None
         while True:
-            self.print_event(await self._queue.get())
+            event = await self._queue.get()
+            try:
+                self.print_event(event)
+            except Exception:
+                # That event's line, not every later one.
+                logger.warning("couldn't print a %s event", event.kind, exc_info=True)
 
     def print_event(self, event: Event) -> None:
         """Print one event's line, if it gets one."""
@@ -164,8 +172,9 @@ class EventPrinter:
 # Control characters other than newline and tab. Rich's Text stops markup
 # but passes these through, so agent text could otherwise write the
 # clipboard (OSC 52), retitle the window, or redraw the prompt being
-# answered.
-_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# answered. And lone surrogates (half an emoji, a file name that isn't
+# UTF-8): they can't be encoded, so printing one raised.
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
 
 
 def clean(text: Any) -> str:

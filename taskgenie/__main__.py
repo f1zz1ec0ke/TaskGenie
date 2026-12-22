@@ -663,8 +663,9 @@ def cli() -> None:
         default=None,
         metavar="PATH",
         help=(
-            "Also write a copy of the CEO's report to PATH. Format is inferred "
-            "from the extension: .md, .html, or .json. The deliverable FILES "
+            "Also write a copy of the CEO's report to PATH (its folder must "
+            "exist). Format is inferred from the extension: .md, .html, or "
+            ".json. The deliverable FILES "
             "the team produces always land in ./TaskGenie/<project>/."
         ),
     )
@@ -751,6 +752,13 @@ def cli() -> None:
         )
     if args.port is not None and not (0 < args.port < 65536):
         parser.error("--port must be between 1 and 65535")
+    if args.output is not None:
+        # Now, not after the whole run.
+        output = args.output.expanduser()
+        if output.is_dir():
+            parser.error(f"--output {output} is a folder: name a file in it")
+        if not output.parent.is_dir():
+            parser.error(f"--output: there's no folder {output.parent}")
 
     try:
         code = asyncio.run(

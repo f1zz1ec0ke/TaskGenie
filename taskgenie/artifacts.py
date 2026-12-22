@@ -15,12 +15,11 @@ from __future__ import annotations
 import datetime as _dt
 import html as _htmllib
 import json
-import shutil
 from pathlib import Path
 from typing import Any
 
 from taskgenie.agent import Agent
-from taskgenie.session import Session, _atomic_write_text
+from taskgenie.session import Session, _atomic_write_text, encode_text
 
 _HTML_CSS = """\
 body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
@@ -218,33 +217,16 @@ def final_snapshot(ceo: Agent) -> dict[str, Any]:
     return {"agents": _agent_tree(ceo), "ceo_follow_ups": list(ceo.follow_ups)}
 
 
-def write_final(
+def report_documents(
     session: Session,
     ceo: Agent | dict[str, Any],
     report: str,
     stats: dict[str, Any] | None,
-    extra_output: Path | None = None,
-) -> dict[str, Path]:
-    """Write final.{md,html,json} into the session dir.
-
-    If extra_output is given, also writes a copy there with format inferred
-    from its extension (.md, .html, or .json; anything else gets .md
-    appended).
-
-    Returns {format: path} for every artifact written, so the caller can
-    print the paths.
-    """
-    # The live CEO (from the loop), or what final_snapshot read of it.
+) -> dict[str, str]:
+    """The report in every format it's written in: {"md", "html", "json"}
+    -> text. `ceo`: the live CEO (from its loop), or what `final_snapshot`
+    read of it."""
     snap = ceo if isinstance(ceo, dict) else final_snapshot(ceo)
-    session_dir = session.root_dir
-    session_dir.mkdir(parents=True, exist_ok=True)
-
-    md_path = session_dir / "final.md"
-    html_path = session_dir / "final.html"
-    json_path = session_dir / "final.json"
-
-    _atomic_write_text(md_path, report or "(no answer)\n")
-
     meta = {
         "task": session.data.task[:120],
         "session": session.session_id,
@@ -256,8 +238,6 @@ def write_final(
         body_html=html_body,
         meta=meta,
     )
-    _atomic_write_text(html_path, html_doc)
-
     bundle: dict[str, Any] = {
         "task": session.data.task,
         "session_id": session.session_id,
@@ -269,23 +249,29 @@ def write_final(
         "agents": snap["agents"],
         "history": list(session.data.history),
     }
-    _atomic_write_text(
-        json_path, json.dumps(_safe_jsonable(bundle), indent=2, default=str)
-    )
+    return {
+        "md": report or "(no answer)\n",
+        "html": html_doc,
+        "json": json.dumps(_safe_jsonable(bundle), indent=2, default=str),
+    }
 
-    paths: dict[str, Path] = {"md": md_path, "html": html_path, "json": json_path}
 
-    if extra_output is not None:
-        dest = Path(extra_output).expanduser()
-        suffix = dest.suffix.lower()
-        if suffix == ".html":
-            dest.write_text(html_doc, encoding="utf-8")
-        elif suffix == ".json":
-            dest.write_text(json_path.read_text(encoding="utf-8"), encoding="utf-8")
-        else:
-            if not suffix:
-                dest = dest.with_suffix(".md")
-            shutil.copyfile(md_path, dest)
-        paths["extra"] = dest
-
+def write_final(session: Session, docs: dict[str, str]) -> dict[str, Path]:
+    """Write `report_documents` as final.{md,html,json} into the session
+    dir. Returns {format: path}, so the caller can print the paths."""
+    session.root_dir.mkdir(parents=True, exist_ok=True)
+    paths = {fmt: session.root_dir / f"final.{fmt}" for fmt in docs}
+    for fmt, text in docs.items():
+        _atomic_write_text(paths[fmt], text)
     return paths
+
+
+def write_output(output: Path, docs: dict[str, str]) -> Path:
+    """Write the copy --output asked for: .html and .json by its extension,
+    the markdown for any other (.md is added when it has none). Returns
+    where it went."""
+    dest = output.expanduser()
+    if not dest.suffix:
+        dest = dest.with_suffix(".md")
+    dest.write_bytes(encode_text(docs.get(dest.suffix.lower()[1:], docs["md"])))
+    return dest

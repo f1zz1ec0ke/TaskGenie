@@ -84,7 +84,9 @@ in the container too:
 ```bash
 alias tg='docker compose exec taskgenie taskgenie'
 
-# New task, headless (CI/scripting): no web UI, no prompts
+# New task, headless (CI/scripting): no web UI, no prompts. The result goes
+# to stdout. Exit code: 0 done, 1 error, 2 it needs you (a question, a
+# blocker: resume it without --headless to answer)
 tg --headless "Summarize this codebase"
 tg --json "Compare cloud GPU pricing" -o /projects/report.html
 

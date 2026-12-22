@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from taskgenie import agent as agent_module
 from taskgenie.agent import Agent
-from taskgenie.artifacts import write_final
+from taskgenie.artifacts import report_documents, write_final, write_output
 from taskgenie.config import CONFIG
 from taskgenie.interaction import PromptBroker
 from taskgenie.org import current_org
@@ -136,7 +136,7 @@ async def test_ask_user_round_trip(tmp_path: Path) -> None:
 
 
 def test_artifact_extensions(tmp_path: Path) -> None:
-    """write_final infers format from --output extension: .md / .html / .json / fallback."""
+    """--output's format is inferred from its extension: .md / .html / .json / fallback."""
     object.__setattr__(CONFIG, "data_dir", str(tmp_path))
     CONFIG.sessions_dir.mkdir(parents=True, exist_ok=True)
     os.environ[PROJECTS_ROOT_ENV] = str(tmp_path / "projects")
@@ -145,32 +145,36 @@ def test_artifact_extensions(tmp_path: Path) -> None:
     current_org().scratch_root = str(session.scratch_root)
     ceo = Agent(name="CEO", role_type="ceo", system_prompt=CEO_ROLE_PROMPT)
     report = "# Hello\n\nThis is the report.\n"
+    docs = report_documents(session, ceo, report, stats=None)
+    paths = write_final(session, docs)
+    assert {k: p.name for k, p in paths.items()} == {
+        "md": "final.md",
+        "html": "final.html",
+        "json": "final.json",
+    }
 
     # .md target
     md_target = tmp_path / "out.md"
-    paths = write_final(session, ceo, report, stats=None, extra_output=md_target)
-    assert paths["extra"] == md_target and md_target.exists()
+    assert write_output(md_target, docs) == md_target
     assert "Hello" in md_target.read_text()
 
     # .html target
     html_target = tmp_path / "out.html"
-    paths = write_final(session, ceo, report, stats=None, extra_output=html_target)
-    assert paths["extra"] == html_target
+    assert write_output(html_target, docs) == html_target
     assert "<!doctype html>" in html_target.read_text()[:80]
     assert "<h1" in html_target.read_text()
 
     # .json target
     json_target = tmp_path / "out.json"
-    paths = write_final(session, ceo, report, stats=None, extra_output=json_target)
+    assert write_output(json_target, docs) == json_target
     bundle = json.loads(json_target.read_text())
     assert bundle["report"] == report
 
     # No extension -> .md appended
     bare_target = tmp_path / "out_no_ext"
-    paths = write_final(session, ceo, report, stats=None, extra_output=bare_target)
     expected = bare_target.with_suffix(".md")
+    assert write_output(bare_target, docs) == expected
     assert expected.exists()
-    assert paths["extra"] == expected
 
     print("[artifact_extensions] OK")
 

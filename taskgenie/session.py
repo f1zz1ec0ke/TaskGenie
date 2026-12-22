@@ -1085,9 +1085,16 @@ def _atomic_write_json(path: Path, obj: Any, *, indent: int | None) -> None:
     _atomic_write_text(path, json.dumps(obj, indent=indent, default=str))
 
 
+def encode_text(text: str) -> bytes:
+    """Text a model wrote, as UTF-8. Half of a surrogate pair (a model cut
+    off an emoji's escape) has no encoding: it's written as "?", not raised
+    -- one in the final report ended the session as a crash."""
+    return text.encode("utf-8", "replace")
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     """Write `text` to `path` atomically (temp file + fsync + os.replace)."""
-    _atomic_write_bytes(path, text.encode("utf-8"))
+    _atomic_write_bytes(path, encode_text(text))
 
 
 def _take_run_lock(root: Path, make: bool = True) -> int:

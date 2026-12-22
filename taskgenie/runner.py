@@ -43,10 +43,12 @@ from taskgenie.artifacts import (
     REPORT_HTML_VERSION,
     final_snapshot,
     render_report,
+    report_documents,
     write_final,
+    write_output,
 )
 from taskgenie.config import CONFIG
-from taskgenie.event_logger import JSONLEventLogger
+from taskgenie.event_logger import JSONLEventLogger, iter_events
 from taskgenie.events import BUS, SESSION_ID, Event
 from taskgenie.interaction import FOLLOWUP_COMMANDS, PromptBroker
 from taskgenie.live import LIVE
@@ -55,7 +57,7 @@ from taskgenie.narrator import StoryNarrator
 from taskgenie.org import CURRENT_ORG, Org
 from taskgenie.prompts import CEO_ROLE_PROMPT
 from taskgenie.result import RunResult
-from taskgenie.session import Session
+from taskgenie.session import Session, encode_text
 from taskgenie.tools import jobs
 from taskgenie.tools.registry import REGISTRY
 from taskgenie.tools.work import (
@@ -268,10 +270,9 @@ def write_project_readme(
             target = base / REPORT_FILE
     # Replaced whole, never through a link (agents' code can change the
     # project folder while this writes): see replace_safe.
-    replace_safe(target, base, text.encode("utf-8"))
-    digest = (
-        hashlib.sha256(text.encode("utf-8")).hexdigest() if target == readme else None
-    )
+    content = encode_text(text)
+    replace_safe(target, base, content)
+    digest = hashlib.sha256(content).hexdigest() if target == readme else None
     return target, digest
 
 
@@ -777,7 +778,10 @@ class SessionRunner:
     def notice(self, text: str, level: str = "info") -> None:
         self._publish("session", notice=text, level=level)
         if not self.options.headless:
-            self.console.print(Text(text, style="yellow" if level == "warn" else "dim"))
+            # (Can carry agent text, or the user's: a /retry's follow-up.)
+            self.console.print(
+                Text(terminal.clean(text), style="yellow" if level == "warn" else "dim")
+            )
 
     def _err(self, text: str) -> None:
         # Often carries agent text (a question, a blocker's reason).
@@ -791,6 +795,8 @@ class SessionRunner:
         """Drive the session until it ends. Returns the CLI exit code:
         0 done / ended, 1 error, 2 abandoned / needs input in headless mode,
         130 interrupted."""
+        with contextlib.suppress(FileNotFoundError):
+            self._log_start = self.session.events_path.stat().st_size
         autosave = (
             asyncio.create_task(self._autosave(), name="autosave")
             if CONFIG.autosave_seconds > 0
@@ -892,7 +898,7 @@ class SessionRunner:
                 self.session.mark_standby(result.report)
                 await self._save()
                 if self.options.headless:
-                    return 0
+                    return await self._finish_headless_standby(result)
                 nxt = await self._followup_loop({"title": "Your turn"})
                 if nxt is None:
                     self.phase("ended", outcome="done")
@@ -914,7 +920,7 @@ class SessionRunner:
                 )
                 await self._save()
                 if self.options.headless:
-                    return await self._headless_needs_input(
+                    return self._headless_needs_input(
                         f"CEO asked a question (not supported in headless mode): "
                         f"{result.question}"
                     )
@@ -949,7 +955,7 @@ class SessionRunner:
                 )
                 await self._save()
                 if self.options.headless:
-                    return await self._headless_needs_input(
+                    return self._headless_needs_input(
                         f"CEO is blocked: {result.reason or '(no reason)'} "
                         f"| needs: {result.needs or '(none)'}"
                     )
@@ -984,7 +990,7 @@ class SessionRunner:
                 self._err(f"error: {result.kind}: {error}")
                 return 1
             self.console.print(
-                Text(f"{result.kind.upper()}: {error}", style="red"),
+                Text(terminal.clean(f"{result.kind.upper()}: {error}"), style="red"),
             )
             nxt = await self._followup_loop(
                 {"error": error, "title": f"Run ended: {result.kind}"},
@@ -1087,23 +1093,7 @@ class SessionRunner:
         await self._save()
         stats = await self._stats()  # once per turn, for the artifacts and the panel
         stats_dict = stats_module.to_dict(stats) if stats is not None else None
-        paths: dict[str, Any] = {}
-        try:
-            # In a thread: rendering and writing a long report would hold up
-            # the session's agents.
-            paths = await asyncio.to_thread(
-                write_final,
-                self.session,
-                final_snapshot(self.ceo),  # read here, on the agents' loop
-                report,
-                stats_dict,
-                extra_output=self.options.extra_output,
-            )
-        except Exception as e:  # noqa: BLE001 -- reported; writing artifacts must not fail a finished run
-            if self.options.headless:
-                self._err(f"warning: failed to write artifacts: {e}")
-            else:
-                self.console.print(Text(f"Failed to write artifacts: {e}", style="red"))
+        paths = await self._write_artifacts(report, stats_dict)
         # Rendered here, in a thread, once: the web UI's loop (every
         # session's view) stalled seconds on a long report.
         report_html, excerpt_html = await asyncio.to_thread(render_report, report)
@@ -1120,16 +1110,8 @@ class SessionRunner:
             ts=time.time(),
         )
 
-        if self.options.json_output:
-            emit_json_result(
-                "done", session=self.session, report=report, stats_dict=stats_dict
-            )
-            return 0
         if self.options.headless:
-            self._err(f"done: session {self.session.session_id}")
-            # (Agent text: no control characters reach the terminal.)
-            print(terminal.clean(report) or "(no answer)", file=sys.stdout)
-            return 0
+            return self._print_headless(report, stats_dict)
 
         terminal.print_report(self.console, report)
         if stats is not None:
@@ -1145,6 +1127,74 @@ class SessionRunner:
             Text(f"Session saved as {self.session.session_id}", style="dim")
         )
         return None
+
+    async def _write_artifacts(
+        self, report: str, stats_dict: dict[str, Any] | None, final: bool = True
+    ) -> dict[str, Path]:
+        """final.{md,html,json} (`final`) and the copy --output asked for;
+        what was written, by format. A failure is reported, no more: it must
+        not fail a finished run."""
+        paths: dict[str, Path] = {}
+        output = self.options.extra_output
+        try:
+            # In threads: rendering and writing a long report would hold up
+            # the session's agents.
+            docs = await asyncio.to_thread(
+                report_documents,
+                self.session,
+                final_snapshot(self.ceo),  # read here, on the agents' loop
+                report,
+                stats_dict,
+            )
+            if final:
+                paths.update(await asyncio.to_thread(write_final, self.session, docs))
+            if output is not None:
+                paths["extra"] = await asyncio.to_thread(write_output, output, docs)
+        except Exception as e:  # noqa: BLE001 -- reported, see above
+            if self.options.headless:
+                self._err(f"warning: failed to write artifacts: {e}")
+            else:
+                self.console.print(
+                    Text(terminal.clean(f"Failed to write artifacts: {e}"), style="red")
+                )
+        return paths
+
+    def _print_headless(self, report: str, stats_dict: dict[str, Any] | None) -> int:
+        """A finished headless run's result, on stdout. Returns its exit code."""
+        if self.options.json_output:
+            emit_json_result(
+                "done", session=self.session, report=report, stats_dict=stats_dict
+            )
+            return 0
+        self._err(f"done: session {self.session.session_id}")
+        # (Agent text: no control characters reach the terminal.)
+        print(terminal.clean(report) or "(no answer)", file=sys.stdout)
+        return 0
+
+    async def _finish_headless_standby(self, result: RunResult) -> int:
+        """A headless run whose CEO only talked (`reply_to_user`, then
+        `stand_by`): what it told the user is the result. The session keeps
+        the report it had, if any (no final.*)."""
+        said: list[str] = []
+        if self.event_logger is not None:
+            # From the log, not its history: a compaction may have taken it.
+            await self.event_logger.drain(timeout=10)
+            said = await asyncio.to_thread(self._ceo_replies)
+        text = "\n\n".join(said) or result.report
+        stats = await self._stats()
+        stats_dict = stats_module.to_dict(stats) if stats is not None else None
+        if self.options.extra_output is not None:
+            await self._write_artifacts(text, stats_dict, final=False)
+        return self._print_headless(text, stats_dict)
+
+    def _ceo_replies(self) -> list[str]:
+        """What the CEO told the user in this run, in order. Reads the log:
+        call it in a thread."""
+        return [
+            str((row.get("data") or {}).get("text") or "")
+            for _end, row in iter_events(self.session.events_path, self._log_start)
+            if row.get("kind") == "chat" and row.get("agent_id") == self.ceo.id
+        ]
 
     async def _followup_loop(
         self,
@@ -1253,7 +1303,7 @@ class SessionRunner:
                 self._err("Session already completed; nothing to resume.")
                 if self.options.json_output:
                     emit_json_result("error", error="Session already completed.")
-                return None
+                raise _ExitCode(1)
             elif plan.kind == "followup":
                 error = f"Session status is '{status}'; cannot resume in headless mode without user input."
             else:
@@ -1316,10 +1366,9 @@ class SessionRunner:
         self._resume_hint()
         return 2
 
-    async def _headless_needs_input(self, error: str) -> int:
+    def _headless_needs_input(self, error: str) -> int:
+        # (Saved as asking / blocked: a resume with someone there asks it.)
         self._err(error)
-        self.session.mark_abandoned()
-        await self._save()
         if self.options.json_output:
             emit_json_result("error", error=error)
         return 2
@@ -1861,9 +1910,9 @@ class SessionManager:
         )
         publish(notice=text, level="warn")
         if self.options.headless:
-            print(text, file=sys.stderr)
+            print(terminal.clean(text), file=sys.stderr)
         else:
-            self.console.print(Text(text, style="red"))
+            self.console.print(Text(terminal.clean(text), style="red"))
         if self.options.json_output:
             emit_json_result("error", error=text)
 
