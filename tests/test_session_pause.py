@@ -325,11 +325,14 @@ class _TreeLLM:
         elif n == 0:
             kid, role = ("Lead", "manager") if who == "CEO" else ("Dev", "worker")
             calls = [
-                tc("h", "hire", name=kid, role_type=role, role_prompt=f"ROLE:{kid}")
+                tc("h", "hire", name=kid, role_type=role, role_prompt=f"ROLE:{kid}"),
+                tc("l", "deliverables", add=["The tree"]),
             ]
         elif n == 1:
             aid = next(r["agent_id"] for r in results if "agent_id" in r)
-            calls = [tc("a", "assign", agent_id=aid, task="build it")]
+            calls = [
+                tc("a", "assign", agent_id=aid, task="build it", deliverables=["d1"])
+            ]
         elif n == 2:
             handle = next(r["task_handle"] for r in results if "task_handle" in r)
             calls = [tc("w", "await_results", task_handles=[handle])]
@@ -406,6 +409,8 @@ async def test_a_paused_session_resumes_in_place_after_a_restart(
         replies = [m for m in sent if m.get("role") == "tool"]
         assert not any("interrupted" in str(m["content"]) for m in replies), who
         assert '"status": "done"' in str(replies[-1]["content"]), (who, replies[-1])
+        # (What it was for went on being worked on, too.)
+        assert "The tree: finished, awaiting" in str(replies[-1]["content"]), who
     assert final.data.status == "done" and not final.data.paused_runs
     print("[a_paused_session_resumes_in_place_after_a_restart] OK")
 

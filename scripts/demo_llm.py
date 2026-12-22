@@ -1026,6 +1026,7 @@ def make_app(
         # Requests per conversation id (the `user` field TaskGenie sends).
         "by_conversation": Counter(),
     }
+    held: dict[int, web.Request] = {}  # those that have a slot, by id()
 
     async def models(request: web.Request) -> web.Response:
         return web.json_response(
@@ -1054,14 +1055,21 @@ def make_app(
         stats["requests"] += 1
         stats["by_conversation"][str(req.get("user") or "(none)")] += 1
         if gate is not None:
-            if gate.locked():
+            # (A slot whose client hung up is one it gave back: this server
+            # notices at its next write.)
+            if gate.locked() and all(
+                r.transport is not None and not r.transport.is_closing()
+                for r in held.values()
+            ):
                 stats["queued_at_server"] += 1
             await gate.acquire()
+        held[id(request)] = request
         stats["active"] += 1
         stats["peak"] = max(stats["peak"], stats["active"])
         try:
             return await respond(request, req)
         finally:
+            del held[id(request)]
             stats["active"] -= 1
             if gate is not None:
                 gate.release()

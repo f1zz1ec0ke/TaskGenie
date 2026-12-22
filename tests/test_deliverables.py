@@ -91,6 +91,45 @@ async def test_an_item_follows_its_work() -> None:
     print("[an_item_follows_its_work] OK")
 
 
+async def test_an_item_whose_work_got_stuck_or_failed() -> None:
+    """Blocked, then a run that failed, then one that made it: the item says
+    which, and only what was handed in last has to be reviewed."""
+
+    async def eng(n: int, messages: list) -> dict[str, Any]:
+        if n == 0:
+            return reply(tc("b", "report_blocker", reason="no key", needs="a key"))
+        if n == 1:
+            raise RuntimeError("the model is gone")
+        return reply(tc(f"c{n}", "complete", report=f"version {n}"))
+
+    restore = install(ScriptLLM({"Eng": eng}))
+    try:
+        ceo, mgr, _dev = make_team()
+        await _call(ceo, "deliverables", add=["Shop"])
+        seen, handles = [], []
+        for _ in range(4):
+            out = await _call(
+                ceo, "assign", agent_id=mgr.id, task="sell", deliverables=["d1"]
+            )
+            handles.append(out["task_handle"])
+            got = await _call(ceo, "await_results", task_handles=handles[-1:])
+            seen.append((got[handles[-1]]["status"], _states(ceo)["d1"]))
+        assert seen == [
+            ("blocked", "blocked"),
+            ("error", "stopped"),
+            ("done", "review"),
+            ("done", "review"),
+        ], seen
+        assert list(ceo.deliverables.items["d1"].tasks) == handles[-1:]
+        await _call(
+            ceo, "review", task_handle=handles[-1], accepted=True, feedback="good"
+        )
+        assert _states(ceo)["d1"] == "done"
+    finally:
+        restore()
+    print("[an_item_whose_work_got_stuck_or_failed] OK")
+
+
 async def test_the_plan_can_change_at_any_time() -> None:
     restore, bus = install(ScriptLLM({})), BusRecorder()
     try:
@@ -377,6 +416,7 @@ def main() -> int:
     current_org().scratch_root = str(Path(tempfile.mkdtemp()))
     for test in (
         test_an_item_follows_its_work,
+        test_an_item_whose_work_got_stuck_or_failed,
         test_the_plan_can_change_at_any_time,
         test_what_cant_be_done_is_said_and_the_rest_done,
         test_several_tasks_for_one_item,
