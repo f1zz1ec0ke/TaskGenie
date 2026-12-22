@@ -162,6 +162,11 @@ def test_classify() -> None:
         "ERROR: file does not exist: a": "path_missing",
         "ERROR: old_text not found in a": "edit_failed",
         "ERROR: workspace/a already exists. Use": "already_exists",
+        "ERROR: the search took too long (over 30 s of matching) and was "
+        "stopped, in a.js: this regex tries too many combinations.": "search_refused",
+        "ERROR: the pattern has a line break, and lines": "search_refused",
+        "ERROR: workspace/a is too large to search here (": "search_refused",
+        "ERROR: workspace/a isn't text: not searched.": "search_refused",
         "ERROR: something else": "other_error",
         "[workspace/a: 3 bytes]\nERROR inside the file": None,
         "all good": None,

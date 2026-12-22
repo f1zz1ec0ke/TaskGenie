@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import errno
+import functools
 import hashlib
 import keyword
 import logging
@@ -22,7 +23,7 @@ import threading
 import time
 import uuid
 import zipfile
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import IO, Any, TypeVar
 
@@ -34,6 +35,7 @@ from taskgenie.images import (
     image_info,
     too_big,
 )
+from taskgenie.tools import matcher
 from taskgenie.tools.registry import REGISTRY
 
 logger = logging.getLogger(__name__)
@@ -358,11 +360,21 @@ _SEARCH_WORKSPACE_SCHEMA = {
             "reading whole files -- find the lines, then `read_workspace` with "
             "`start_line` / `end_line` for the context.\n"
             "Plain text by default (`?bikeHD=1000` finds itself); `regex: true` for a "
-            "Python regular expression. Dependency and cache folders (node_modules, "
-            "__pycache__, ...) and binary files are skipped.\n"
-            "Failure modes: 1. 'bad regex' -- fix the pattern, or search plain text. "
+            "Python regular expression, matched against each line on its own. "
+            "Dependency and cache folders (node_modules, __pycache__, ...) and binary "
+            "files are skipped; other files it didn't look into (over 8 MB, unreadable) "
+            "are named under 'Not searched'.\n"
+            "Failure modes:\n"
+            "1. 'bad regex' -- fix the pattern, or search plain text.\n"
             "2. Too many matches -- narrow `path` or the pattern; the count of all "
-            "matches is still given."
+            "matches is still given.\n"
+            "3. 'Not searched: big.log' -- a big file is searched when you give it as "
+            "`path` (up to 64 MB; a bigger one: grep in a snippet).\n"
+            "4. 'has a line break' -- lines are matched one at a time: search for one "
+            "line of the text, then `read_workspace` around it.\n"
+            "5. 'took too long' -- the regex tries too many combinations (`(a+)+`, "
+            "several `.*` on a very long line). Drop a leading `.*`, write `[^;]*` or "
+            "`.{0,100}` for `.*`, or search a plain text the line has."
         ),
         "parameters": {
             "type": "object",
@@ -1065,6 +1077,36 @@ def _own_area(agent: Any, path: str) -> str | None:
             ):
                 return area
     return None
+
+
+_Dispatcher = Callable[[Any, dict[str, Any]], Awaitable[Any]]
+
+
+def _workspace_paths(key: str) -> Callable[[_Dispatcher], _Dispatcher]:
+    """For a tool whose argument `key` is a workspace path (or a list): an
+    absolute one inside the agent's workspace -- a snippet printed it, or
+    `list_workspace` its root -- becomes the relative path it stands for. What
+    a tool looks up, and what's remembered of a file (seen, written), is by
+    that."""
+
+    def relative(agent: Any, path: Any) -> Any:
+        if isinstance(path, str) and _own_area(agent, path) == "workspace":
+            return os.path.relpath(path, os.path.abspath(agent.workspace_dir))
+        return path
+
+    def wrap(tool: _Dispatcher) -> _Dispatcher:
+        @functools.wraps(tool)
+        async def run(agent: Any, args: dict[str, Any]) -> Any:
+            given = args.get(key)
+            if isinstance(given, list):
+                args = {**args, key: [relative(agent, x) for x in given]}
+            elif given is not None:
+                args = {**args, key: relative(agent, given)}
+            return await tool(agent, args)
+
+        return run
+
+    return wrap
 
 
 def _in_other_area(agent: Any, rel: str, area: str) -> str:
@@ -1794,13 +1836,16 @@ async def _restore_workspace(agent: Any, args: dict[str, Any]) -> str:
     return result
 
 
-# search_workspace: the most lines it shows, and a file it skips past this
-# size; a matching line longer than this is cut down to the match.
+# search_workspace: the most lines it shows, a file it leaves out past this
+# size (unless it's the `path`), and how many of those it names.
 _SEARCH_MAX_MATCHES = 300
 _SEARCH_MAX_FILE = 8 * 1024 * 1024
-_SEARCH_LINE_CHARS = 240
+_SEARCH_NAMED = 10
+# A big file is matched this much at a time.
+_SEARCH_PIECE = 4 * 1024 * 1024
 
 
+@_workspace_paths("path")
 async def _search_workspace(agent: Any, args: dict[str, Any]) -> str:
     base = _workspace_or_error(agent)
     if isinstance(base, str):
@@ -1809,14 +1854,23 @@ async def _search_workspace(agent: Any, args: dict[str, Any]) -> str:
     if not pattern:
         return "ERROR: give a pattern to search for"
     flags = re.IGNORECASE if args.get("ignore_case") else 0
+    regex = bool(args.get("regex"))
     try:
-        rx = re.compile(pattern if args.get("regex") else re.escape(pattern), flags)
+        rx = re.compile(pattern if regex else re.escape(pattern), flags)
     except re.error as e:
         return f"ERROR: bad regex ({e}): fix it, or search plain text (regex: false)"
+    if any("\n" in text for texts in _needed(rx.pattern, flags) for text in texts):
+        return (
+            "ERROR: the pattern has a line break, and lines are matched one at a "
+            "time: it can't be found. Search for one line of it, then `read_workspace` "
+            "around that line."
+        )
     limit = max(1, min(int(args.get("max_matches") or 50), _SEARCH_MAX_MATCHES))
     where = str(args.get("path") or "").strip().strip("/")
     return await _unless_paused(
-        agent, "search", lambda stopped: _search_io(base, where, rx, limit, stopped)
+        agent,
+        "search",
+        lambda stopped: _search_io(base, where, rx, limit, stopped, regex),
     )
 
 
@@ -1853,14 +1907,15 @@ async def _unless_paused(
         over.set()  # (cancelled: the thread stops too)
 
 
-def _needles(pattern: str, flags: int) -> list[str] | None:
-    """Texts one of which is in every line `pattern` (a regex) matches, or
-    None if there's no telling: most files are ruled out by looking for
-    those, at memory speed, before any line is matched."""
+def _needed(pattern: str, flags: int) -> list[list[str]]:
+    """What every line `pattern` (a regex) matches has in it: one text of
+    each of these lists ([]: there's no telling)."""
+    # (Their names are made as they're imported, and pylint can't see them.)
+    # pylint: disable=no-member
     from re import _constants as ops  # type: ignore[attr-defined]
     from re import _parser  # type: ignore[attr-defined]
 
-    def needed(items: Any) -> list[str] | None:
+    def needed(items: Any) -> list[list[str]]:
         options: list[list[str]] = []
         run = ""
         for op, value in items:
@@ -1870,61 +1925,62 @@ def _needles(pattern: str, flags: int) -> list[str] | None:
             if run:
                 options.append([run])
                 run = ""
-            inner: list[str] | None = None
             if op is ops.SUBPATTERN and not value[1] and not value[2]:
-                inner = needed(value[3])
+                options += needed(value[3])
             elif op is ops.BRANCH:
-                each = [needed(branch) for branch in value[1]]
+                each = [_rarest(needed(branch)) for branch in value[1]]
                 if all(each):
-                    inner = [text for one in each for text in one or []]
+                    options.append([text for one in each for text in one or []])
             elif op in (ops.MAX_REPEAT, ops.MIN_REPEAT) and value[0] >= 1:
-                inner = needed(value[2])
-            if inner:
-                options.append(inner)
+                options += needed(value[2])
         if run:
             options.append([run])
-        return max(options, key=lambda o: min(map(len, o)), default=None)
+        return options
 
     try:
         return needed(_parser.parse(pattern, flags))
     except (re.error, RecursionError):
-        return None
+        return []
 
 
-def _line_finder(
-    rx: re.Pattern[str], limit: int
-) -> Callable[[str, bytes], tuple[int, list[str]] | None]:
-    """What a search does with a file's bytes: (matching lines, the first
-    `limit` of them as `path:line: text`), or None."""
+def _rarest(options: list[list[str]]) -> list[str] | None:
+    """Of `_needed`'s lists, the one likely to rule out most: the longest."""
+    return max(options, key=lambda o: min(map(len, o)), default=None)
+
+
+def _may_match(rx: re.Pattern[str]) -> Callable[[bytes], bool]:
+    """Whether a file's bytes can have a line `rx` matches at all: most files
+    are ruled out by looking for a text it needs, at memory speed."""
     fold = bool(rx.flags & re.IGNORECASE)
-    texts = _needles(rx.pattern, rx.flags & re.IGNORECASE)
-    needles: list[bytes] | None = None
+    texts = _rarest(_needed(rx.pattern, rx.flags & re.IGNORECASE))
     # (U+FFFD stands for bytes that aren't UTF-8: not found as its own. And
     # beyond ASCII, upper and lower case aren't a matter of bytes.)
-    if texts and not any("\ufffd" in t or (fold and not t.isascii()) for t in texts):
-        needles = [
-            (t.lower() if fold else t).encode("utf-8", "surrogatepass") for t in texts
-        ]
+    if not texts or any("\ufffd" in t or (fold and not t.isascii()) for t in texts):
+        return lambda data: True
+    needles = [
+        (t.lower() if fold else t).encode("utf-8", "surrogatepass") for t in texts
+    ]
 
-    def look(rel: str, data: bytes) -> tuple[int, list[str]] | None:
-        if needles is not None and (not fold or data.isascii()):
-            there = data.lower() if fold else data
-            if not any(n in there for n in needles):
-                return None
-        total = 0
-        shown: list[str] = []
-        for n, line in enumerate(
-            data.decode("utf-8", errors="replace").splitlines(), 1
-        ):
-            m = rx.search(line)
-            if m is None:
-                continue
-            total += 1
-            if len(shown) < limit:
-                shown.append(f"{rel}:{n}: {_clip_line(line, m)}")
-        return (total, shown) if total else None
+    def may(data: bytes) -> bool:
+        if fold and not data.isascii():
+            return True
+        there = data.lower() if fold else data
+        return any(n in there for n in needles)
 
-    return look
+    return may
+
+
+def _pieces(data: bytes) -> Iterator[bytes]:
+    """`data` in pieces of whole lines."""
+    start = 0
+    while start < len(data):
+        end = data.find(b"\n", start + _SEARCH_PIECE) + 1 or len(data)
+        yield data[start:end]
+        start = end
+
+
+# How many of a file's lines match, and the first of them.
+_Matches = tuple[int, list[str]]
 
 
 def _search_io(
@@ -1933,39 +1989,121 @@ def _search_io(
     rx: re.Pattern[str],
     limit: int,
     stopped: Callable[[], bool] = lambda: False,
+    regex: bool = True,
 ) -> str:
-    look = _line_finder(rx, limit)
-    found: list[tuple[int, list[str]]]
-    if where and not where.endswith("/") and _is_workspace_file(base, where):
-        p = _safe_path(str(base), where, "workspace")
+    """Search `where` for `rx`. A `regex` is matched in a process of its own,
+    fed from this thread (matcher.py: one can take forever, and stops all of
+    TaskGenie while it does); plain text in the threads that read the files."""
+    may = _may_match(rx)
+    skipped: list[tuple[str, str]] = []
+    found: list[_Matches]
+    at = ""
+
+    def check() -> None:
+        if stopped():
+            raise wsindex.StoppedError
+
+    with matcher.Apart(rx, limit, check) as apart:
+
+        def match(files: list[tuple[str, bytes]]) -> list[_Matches | None]:
+            nonlocal at
+            texts = [(rel, text) for rel, data in files for text in _pieces(data)]
+            each = [text for _rel, text in texts]
+            find = (
+                apart.find(each)
+                if regex
+                else (matcher.find(rx, limit, x) for x in each)
+            )
+            got: dict[str, tuple[int, list[str], int]] = {}
+            for rel, _text in texts:
+                check()
+                at = rel
+                n, some, lines = next(find)
+                total, rows, before = got.get(rel, (0, [], 0))
+                room = limit - len(rows)
+                rows += [f"{rel}:{before + k}: {line}" for k, line in some[:room]]
+                got[rel] = total + n, rows, before + lines
+            return [
+                got[rel][:2] if rel in got and got[rel][0] else None for rel, _ in files
+            ]
+
+        def look(rel: str, data: bytes) -> Any:
+            if not may(data):
+                return None
+            return (rel, data) if regex else match([(rel, data)])[0]
+
         try:
-            data, _st = _read_bytes_safe(p, base, _SEARCH_MAX_FILE)
-        except OSError:
-            data = b"\0"  # a hardlink, too big, gone meanwhile
-        one = (
-            None
-            if b"\0" in data[:8192]
-            else look(p.relative_to(base.resolve()).as_posix(), data)
-        )
-        found = [one] if one else []
-    else:
-        target = _workspace_folder(base, where)
-        if isinstance(target, str):
-            return target
-        start = target.relative_to(base if target == base else base.resolve()).parts
-        found = wsindex.search(
-            base, wsindex.snapshot(base, start, stopped), look, stopped
-        )
+            if where and _is_workspace_file(base, where):
+                one = _search_one(base, where, may, match)
+                if isinstance(one, str):
+                    return one
+                found = one
+            else:
+                target = _workspace_folder(base, where)
+                if isinstance(target, str):
+                    return target
+                root = base if target == base else base.resolve()
+                found = wsindex.search(
+                    base,
+                    wsindex.snapshot(base, target.relative_to(root).parts, stopped),
+                    look,
+                    stopped,
+                    then=match if regex else (lambda got: got),
+                    skipped=skipped,
+                )
+        except matcher.TooCostlyError as e:
+            return (
+                f"ERROR: the search {e} and was stopped, in {_shown_name(at)}: this "
+                "regex tries too many combinations. Drop a "
+                "leading `.*`, write `[^;]*` or `.{0,100}` for `.*`, take one of two "
+                "nested repeats out (`(a+)+`), or search a plain text the line has "
+                "(regex: false); a narrower `path` helps too."
+            )
+    left = ""
+    if skipped:
+        some = [f"{_shown_name(rel)} ({why})" for rel, why in skipped[:_SEARCH_NAMED]]
+        if len(skipped) > len(some):
+            some.append(f"{len(skipped) - len(some):,} more")
+        left = f"\nNot searched: {', '.join(some)}."
     if not found:
         return (
-            f"No matches for {rx.pattern!r}" + (f" in {where}" if where else "") + "."
+            f"No matches for {rx.pattern!r}"
+            + (f" in {where}" if where else "")
+            + f".{left}"
         )
     total = sum(n for n, _lines in found)
-    shown = [line for _n, lines in found for line in lines][:limit]
+    shown_lines = [line for _n, lines in found for line in lines][:limit]
     head = f"{total:,} matching line(s) in {len(found):,} file(s)"
-    if total > len(shown):
-        head += f" (the first {len(shown)}; narrow `path` or the pattern for the rest)"
-    return head + ":\n" + "\n".join(shown)
+    if total > len(shown_lines):
+        head += f" (the first {len(shown_lines)}; narrow `path` or the pattern for the rest)"
+    return head + ":\n" + "\n".join(shown_lines) + left
+
+
+def _search_one(
+    base: Path,
+    where: str,
+    may: Callable[[bytes], bool],
+    match: Callable[[list[tuple[str, bytes]]], list[_Matches | None]],
+) -> list[_Matches] | str:
+    """Search the one file at `where`; or why it can't be."""
+    p = _safe_path(str(base), where, "workspace")
+    try:
+        data, _st = _read_bytes_safe(p, base, RANGE_MAX_BYTES)
+    except _TooLargeError as e:
+        return (
+            f"ERROR: workspace/{where} is too large to search here ({e.strerror}; the "
+            f"most is {RANGE_MAX_BYTES // (1024 * 1024)} MB): grep it in a snippet "
+            "(exec_workspace; if you lead a team, a worker's)."
+        )
+    except OSError as e:
+        return _path_safety_error(f"workspace/{where}", e) or f"ERROR: {where}: {e}"
+    if b"\0" in data[:8192]:
+        return (
+            f"ERROR: workspace/{where} isn't text: not searched. Look inside it with a "
+            "snippet (`strings`, Python)."
+        )
+    rel = p.relative_to(base.resolve()).as_posix()
+    return [one for one in match([(rel, data)]) if one] if may(data) else []
 
 
 def _is_workspace_file(base: Path, rel: str) -> bool:
@@ -1974,18 +2112,6 @@ def _is_workspace_file(base: Path, rel: str) -> bool:
     except ValueError:
         return False
     return p.is_file() and not is_link(p)
-
-
-def _clip_line(line: str, m: re.Match[str]) -> str:
-    """A matching line, cut down around the match if it's long."""
-    line = line.rstrip("\r")
-    if len(line) <= _SEARCH_LINE_CHARS:
-        return line
-    room = max(20, (_SEARCH_LINE_CHARS - (m.end() - m.start())) // 2)
-    lo, hi = max(0, m.start() - room), min(len(line), m.end() + room)
-    head = f"[+{lo:,} chars]..." if lo else ""
-    tail = f"...[+{len(line) - hi:,} chars]" if hi < len(line) else ""
-    return head + line[lo:hi] + tail
 
 
 # file_info: the most paths per call, and files listed per folder.
@@ -2977,7 +3103,7 @@ def register_builtin_work_tools() -> None:
     REGISTRY.register(
         _SEARCH_WORKSPACE_SCHEMA,
         kind="both",
-        version="1.0",
+        version="1.1",
         dispatcher=_search_workspace,
     )
     REGISTRY.register(

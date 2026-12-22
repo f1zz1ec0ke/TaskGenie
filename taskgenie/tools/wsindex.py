@@ -49,6 +49,9 @@ _AHEAD = 2 * _IO_THREADS
 _STAT_CHUNK = 64
 _READ_CHUNK = 16
 _READ_CHUNK_BYTES = 4 * 1024 * 1024
+# So many files, or bytes, `then` (see `search`) is given at a time.
+_THEN_CHUNK = 256
+_THEN_CHUNK_BYTES = 8 * 1024 * 1024
 _POLL_SECONDS = 0.1
 # A file changed this recently isn't kept: another write in the same tick of
 # the folder's clock (which may be off from ours) would look the same.
@@ -234,6 +237,9 @@ class _Scan:
         self.snapshot: Snapshot | None = None
         self.error: BaseException | None = None
 
+    def unwanted(self) -> bool:
+        return self.waiting <= 0
+
 
 _SCANS_LOCK = threading.Lock()
 _Key = tuple[str, Parts]
@@ -246,8 +252,8 @@ def _scan_thread(base: Path, key: _Key, this: _Scan) -> None:
     while current is not None:
         mine = current
         try:
-            mine.snapshot = scan(base, key[1], lambda: mine.waiting <= 0)
-        except BaseException as e:  # (told to those waiting)
+            mine.snapshot = scan(base, key[1], mine.unwanted)
+        except BaseException as e:  # noqa: BLE001 -- raised to those waiting
             mine.error = e
         with _SCANS_LOCK:
             following = _next.pop(key, None)
@@ -306,18 +312,18 @@ class _Contents:
     def get(self, base: Path, rel: str, st: FileStat) -> bytes | None:
         """The file's bytes, or None if it's binary. Raises OSError."""
         where = (str(base), rel)
+        theirs: Future[bytes | None] | None = None
+        reading: Future[bytes | None] = Future()
         with self._lock:
             kept = self._kept.get(where)
             if kept is None or kept[0] != st:
-                reading = self._reading.get((*where, st))
-                mine = reading is None
-                if reading is None:
-                    reading = self._reading[(*where, st)] = Future()
+                theirs = self._reading.get((*where, st))
+                if theirs is None:
+                    self._reading[(*where, st)] = reading
         if kept is not None and kept[0] == st:
             return None if kept[1] is None else zlib.decompress(kept[1])
-        assert reading is not None
-        if not mine:  # (another search's thread has it in hand)
-            return reading.result()
+        if theirs is not None:  # (another search's thread has it in hand)
+            return theirs.result()
         try:
             data, same = _read(base, rel, st)
             if same:
@@ -376,11 +382,11 @@ def _read(base: Path, rel: str, st: FileStat) -> tuple[bytes | None, bool]:
         work._safe_path(str(base), rel, "workspace"), base, os.O_RDONLY
     )
     try:
-        if os.fstat(fd).st_size > limit:
-            raise OSError(errno.EFBIG, "too big to search")
         data: bytes | None = os.read(fd, _BINARY_PEEK)
         if data is not None and b"\0" in data:
             data = None
+        elif os.fstat(fd).st_size > limit:  # (text: one a search leaves out)
+            raise OSError(errno.EFBIG, "too big to search")
         elif data:
             pieces, total = [data], len(data)
             while chunk := os.read(fd, 1 << 20):
@@ -401,16 +407,23 @@ def search(
     snap: Snapshot,
     look: Callable[[str, bytes], Any],
     stopped: Stopped,
+    then: Callable[[list[Any]], list[Any]] = lambda found: found,
+    skipped: list[tuple[str, str]] | None = None,
 ) -> list[Any]:
     """`look(path, bytes)` of every text file in `snap` (in the pool's
-    threads); what it returned, in the files' order, without the Nones.
-    Raises `StoppedError`."""
-    files = [
-        ("/".join((*parts, name)), st)
-        for parts, folder in snap.walk()
-        for name, st in sorted(folder.files.items())
-        if st.links == 1 and st.size <= work._SEARCH_MAX_FILE
-    ]
+    threads), without the Nones; then -- in this thread, some files' at a
+    time -- what `then` makes of each; in the files' order, without the Nones.
+    Files that couldn't be looked at go into `skipped`: (path, why). Raises
+    `StoppedError`."""
+    left: list[tuple[str, str]] = [] if skipped is None else skipped
+    files: list[tuple[str, FileStat]] = []
+    for parts, folder in snap.walk():
+        for name, st in sorted(folder.files.items()):
+            rel = "/".join((*parts, name))
+            if st.links == 1:
+                files.append((rel, st))
+            else:
+                left.append((rel, "a hard link"))
     if not snap.start:
         CONTENTS.forget_missing(base, snap)
 
@@ -422,8 +435,12 @@ def search(
                     raise StoppedError  # (never part of an answer as if all)
                 try:
                     data = CONTENTS.get(base, rel, st)
-                except (OSError, ValueError):
-                    continue  # swapped for a link, gone, grown meanwhile
+                except (OSError, ValueError) as e:
+                    if isinstance(e, OSError) and e.errno == errno.EFBIG:
+                        left.append((rel, f"{st.size / (1024 * 1024):,.0f} MB"))
+                    elif isinstance(e, PermissionError):
+                        left.append((rel, "can't be read"))
+                    continue  # (or swapped for a link, or gone meanwhile)
                 if data is not None and (found := look(rel, data)) is not None:
                     out.append((n, found))
             return out
@@ -442,7 +459,21 @@ def search(
         pieces.append(piece(first, files[first:last]))
         first = last
     found: list[tuple[int, Any]] = []
+    waiting: list[tuple[int, Any]] = []
+    size = 0
+
+    def go_on() -> None:
+        made = then([x for _n, x in waiting])
+        found.extend((n, x) for (n, _), x in zip(waiting, made) if x is not None)
+        waiting.clear()
+
     for some in _run_all(pieces, stopped):
-        found.extend(some)
+        waiting += some
+        size += sum(files[n][1].size for n, _x in some)
+        if len(waiting) >= _THEN_CHUNK or size >= _THEN_CHUNK_BYTES:
+            go_on()
+            size = 0
+    go_on()
     found.sort(key=lambda x: x[0])
+    left.sort()
     return [f for _n, f in found]

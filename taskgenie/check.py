@@ -150,6 +150,16 @@ def classify(content: str) -> str | None:
         if any(
             s in text
             for s in (
+                "this regex tries too many combinations",
+                "the pattern has a line break",
+                "too large to search here",
+                "isn't text: not searched",
+            )
+        ):
+            return "search_refused"
+        if any(
+            s in text
+            for s in (
                 "refused unsafe path",
                 "refused to follow symlink",
                 "goes through a link",
