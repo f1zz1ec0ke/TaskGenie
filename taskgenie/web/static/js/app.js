@@ -1944,11 +1944,13 @@ function SessionsView() {
         // Paused (or pausing): as the server last said, for a live one.
         const live = r.active ? holdOf(r.session_id) : null;
         const held = live?.hold ? live : null;
+        // (The list is what's on disk: the name the CEO just gave isn't yet.)
+        const name = live?.name || r.name;
         return html`<div class=${`session ${r.active ? "active" : ""}`}>
         <div class="session-main">
-          <${SessionName} sid=${r.session_id} name=${r.name} task=${r.task} />
-          ${r.task !== r.name && html`<div class="session-prompt small" title=${r.task}>${clip(r.task, 300)}</div>`}
-          <div class="small muted">${fmtDateTime(r.started_at)} · ${r.agent_count || 0} agents · ${fmtCount(r.total_tokens)} tokens · <span class="mono">${r.session_id}</span></div>
+          <${SessionName} sid=${r.session_id} name=${name} task=${r.task} />
+          ${r.task !== name && html`<div class="session-prompt small" title=${r.task}>${clip(r.task, 300)}</div>`}
+          <div class="small muted">${fmtDateTime(r.started_at)} · ${r.agent_count || 0} agent${r.agent_count === 1 ? "" : "s"} · ${fmtCount(r.total_tokens)} tokens · <span class="mono">${r.session_id}</span></div>
         </div>
         <div class="session-side">
           ${!r.active
