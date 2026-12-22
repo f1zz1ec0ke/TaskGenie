@@ -378,6 +378,42 @@ async def test_a_file_is_its_writers() -> None:
     print("[a_file_is_its_writers] OK")
 
 
+async def test_a_deletion_is_whose_code_made_it() -> None:
+    """Of a file a tool had written since the last commit, it was put down to
+    the writer. And the history named each author twice ("Dev: Dev: ...")."""
+    with _history() as (dev, ws, versions):
+        cleaner, early = (
+            Agent(name=n, role_type="worker", system_prompt=n, parent=dev.parent)
+            for n in ("Cleaner", "Early")
+        )
+        for name in ("a.txt", "b.txt"):
+            await work._write_workspace(dev, {"path": name, "content": "v1\n"})
+        await _commit(versions, dev, "write them")
+        versions.code_started(early, "true").ended()
+        for name in ("a.txt", "b.txt"):
+            edit = {"path": name, "old_text": "v1", "new_text": "v2"}
+            assert "error" not in await work._edit_workspace(dev, edit)
+        # (Nobody's code ran after: as far as can be told, its writer.)
+        (ws / "b.txt").unlink()
+        await _commit(versions, dev, "edit b")
+        edit = {"path": "a.txt", "old_text": "v2", "new_text": "v3"}
+        assert "error" not in await work._edit_workspace(dev, edit)
+        run = versions.code_started(cleaner, "import glob, os; ...")
+        (ws / "a.txt").unlink()
+        run.ended()
+        await _commit(versions, cleaner, "tidy up")
+        log = versions.git("log", "--format=@%an", "--name-status").split()
+        whose = {log[i + 1]: w for i, w in enumerate(log) if w == "D"}
+        assert set(whose) == {"a.txt", "b.txt"}, log
+        authors = [w for w in log if w.startswith("@")]
+        assert authors == ["@Cleaner", "@Dev", "@Dev"], log
+        shown = await work._workspace_history(dev, {})
+        lines = [line for line in shown.splitlines() if ": " in line]
+        assert lines[0].endswith("  Cleaner: tidy up"), shown
+        assert lines[-1].endswith("  Dev: write them"), shown
+    print("[a_deletion_is_whose_code_made_it] OK")
+
+
 async def test_a_pause_stops_a_diff() -> None:
     saved = work._PAUSE_GRACE_SECONDS
     work._PAUSE_GRACE_SECONDS = 0.2
@@ -414,6 +450,7 @@ async def _async_tests() -> None:
     await test_a_diff_has_the_new_files()
     await test_restore_puts_back_the_file_as_it_was()
     await test_a_file_is_its_writers()
+    await test_a_deletion_is_whose_code_made_it()
     await test_a_pause_stops_a_diff()
 
 

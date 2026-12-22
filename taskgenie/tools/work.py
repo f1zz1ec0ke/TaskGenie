@@ -24,6 +24,7 @@ import time
 import uuid
 import zipfile
 from collections.abc import Awaitable, Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import IO, Any, TypeVar
 
@@ -1904,12 +1905,16 @@ async def _search_workspace(agent: Any, args: dict[str, Any]) -> str:
 
 # A pause lets a search or listing that's nearly done finish.
 _PAUSE_GRACE_SECONDS = 2.0
+# Searches, listings and diffs run on threads of their own, every session's
+# together. (On the loop's, 40 searches of a big project were all of them,
+# and reads, writes and the session's saves waited behind.)
+_SLOW_READS = ThreadPoolExecutor(32, thread_name_prefix="workspace-search")
 
 
 async def _unless_paused(
     agent: Any, what: str, run: Callable[[Callable[[], bool]], str]
 ) -> str:
-    """`run(stopped)` in a thread, given up when the agent's session is
+    """`run(stopped)` in a thread of `_SLOW_READS`, given up when the agent's session is
     paused (a search of a big project took minutes, and the pause waited for
     it) or its run ends. Only for what changes nothing: the agent is told to
     call it again."""
@@ -1925,7 +1930,9 @@ async def _unless_paused(
         )
 
     try:
-        return await asyncio.to_thread(run, stopped)
+        return await asyncio.get_running_loop().run_in_executor(
+            _SLOW_READS, run, stopped
+        )
     except wsindex.StoppedError:
         return (
             f"[paused] The session was paused during this {what}, so it was stopped "

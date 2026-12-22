@@ -515,7 +515,11 @@ class WorkspaceVersions:
             except OSError:
                 gone = True
         wrote = writes.get(path)
-        if wrote is not None and (when is None or abs(wrote[3] - when) <= _SLACK):
+        if when is None and wrote is not None:
+            # Gone since a tool wrote it. No tool deletes: code that ran after
+            # did (it was put down to the writer).
+            runs = [r for r in runs if r.end is None or r.end > wrote[3]]
+        elif wrote is not None and abs(wrote[3] - when) <= _SLACK:
             return ("agent", wrote[0], wrote[1], wrote[2])
         if when is None:  # gone: whoever's code ran since the last look
             lo, hi = self._looked - _SLACK, now
@@ -790,7 +794,7 @@ class WorkspaceVersions:
         limit = max(1, min(int(limit or 20), 200))
         args = [
             "log", f"-n{limit}", "--date=format:%Y-%m-%d %H:%M",
-            "--format=%h  %ad  %an: %s", "--shortstat",
+            "--format=%h  %ad  %s", "--shortstat",
         ]  # fmt: skip
         if path:
             args += ["--follow", "--", path]

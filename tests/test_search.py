@@ -194,6 +194,38 @@ async def test_a_pause_ends_a_regex_and_it_has_nothing_of_ours() -> None:
     print("[a_pause_ends_a_regex_and_it_has_nothing_of_ours] OK")
 
 
+async def test_slow_searches_hold_up_nothing_else() -> None:
+    """They ran on the threads that file tools and saves use: 40 long ones
+    were all of them, and a one-line write waited 20 s."""
+    go = threading.Event()
+    begun: list[int] = []
+    real = work._search_io
+
+    def slow(*args: Any) -> str:
+        begun.append(1)
+        assert go.wait(20)
+        return "found"
+
+    work._search_io = slow  # type: ignore[assignment]
+    try:
+        with _worker() as (dev, _ws):
+            searches = [asyncio.create_task(_search(dev, "x")) for _ in range(60)]
+            while len(begun) < 8:  # (the loop's own threads: at least 5)
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.2)
+            write = {"path": "a.txt", "content": "hi"}
+            try:
+                out = await asyncio.wait_for(work._write_workspace(dev, write), 5)
+            finally:
+                go.set()
+            assert out.startswith("wrote"), out
+            assert set(await asyncio.gather(*searches)) == {"found"}
+    finally:
+        go.set()
+        work._search_io = real
+    print("[slow_searches_hold_up_nothing_else] OK")
+
+
 async def test_it_says_what_it_didnt_look_into() -> None:
     saved = work._SEARCH_MAX_FILE, work.RANGE_MAX_BYTES
     work._SEARCH_MAX_FILE = 100_000
@@ -290,6 +322,7 @@ async def _async_tests() -> None:
     await test_a_regex_that_takes_forever_ends_and_stops_nobody()
     await test_reading_a_regex_stops_nobody_either()
     await test_a_pause_ends_a_regex_and_it_has_nothing_of_ours()
+    await test_slow_searches_hold_up_nothing_else()
     await test_it_says_what_it_didnt_look_into()
     await test_a_big_file_in_pieces()
     await test_a_line_break_cant_be_found()

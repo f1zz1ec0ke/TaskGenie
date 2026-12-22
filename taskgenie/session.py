@@ -54,6 +54,7 @@ from pathlib import Path
 from typing import Any
 
 from taskgenie.config import CONFIG
+from taskgenie.context import whole_values
 from taskgenie.tools.registry import REGISTRY
 from taskgenie.versions import git_dir_for
 
@@ -1120,6 +1121,10 @@ def read_journal(path: Path, count: int, nbytes: int) -> list[Any]:
         raise ValueError(f"{path.name} is shorter than its committed size")
     lines = data[:nbytes].splitlines()
     messages = [json.loads(line) for line in lines if line.strip()]
+    if rb"\ud" in data:
+        # (Half a character, from before they were kept out of a history: its
+        # agent couldn't make a request any more.)
+        messages = whole_values(messages)
     if len(messages) != count:
         raise ValueError(
             f"{path.name}: {len(messages)} messages committed, expected {count}"

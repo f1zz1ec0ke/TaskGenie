@@ -507,6 +507,20 @@ def test_a_replaced_or_edited_history_starts_a_new_journal(tmp_path: Path) -> No
     print("[a_replaced_or_edited_history_starts_a_new_journal] OK")
 
 
+def test_a_history_with_half_a_character_is_whole_when_read(tmp_path: Path) -> None:
+    """Saved before those were kept out: its agent could make no request."""
+    messages = [
+        {"role": "tool", "tool_call_id": "a", "content": "caf\udce9.txt"},
+        {"role": "assistant", "content": "fine: \U0001f600"},
+    ]
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    path = tmp_path / "j.jsonl"
+    path.write_text("".join(json.dumps(m) + "\n" for m in messages), "ascii")
+    read = read_journal(path, 2, path.stat().st_size)
+    assert [m["content"] for m in read] == ["caf\ufffd.txt", "fine: \U0001f600"], read
+    print("[a_history_with_half_a_character_is_whole_when_read] OK")
+
+
 def test_format_two_sessions_load_and_convert(tmp_path: Path) -> None:
     with isolated(tmp_path):
         session = Session.create("format two")
@@ -596,6 +610,7 @@ def main() -> int:
     test_a_crash_mid_save_leaves_the_last_save_whole(root / "crash")
     test_a_crashed_save_leaves_no_duplicate_messages(root / "a-crashed-save")
     test_a_replaced_or_edited_history_starts_a_new_journal(root / "rewrite")
+    test_a_history_with_half_a_character_is_whole_when_read(root / "half")
     test_format_two_sessions_load_and_convert(root / "format2")
     print("All saving tests passed.")
     return 0

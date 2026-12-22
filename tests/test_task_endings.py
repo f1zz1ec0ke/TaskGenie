@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from taskgenie import agent as agent_module
@@ -283,6 +285,33 @@ async def test_half_an_emoji_and_nan() -> None:
     finally:
         restore()
     print("[half_an_emoji_and_nan] OK")
+
+
+async def test_a_file_name_that_isnt_utf8_breaks_no_agent() -> None:
+    """One such file in a listing (an unzipped old archive), and no request of
+    that agent's could be sent again, in this session or after a restart. Nor
+    may what the user or a manager sends it have half a character."""
+
+    def dev(n: int, m: list) -> dict[str, Any]:
+        json.dumps(m, ensure_ascii=False).encode("utf-8")  # (as a request is)
+        if n == 0:
+            wkr.post_user_message("look \ud83d too")
+            return reply(tc("l", "list_workspace"))
+        return reply(tc("d", "complete", report="listed"))
+
+    restore = install(ScriptLLM({"Dev": dev}))
+    try:
+        _ceo, _mgr, wkr = make_team()
+        ws = Path(current_org().workspace_root or "")
+        (ws / os.fsdecode(b"caf\xe9.txt")).write_text("x", encoding="utf-8")
+        result = await wkr.run("list \ud83d it")
+        assert (result.kind, result.report) == ("done", "listed"), result
+        said = [str(m.get("content")) for m in wkr.messages]
+        assert any("caf\ufffd.txt" in s for s in said), said
+        assert "list \ufffd it" in said and any("look \ufffd too" in s for s in said)
+    finally:
+        restore()
+    print("[a_file_name_that_isnt_utf8_breaks_no_agent] OK")
 
 
 # -- turns that end without a result ------------------------------------------------
@@ -627,6 +656,7 @@ async def main() -> int:
     await test_an_old_blocker_does_not_come_back()
     test_nulls_and_whole_floats_fit()
     await test_half_an_emoji_and_nan()
+    await test_a_file_name_that_isnt_utf8_breaks_no_agent()
     await test_llm_transport_failure_returns_error_result()
     await test_turn_limit_exhaustion_returns_exhausted()
     await test_waiting_for_nothing_counts_as_a_turn()

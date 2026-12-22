@@ -35,6 +35,31 @@ from taskgenie.images import url_tokens
 CHARS_PER_TOKEN = 3  # heuristic; tune as needed
 
 
+def whole_text(text: str) -> str:
+    """`text` with no half characters in it: a UTF-16 surrogate alone -- a
+    model wrote "\\ud83d", half an emoji; a file's name that isn't UTF-8 has
+    them for its odd bytes -- can't be encoded, so one failed everything it
+    went into: the files written from it, and every later request with it in
+    the history. A pair that came in two pieces is one character again; a
+    lone half becomes U+FFFD."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    return text
+
+
+def whole_values(value: Any) -> Any:
+    """`whole_text` on every string in a call's arguments, or a message."""
+    if isinstance(value, str):
+        return whole_text(value)
+    if isinstance(value, dict):
+        return {whole_text(str(k)): whole_values(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [whole_values(v) for v in value]
+    return value
+
+
 def count_tokens(messages: list[dict[str, Any]]) -> int:
     """Estimate the token count of a chat messages list.
 

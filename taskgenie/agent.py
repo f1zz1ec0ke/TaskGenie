@@ -28,6 +28,8 @@ from taskgenie.context import (
     should_compact,
     tool_output_limit_bytes,
     tool_result_room,
+    whole_text,
+    whole_values,
 )
 from taskgenie.deliverables import Deliverables, Item
 from taskgenie.events import BUS, Event
@@ -147,30 +149,6 @@ def _norm_rel(path: str, root: str | None = None) -> str:
     return path.lstrip("/")
 
 
-def _whole_text(text: str) -> str:
-    """`text` with no half characters in it: a UTF-16 surrogate a model wrote
-    alone ("\\ud83d", half an emoji) can't be encoded, so one in a report
-    failed everything it went into -- the files written from it, and every
-    later request with it in the history. A pair that came in two pieces is
-    one character again; a lone half becomes U+FFFD."""
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
-    return text
-
-
-def _whole_values(value: Any) -> Any:
-    """`_whole_text` on every string in a call's arguments."""
-    if isinstance(value, str):
-        return _whole_text(value)
-    if isinstance(value, dict):
-        return {_whole_text(str(k)): _whole_values(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_whole_values(v) for v in value]
-    return value
-
-
 def _not_json(constant: str) -> Any:
     raise ValueError(f"{constant} isn't JSON (leave it out, or send a number)")
 
@@ -181,12 +159,12 @@ def _load_arguments(raw: Any) -> dict[str, Any]:
     couldn't read the message they were in."""
     if not raw:
         return {}
-    raw = _whole_text(raw)
+    raw = whole_text(raw)
     args = json.loads(raw, parse_constant=_not_json)
     if not isinstance(args, dict):
         raise TypeError(f"arguments must be a JSON object, not {type(args).__name__}")
     # (Escaped, half a character is still only text: \\ud83d.)
-    return _whole_values(args) if "\\ud" in raw.lower() else args
+    return whole_values(args) if "\\ud" in raw.lower() else args
 
 
 def _cut_off_call(name: str) -> str:
@@ -215,7 +193,7 @@ def _object_arguments(raw: Any) -> str:
             args = _load_arguments(raw)
         except (TypeError, ValueError):
             return "{}"
-        raw = _whole_text(raw)
+        raw = whole_text(raw)
         if "\\ud" in raw.lower() and args != json.loads(raw):
             return json.dumps(args, ensure_ascii=False)
         return raw
@@ -1441,7 +1419,7 @@ class Agent:
         # Always text: a task that arrived as an object would sit in a
         # message's `content` and fail every later request (servers want a
         # string there).
-        task = _as_text(task)
+        task = whole_text(_as_text(task))
         before = (self.status, self.current_task)
         base_before = self._run_compaction_base
         self._run_compaction_base = dict(self.compaction_stats)
@@ -1841,6 +1819,7 @@ class Agent:
         return self._post(text, notice=True)
 
     def _post(self, text: str, *, notice: bool = False) -> str:
+        text = whole_text(text)
         self._emit("user_message", text=text, delivered=False, notice=notice)
         entry: dict[str, Any] = {
             "text": text,
@@ -3008,14 +2987,14 @@ class Agent:
                     self._emit("error", message=err)
                     return self._result(kind="error", error=err)
 
-            content = _whole_text(response.get("content", "") or "")
+            content = whole_text(response.get("content", "") or "")
             tool_calls = response.get("tool_calls", []) or []
             waiting_turn = bool(tool_calls) and all(
                 tc.get("name") in _WAIT_TOOLS for tc in tool_calls
             )
             tools_started = time.monotonic()
             news_then = self._news
-            reasoning = _whole_text(response.get("reasoning", "") or "")
+            reasoning = whole_text(response.get("reasoning", "") or "")
             if response.get("finish_reason") == "length":
                 # Thinking that ran to the output limit is usually a loop:
                 # resent whole with every turn, it would fill the context
@@ -3355,6 +3334,9 @@ class Agent:
             # for the model to read.
             else json.dumps(result, ensure_ascii=False, default=str)
         )
+        # (One listing with a file in it whose name isn't UTF-8 -- an unzipped
+        # old archive -- and no request of this agent's could be sent again.)
+        result_str = whole_text(result_str)
         self._note_file_written(name, args, result_str)
         # If the result is bigger than the dump threshold, or than the room
         # left in the window (after this turn's earlier results), persist it to
