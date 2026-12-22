@@ -23,6 +23,7 @@ from typing import Any
 from taskgenie import agent as agent_module
 from taskgenie.config import CONFIG
 from taskgenie.interaction import PromptBroker
+from taskgenie.org import current_org
 from taskgenie.runner import RunOptions, SessionManager
 from taskgenie.tools import jobs, work
 from tests.fakes import ScriptLLM, reply
@@ -309,6 +310,7 @@ async def test_a_pause_empties_the_line_for_code_too() -> None:
         # (A call made in a turn that's finishing runs, if there's a slot.)
         assert "exit_code=0" in await run("touch ran-later")
     finally:
+        current_org().holding = False
         work._EXEC_SLOTS = slots
         restore()
     print("[a_pause_empties_the_line_for_code_too] OK")

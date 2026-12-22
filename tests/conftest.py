@@ -11,13 +11,15 @@ from taskgenie.org import current_org
 def clean_agent_registry():
     """Each test starts with no agents, and leaves the default org's folders as
     they were: one that set them (many do) had a later test's CEO working in
-    its workspace, and refused for the files it found there."""
+    its workspace, and refused for the files it found there. And not paused:
+    every later test's agents held, each until its time ran out."""
     org = current_org()
     roots = org.scratch_root, org.workspace_root
     org.agents.clear()
     yield
     org.agents.clear()
     org.scratch_root, org.workspace_root = roots
+    org.holding = False
 
 
 @pytest.fixture
