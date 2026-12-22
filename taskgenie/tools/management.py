@@ -190,9 +190,9 @@ _COMPLETE_SCHEMA = {
                 "task_finished": {
                     "type": "boolean",
                     "description": (
-                        "Only when a message woke you after your task was cut off (you're "
-                        "told so then): true if that task is finished now, and this report "
-                        "is its report. Otherwise leave it out."
+                        "Only when a message woke you while your task was unfinished: cut "
+                        "off, or blocked (you're told so then). True if that task is "
+                        "finished now, and this report is its report. Otherwise leave it out."
                     ),
                 },
             },

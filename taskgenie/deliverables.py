@@ -216,7 +216,8 @@ class Deliverables:
         return changed
 
     def finished_after_all(self, handle: str) -> list[Item]:
-        """A task that was cut off is finished now: its lead's to review."""
+        """A task that was cut off, or blocked, is finished now: its lead's to
+        review."""
         changed = [i for i in self.of_task(handle) if i.tasks[handle][1] != "accepted"]
         for item in changed:
             item.tasks[handle][1] = "finished"

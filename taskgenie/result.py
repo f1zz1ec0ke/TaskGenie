@@ -31,7 +31,7 @@ class RunResult:
     # code it ran wrote isn't known): a parent checks claims against it.
     files_written: list[str] = field(default_factory=list)
     # An answer to a message, and with it the end of the task that was cut off
-    # before (Agent._finishes_task).
+    # or blocked before (Agent._finishes_task).
     finished_task: bool = False
 
     def to_tool_payload(self) -> dict[str, Any]:

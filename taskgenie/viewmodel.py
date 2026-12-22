@@ -738,6 +738,8 @@ class ViewModel:
             return
         view.report = data.get("report", "")
         view.status = "done"
+        # (Blocked until a message helped it on: it never was "working" since.)
+        view.blocker_reason = view.blocker_needs = view.partial_progress = ""
         self._activity(view, "complete", trunc(view.report, 200), event.ts)
         self._log(event, "complete", f"{view.name} completed", "success")
         self._touch(view, event.ts)

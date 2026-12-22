@@ -70,11 +70,12 @@ RoleType = Literal["ceo", "manager", "worker"]
 Status = Literal[
     "idle", "working", "done", "blocked", "fired", "exhausted", "error", "interrupted"
 ]
-# The ones that mean its task was cut off before it was finished, and how.
-_CUT_OFF = {
-    "interrupted": "its run was stopped",
-    "error": "an error ended it",
-    "exhausted": "you ran out of turns",
+# The ones that mean its task ended before it was finished, and how.
+_TASK_OPEN = {
+    "interrupted": "it was cut off: your run was stopped",
+    "error": "it was cut off: an error ended your run",
+    "exhausted": "it was cut off: you ran out of turns",
+    "blocked": "you're blocked",
 }
 
 
@@ -1427,8 +1428,9 @@ class Agent:
         `answering`: a short run to answer a message while the agent is
         between assignments (see `_start_reply_run`). Afterwards the agent
         is back where it was -- same status and task (but done, if it says
-        it finished a task that was cut off: `_finishes_task`) -- and the
-        work its team still has running is left alone (no drain)."""
+        it finished a task that was cut off or blocked: `_finishes_task`, and
+        then as at any task's end) -- and the work its team still has running
+        is left alone (no drain)."""
         logger.debug(f"Agent {self.name} starting run")
         # Always text: a task that arrived as an object would sit in a
         # message's `content` and fail every later request (servers want a
@@ -1462,6 +1464,7 @@ class Agent:
                 self._unanswered = result.kind in ("error", "exhausted")
                 if result.finished_task:
                     result.files_written = sorted(files_before | self._run_files)
+                    await self._drain_pending_assignments()
                 return result
             finally:
                 back_to = self._status_before_reply
@@ -2064,16 +2067,19 @@ class Agent:
         floor = " (it's the user's turn to speak)" if self.role_type == "ceo" else ""
         who = sender.name if sender else "the user"
         prompt = f"{self._mail_label(entry)}: {entry['text']}\n\n"
-        if self._cut_off():
+        if self._task_open():
             # (Not saved: after a restart, from its history.)
             self.current_task = (
                 self.current_task or latest_instruction(self.messages) or ""
             )
+            why, go_on = _TASK_OPEN[self.status], "asks you to go on with it"
+            if self.status == "blocked":
+                why += f": {_clip(self.blocker_reason, 300)}"
+                go_on = f"gives you what you need for it, or {go_on}"
             prompt += (
-                f"{who} is waiting for your answer. Your last task was cut off before "
-                f'you finished it ({_CUT_OFF[self.status]}): "'
-                f'{_clip(self.current_task, 300)}". If the message asks you to go '
-                "on with it, do, and once all of it is finished call `complete` with "
+                f"{who} is waiting for your answer. Your last task isn't finished "
+                f'({why}). It is: "{_clip(self.current_task, 300)}". If the message '
+                f"{go_on}, do it, and once all of it is finished call `complete` with "
                 "`task_finished` true and your full report. If not, do only what the "
                 "message asks (check your files or your team if you must), then call "
                 "`complete` with a short answer and without `task_finished`: the task "
@@ -2114,7 +2120,7 @@ class Agent:
                 else:
                     text = result.report or result.error or "(no answer)"
                 if result.finished_task and self.parent is not None:
-                    text += self.parent._cut_off_task_finished(self, result, sender)
+                    text += self.parent._open_task_finished(self, result, sender)
                 if result.follow_ups:
                     # Suggested while answering (a TOOL REQUEST, say): a reply
                     # run's result goes nowhere else.
@@ -2172,26 +2178,29 @@ class Agent:
                 await asyncio.wait([run])
             await asyncio.sleep(0)  # (its release: _own_run)
 
-    def _cut_off(self) -> bool:
+    def _task_open(self) -> bool:
         """Whether its task ended before it was finished, and nobody has given
         it another since. (Not the CEO's: its session takes that up.)"""
         status = self._status_before_reply or self.status
-        return status in _CUT_OFF and self.role_type != "ceo"
+        return status in _TASK_OPEN and self.role_type != "ceo"
 
     def _finishes_task(self, args: dict[str, Any]) -> bool:
         """Whether this `complete`, in a run to answer a message, ends the task
-        that was cut off too. Only the agent knows: "how far did you get?" and
-        "go on with it" both end in a `complete`. (It went back to interrupted
-        after either: finished work was assigned again at the next resume.)"""
+        that was cut off or blocked too. Only the agent knows: "how far did you
+        get?" and "go on with it" both end in a `complete`. (It went back to
+        interrupted, or blocked, after either: finished work was assigned again
+        at the next resume.)"""
         return (
-            self._run_answering and self._cut_off() and bool(args.get("task_finished"))
+            self._run_answering
+            and self._task_open()
+            and bool(args.get("task_finished"))
         )
 
-    def _cut_off_task_finished(
+    def _open_task_finished(
         self, child: Agent, result: RunResult, asked: Agent | None
     ) -> str:
-        """A task this agent gave `child`, cut off before, is finished after
-        all: its handle has the result, and its deliverables wait for the
+        """A task this agent gave `child`, cut off or blocked before, is finished
+        after all: its handle has the result, and its deliverables wait for the
         review, as if it had ended that way. Returns what to add to the
         child's answer, if this agent is the one that `asked`; else it's told
         in a message of its own (which doesn't wake it: nothing is asked)."""
@@ -2201,13 +2210,13 @@ class Agent:
         if handle is None or self.status == "fired":
             return ""
         self.task_assignments.pop(handle, None)
-        self._read_results.pop(handle, None)  # (how it was cut off)
+        self._read_results.pop(handle, None)  # (how it had ended)
         self._restored_results[handle] = result.to_tool_payload()
         self._items_changed(self.deliverables.finished_after_all(handle))
         if asked is self:
-            return f"\n\n(That was {handle}, which had been cut off: `review` it.)"
+            return f"\n\n(That finishes {handle} after all: `review` it.)"
         text = (
-            f"I've finished {handle}, which had been cut off, after a message from "
+            f"I've finished {handle} after all, with a message from "
             f"{asked.name if asked else 'the user'}. `await_results` it for my report, "
             "then `review` it."
         )
@@ -2227,12 +2236,13 @@ class Agent:
             "the user should know something before that, `reply_to_user`."
         )
 
-    def _reply_work_refusal(self) -> str | None:
+    def _reply_work_refusal(self, args: dict[str, Any] | None = None) -> str | None:
         """An error for a reply run's `complete` while work it assigned is
         still running: a reply run doesn't wait for its team, so that work's
         outcome was never reported -- the sender was told "I've put W on it"
-        and heard no more. Once per reply run: called again, it goes."""
-        if not self._run_answering:
+        and heard no more. Once per reply run: called again, it goes. (Not when
+        that ends its task too: see _running_work_refusal.)"""
+        if not self._run_answering or self._finishes_task(args or {}):
             return None
         run = asyncio.current_task()
         if run is not None and run is self._reply_work_refused_in:
@@ -2252,12 +2262,13 @@ class Agent:
             "waits for your next assignment.)"
         )
 
-    def _running_work_refusal(self) -> str | None:
+    def _running_work_refusal(self, args: dict[str, Any] | None = None) -> str | None:
         """An error for a `complete` while tasks it assigned are still
         running: finishing ends them where they are (see
         `_drain_pending_assignments`), and nobody was told -- its manager got
-        a plain "done". Once per run: called again, it goes."""
-        if self._run_answering:
+        a plain "done". Once per run: called again, it goes. (An answer to a
+        message stops nothing, unless it ends its task too.)"""
+        if self._run_answering and not self._finishes_task(args or {}):
             return None
         run = asyncio.current_task()
         if run is not None and run is self._work_refused_in:
@@ -2274,8 +2285,8 @@ class Agent:
     def _work_going_on(self) -> str | None:
         """What ending its task now would stop, or None."""
         running = [h for h, t in self.task_assignments.items() if not t.done()]
-        if self._run_answering or not running:
-            return None  # (an answer's end stops nothing)
+        if not running:
+            return None
         named = []
         for h in running[:8]:
             who = self.org.agents.get(self.task_targets.get(h, ""))
@@ -3109,7 +3120,7 @@ class Agent:
                         # something. A CEO that twice only thought "I'm
                         # waiting for them" ended the whole company's work.)
                         else self._work_going_on()
-                        if silences < _MAX_SILENT
+                        if silences < _MAX_SILENT and not self._run_answering
                         else None
                     )
                     or self._reply_work_refusal()
@@ -3209,8 +3220,8 @@ class Agent:
                     refusal := self._unread_mail_refusal(name)
                     or (name != "report_blocker" and self._unanswered_refusal(name))
                     or (name == "complete" and self._placeholder_refusal(args))
-                    or (name == "complete" and self._running_work_refusal())
-                    or (name == "complete" and self._reply_work_refusal())
+                    or (name == "complete" and self._running_work_refusal(args))
+                    or (name == "complete" and self._reply_work_refusal(args))
                 ):
                     self.messages.append(
                         {"role": "tool", "tool_call_id": tc["id"], "content": refusal}
@@ -3253,6 +3264,7 @@ class Agent:
                     report = _as_text(args.get("report", content or ""))
                     if finished := self._finishes_task(args):
                         self._status_before_reply = "done"  # (what it goes back to)
+                        self.blocker_reason = self.blocker_needs = ""
                     answer_only = self._run_answering and not finished
                     self._set_status("done", report=report)
                     self._emit("complete", report=report, reply=answer_only)
@@ -3784,8 +3796,8 @@ class Agent:
                 self.waiting_on = []
         for h, t in live.items():
             if h in self._restored_results:
-                # Cut off before, and finished after all while this waited
-                # (_cut_off_task_finished).
+                # Cut off or blocked before, and finished while this waited
+                # (_open_task_finished).
                 results[h] = self._restored_results[h]
                 continue
             if not t.done():

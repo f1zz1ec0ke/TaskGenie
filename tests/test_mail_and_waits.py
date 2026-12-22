@@ -48,7 +48,7 @@ from tests.helpers import (
 
 async def test_answering_leaves_a_blocked_manager_and_its_team_alone() -> None:
     def eng(n: int, messages: list) -> dict[str, Any]:
-        if "between assignments" in messages[-1]["content"]:
+        if "you're blocked: needs the API key" in messages[-1]["content"]:
             return reply(
                 tc("r", "complete", report="Waiting on the key; Dev is on it.")
             )
@@ -61,6 +61,7 @@ async def test_answering_leaves_a_blocked_manager_and_its_team_alone() -> None:
         mgr.task_assignments["h"] = work_task
         mgr.task_targets["h"] = dev.id
         mgr._set_status("blocked", reason="needs the API key")
+        mgr.blocker_reason = "needs the API key"
         mgr.current_task = "Ship the API"
         dev._set_status("working")
         await ceo._tool_message(mgr.id, "Any progress?")
@@ -68,6 +69,7 @@ async def test_answering_leaves_a_blocked_manager_and_its_team_alone() -> None:
         assert "Dev is on it" in ceo.inbox[0]["text"]
         assert not work_task.done(), "the team's work was cancelled"
         assert mgr.status == "blocked" and mgr.current_task == "Ship the API"
+        assert mgr.blocker_reason == "needs the API key"
         assert dev.status == "working"
         work_task.cancel()
     finally:
@@ -141,9 +143,10 @@ async def test_a_reply_carries_its_follow_ups_and_status() -> None:
     print("[a_reply_carries_its_follow_ups_and_status] OK")
 
 
-async def _cut_off(lead: Agent, agent: Agent, how: str) -> str:
+async def _unfinished(lead: Agent, agent: Agent, how: str) -> str:
     """`agent`, given a task by its lead that ends before it's finished;
     returns its handle."""
+    lead.status = "working"  # (a blocker doesn't wake it: it would answer)
     said = await lead._execute_tool(
         "assign", {"agent_id": agent.id, "task": "Write the parser", **_ITEM}
     )
@@ -153,16 +156,20 @@ async def _cut_off(lead: Agent, agent: Agent, how: str) -> str:
         lead.task_assignments[handle].cancel()
     await wait_for(lambda: not agent._busy())
     assert agent.status == how, agent.status
+    assert len(lead.inbox) == (how == "blocked"), lead.inbox
+    lead.inbox.clear()
+    lead.status = "idle"
     return handle
 
 
 _ITEM = {"deliverables": ["d1"]}
 
 
-async def test_a_message_can_finish_a_task_that_was_cut_off() -> None:
-    """Told "go on with it", an agent that had been interrupted did, and
-    completed: back to interrupted it went, as after any answer, and the CEO
-    was told at the next resume to assign finished work again."""
+async def test_a_message_can_finish_an_unfinished_task() -> None:
+    """Told "go on with it", an agent that had been interrupted (or given the
+    key it was blocked for) did, and completed: back to interrupted it went, as
+    after any answer, and the CEO was told at the next resume to assign finished
+    work again."""
     now = {"how": ""}
     asked: list[str] = []
 
@@ -171,6 +178,8 @@ async def test_a_message_can_finish_a_task_that_was_cut_off() -> None:
         if said == "Write the parser":
             if now["how"] == "error":
                 raise ValueError("no such model")
+            if now["how"] == "blocked":
+                return reply(tc("b", "report_blocker", reason="no key", needs="a key"))
             if now["how"] == "exhausted":
                 return reply(tc(f"n{n}", "list_workspace"))
             return asyncio.sleep(3600)
@@ -182,7 +191,7 @@ async def test_a_message_can_finish_a_task_that_was_cut_off() -> None:
     def eng(n: int, messages: list) -> Any:
         raise AssertionError("its lead isn't woken: nothing is asked of it")
 
-    for how in ("interrupted", "restart", "error", "exhausted"):
+    for how in ("interrupted", "restart", "error", "exhausted", "blocked"):
         for sender in ("lead", "user", "CEO"):
             now["how"] = how
             asked.clear()
@@ -192,7 +201,7 @@ async def test_a_message_can_finish_a_task_that_was_cut_off() -> None:
                 ceo, mgr, worker = make_team()
                 await mgr._execute_tool("deliverables", {"add": ["Parser"]})
                 ended = "interrupted" if how == "restart" else how
-                handle = await _cut_off(mgr, worker, ended)
+                handle = await _unfinished(mgr, worker, ended)
                 files = ["src/lexer.py"]
                 worker._run_files = set(files)
                 if how == "restart":
@@ -201,7 +210,7 @@ async def test_a_message_can_finish_a_task_that_was_cut_off() -> None:
                     Agent.bulk_load(saves)
                     ceo, mgr, worker = (current_org().agents[a.id] for a in team)
                 item = mgr.deliverables.items["d1"]
-                assert item.state == "stopped"
+                assert item.state == ("blocked" if how == "blocked" else "stopped")
                 if ended != "interrupted":  # (its lead has read how it ended)
                     await mgr._tool_await_results([handle])
                 if sender == "user":
@@ -212,12 +221,14 @@ async def test_a_message_can_finish_a_task_that_was_cut_off() -> None:
                 await wait_for(lambda: not worker._busy() and worker.status != ended)  # noqa: B023
                 case = (how, sender)
                 assert len(asked) == 1 and '"Write the parser"' in asked[0], asked
-                assert "cut off" in asked[0] and "between assign" not in asked[0]
+                why = "you're blocked: no key" if how == "blocked" else "cut off"
+                assert why in asked[0] and "between assign" not in asked[0], asked
                 assert worker.status == "done", case
                 assert worker.to_dict()["status"] == "done", case
                 assert worker.current_task == "Write the parser", case
                 view = bus.projection().agents[worker.id]
                 assert (view.status, view.report) == ("done", "It parses everything.")
+                assert view.blocker_reason == worker.blocker_reason == "", case
                 assert interrupted_resume_note(ceo) is None, case
                 # Its lead has it to review, and hears so, once.
                 assert item.state == "review", (case, item.state)
@@ -238,10 +249,10 @@ async def test_a_message_can_finish_a_task_that_was_cut_off() -> None:
                 restore_config(saved)
                 bus.close()
                 restore()
-    print("[a_message_can_finish_a_task_that_was_cut_off] OK")
+    print("[a_message_can_finish_an_unfinished_task] OK")
 
 
-async def test_an_answer_alone_leaves_a_cut_off_task_open() -> None:
+async def test_an_answer_alone_leaves_the_task_open() -> None:
     """Only the agent knows which it was: without its word, a question about
     unfinished work mustn't make it look finished. And its word counts only
     for a task that was cut off."""
@@ -257,7 +268,7 @@ async def test_an_answer_alone_leaves_a_cut_off_task_open() -> None:
     try:
         _ceo, mgr, worker = make_team()
         await mgr._execute_tool("deliverables", {"add": ["Parser"]})
-        handle = await _cut_off(mgr, worker, "interrupted")
+        handle = await _unfinished(mgr, worker, "interrupted")
         for given in ({}, {"task_finished": False}):
             says.clear()
             says.update(given)
@@ -266,9 +277,9 @@ async def test_an_answer_alone_leaves_a_cut_off_task_open() -> None:
             assert worker.status == "interrupted", given
             assert mgr.deliverables.items["d1"].state == "stopped"
             assert not mgr.inbox and handle not in mgr._restored_results
-        # Done, or blocked: there's nothing that was cut off.
+        # Done, or not given any: there's no task to finish.
         says["task_finished"] = True
-        for status in ("done", "blocked", "idle"):
+        for status in ("done", "idle"):
             worker._set_status(status)
             worker.post_user_message("How far did you get?")
             await wait_for(lambda: not worker._busy())
@@ -278,7 +289,7 @@ async def test_an_answer_alone_leaves_a_cut_off_task_open() -> None:
     finally:
         bus.close()
         restore()
-    print("[an_answer_alone_leaves_a_cut_off_task_open] OK")
+    print("[an_answer_alone_leaves_the_task_open] OK")
 
 
 async def test_a_task_finished_by_a_message_is_checked_as_any() -> None:
@@ -302,7 +313,7 @@ async def test_a_task_finished_by_a_message_is_checked_as_any() -> None:
         _ceo, mgr, worker = make_team()
         worker.workspace_dir = tempfile.mkdtemp()
         await mgr._execute_tool("deliverables", {"add": ["Parser"]})
-        handle = await _cut_off(mgr, worker, "interrupted")
+        handle = await _unfinished(mgr, worker, "interrupted")
         other = asyncio.ensure_future(asyncio.sleep(3600))
         mgr.task_assignments["task-other"] = other
         waiting = asyncio.create_task(mgr._tool_await_results([handle, "task-other"]))
@@ -319,6 +330,34 @@ async def test_a_task_finished_by_a_message_is_checked_as_any() -> None:
     finally:
         restore()
     print("[a_task_finished_by_a_message_is_checked_as_any] OK")
+
+
+async def test_finishing_a_task_by_a_message_ends_its_teams_work() -> None:
+    """A blocked manager's team goes on working. An answer leaves it alone;
+    the end of its task stops it, as ever -- told so first."""
+    refused: list[str] = []
+
+    def eng(n: int, messages: list) -> Any:
+        if messages[-1]["role"] == "tool":
+            refused.append(messages[-1]["content"])
+        return reply(tc(f"c{n}", "complete", report="Shipped.", task_finished=True))
+
+    restore = install(ScriptLLM({"Eng": eng}))
+    try:
+        ceo, mgr, dev = make_team()
+        work = asyncio.ensure_future(asyncio.sleep(3600))
+        mgr.task_assignments["h"] = work
+        mgr.task_targets["h"] = dev.id
+        mgr.current_task, mgr.blocker_reason = "Ship the API", "no key"
+        mgr._set_status("blocked", reason="no key")
+        await ceo._tool_message(mgr.id, "The key is in secrets/key.txt.")
+        await wait_for(lambda: bool(ceo.inbox))
+        assert len(refused) == 1 and "still going on: h (Dev)" in refused[0], refused
+        assert "stops it" in refused[0]
+        assert mgr.status == "done" and work.cancelled()
+    finally:
+        restore()
+    print("[finishing_a_task_by_a_message_ends_its_teams_work] OK")
 
 
 async def test_a_reply_cancelled_before_it_starts_still_answers() -> None:
@@ -751,9 +790,10 @@ async def _async_tests(root: Path) -> None:
     await test_answering_leaves_a_blocked_manager_and_its_team_alone()
     await test_back_to_its_task_after_answering()
     await test_a_reply_carries_its_follow_ups_and_status()
-    await test_a_message_can_finish_a_task_that_was_cut_off()
-    await test_an_answer_alone_leaves_a_cut_off_task_open()
+    await test_a_message_can_finish_an_unfinished_task()
+    await test_an_answer_alone_leaves_the_task_open()
     await test_a_task_finished_by_a_message_is_checked_as_any()
+    await test_finishing_a_task_by_a_message_ends_its_teams_work()
     await test_a_reply_cancelled_before_it_starts_still_answers()
     await test_a_message_that_wakes_an_agent_is_not_left_unread()
     await test_a_message_sent_mid_call_isnt_the_answer(root / "ask")
